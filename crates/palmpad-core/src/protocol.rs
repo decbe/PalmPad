@@ -1,0 +1,524 @@
+//! Control-plane message schema.
+//!
+//! Every message is a MessagePack map with a `type` discriminator. Binary
+//! payloads use MessagePack `bin` (via `serde_bytes`) so chunks never pay the
+//! base64 tax. The enum is internally tagged, which keeps the wire shape flat:
+//!
+//! ```text
+//! {"type":"text_commit","id":"...","text":"你好","auto_send":true}
+//! ```
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    Phone,
+    Desktop,
+    Pwa,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Hello {
+    pub protocol: u16,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub role: ClientRole,
+    pub capabilities: Vec<String>,
+}
+
+/// A single Noise handshake message. The protocol layer treats it as opaque.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Auth {
+    #[serde(with = "serde_bytes")]
+    #[ts(type = "Uint8Array")]
+    pub message: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AuthChallenge {
+    #[serde(with = "serde_bytes")]
+    #[ts(type = "Uint8Array")]
+    pub message: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AuthProof {
+    #[serde(with = "serde_bytes")]
+    #[ts(type = "Uint8Array")]
+    pub message: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AuthOk {
+    pub device_id: String,
+    pub server_time: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Config {
+    pub key: String,
+    #[ts(type = "unknown")]
+    pub value: serde_json::Value,
+}
+
+/// One app the PC offers as a phone shortcut. Only the id, the display name and
+/// an optional icon travel; the phone cannot name a path or a command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AppInfo {
+    pub id: String,
+    pub name: String,
+    /// The application icon as a `data:image/...;base64,...` URI, read from the
+    /// host's icon theme. Null when the host cannot resolve one.
+    #[serde(default)]
+    #[ts(optional)]
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AppList {
+    pub apps: Vec<AppInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AppActivate {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextPreview {
+    pub id: String,
+    pub text: String,
+    pub seq: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextCommit {
+    pub id: String,
+    pub text: String,
+    pub auto_send: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextCancel {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStatus {
+    Inserted,
+    Command,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextResult {
+    pub id: String,
+    pub status: TextStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Key {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Enter,
+    Escape,
+    Tab,
+    Space,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    PrintScreen,
+    Comma,
+    Period,
+    Slash,
+    Semicolon,
+    Quote,
+    LeftBracket,
+    RightBracket,
+    Backslash,
+    Minus,
+    Equal,
+    Backtick,
+}
+
+impl Key {
+    /// Canonical lowercase name consumed by the platform input backend.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Key::A => "a",
+            Key::B => "b",
+            Key::C => "c",
+            Key::D => "d",
+            Key::E => "e",
+            Key::F => "f",
+            Key::G => "g",
+            Key::H => "h",
+            Key::I => "i",
+            Key::J => "j",
+            Key::K => "k",
+            Key::L => "l",
+            Key::M => "m",
+            Key::N => "n",
+            Key::O => "o",
+            Key::P => "p",
+            Key::Q => "q",
+            Key::R => "r",
+            Key::S => "s",
+            Key::T => "t",
+            Key::U => "u",
+            Key::V => "v",
+            Key::W => "w",
+            Key::X => "x",
+            Key::Y => "y",
+            Key::Z => "z",
+            Key::Digit0 => "0",
+            Key::Digit1 => "1",
+            Key::Digit2 => "2",
+            Key::Digit3 => "3",
+            Key::Digit4 => "4",
+            Key::Digit5 => "5",
+            Key::Digit6 => "6",
+            Key::Digit7 => "7",
+            Key::Digit8 => "8",
+            Key::Digit9 => "9",
+            Key::Enter => "enter",
+            Key::Escape => "esc",
+            Key::Tab => "tab",
+            Key::Space => "space",
+            Key::Backspace => "backspace",
+            Key::Delete => "delete",
+            Key::Up => "up",
+            Key::Down => "down",
+            Key::Left => "left",
+            Key::Right => "right",
+            Key::Home => "home",
+            Key::End => "end",
+            Key::PageUp => "pageup",
+            Key::PageDown => "pagedown",
+            Key::Insert => "insert",
+            Key::F1 => "f1",
+            Key::F2 => "f2",
+            Key::F3 => "f3",
+            Key::F4 => "f4",
+            Key::F5 => "f5",
+            Key::F6 => "f6",
+            Key::F7 => "f7",
+            Key::F8 => "f8",
+            Key::F9 => "f9",
+            Key::F10 => "f10",
+            Key::F11 => "f11",
+            Key::F12 => "f12",
+            Key::VolumeUp => "volumeup",
+            Key::VolumeDown => "volumedown",
+            Key::VolumeMute => "volumemute",
+            Key::PrintScreen => "printscreen",
+            Key::Comma => ",",
+            Key::Period => ".",
+            Key::Slash => "/",
+            Key::Semicolon => ";",
+            Key::Quote => "'",
+            Key::LeftBracket => "[",
+            Key::RightBracket => "]",
+            Key::Backslash => "\\",
+            Key::Minus => "-",
+            Key::Equal => "=",
+            Key::Backtick => "`",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    Press,
+    Down,
+    Up,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct KeyEvent {
+    pub key: Key,
+    pub mods: Modifiers,
+    pub action: KeyAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAction {
+    Move,
+    Click,
+    Double,
+    Down,
+    Up,
+    Wheel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MouseEvent {
+    pub action: MouseAction,
+    pub dx: i16,
+    pub dy: i16,
+    pub button: Option<MouseButton>,
+    /// Vertical wheel steps for `wheel`.
+    pub delta: i16,
+    /// Horizontal wheel steps for `wheel`; absent on older clients.
+    #[serde(default)]
+    pub hdelta: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileOffer {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: Option<String>,
+    pub hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileAccept {
+    pub id: String,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileChunk {
+    pub id: String,
+    pub offset: u64,
+    #[serde(with = "serde_bytes")]
+    #[ts(type = "Uint8Array")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileAck {
+    pub id: String,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileComplete {
+    pub id: String,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStatus {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileResult {
+    pub id: String,
+    pub status: FileStatus,
+    pub path: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileCancel {
+    pub id: String,
+}
+
+/// One entry in the PC's shared folder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileEntry {
+    pub name: String,
+    pub size: u64,
+    pub modified: u64,
+    /// A subdirectory the phone may list; `size` is 0 for directories.
+    #[serde(default)]
+    pub dir: bool,
+}
+
+/// Ask the PC for the list of downloadable files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileList {
+    /// Subdirectory relative to the share root; `None` (or empty) is the root.
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileListResult {
+    pub entries: Vec<FileEntry>,
+    /// Present when listing failed (the list is then empty).
+    pub detail: Option<String>,
+}
+
+/// Ask the PC to stream a file from its shared folder. The server answers with
+/// `file_offer` (size + BLAKE3), a series of `file_chunk` frames, and finally
+/// `file_result`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FileFetch {
+    pub id: String,
+    pub name: String,
+    /// Subdirectory relative to the share root; `None` is the root.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AudioTicket {
+    pub ticket: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u16,
+    pub bitrate: u32,
+    pub expires_ms: u64,
+}
+
+/// Start the PC's system-audio stream. There is no source choice: the host
+/// only ever captures the default sink's monitor, never its microphone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AudioStart {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u16,
+    pub bitrate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AudioStop {
+    pub stream: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AudioLevel {
+    pub stream: u8,
+    pub rms: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Ping {
+    pub t: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Pong {
+    pub t: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ErrorMessage {
+    pub code: String,
+    pub message: String,
+}
+
+/// All control-plane messages. The `type` field is the discriminator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMessage {
+    Hello(Hello),
+    Auth(Auth),
+    AuthChallenge(AuthChallenge),
+    AuthProof(AuthProof),
+    AuthOk(AuthOk),
+    Config(Config),
+    AppList(AppList),
+    AppActivate(AppActivate),
+    TextPreview(TextPreview),
+    TextCommit(TextCommit),
+    TextCancel(TextCancel),
+    TextResult(TextResult),
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    FileOffer(FileOffer),
+    FileAccept(FileAccept),
+    FileChunk(FileChunk),
+    FileAck(FileAck),
+    FileComplete(FileComplete),
+    FileResult(FileResult),
+    FileCancel(FileCancel),
+    FileEntry(FileEntry),
+    FileList(FileList),
+    FileListResult(FileListResult),
+    FileFetch(FileFetch),
+    AudioStart(AudioStart),
+    AudioStop(AudioStop),
+    AudioTicket(AudioTicket),
+    AudioLevel(AudioLevel),
+    Ping(Ping),
+    Pong(Pong),
+    Error(ErrorMessage),
+}

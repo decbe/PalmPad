@@ -1,0 +1,30 @@
+[package]
+name = "palmpad-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "palmpad_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+palmpad-server = { path = "../../../crates/palmpad-server", features = ["audio"] }
+palmpad-core = { path = "../../../crates/palmpad-core" }
+palmpad-discovery = { path = "../../../crates/palmpad-discovery" }
+palmpad-input = { path = "../../../crates/palmpad-input" }
+palmpad-media = { path = "../../../crates/palmpad-media" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+if-addrs = "0.16.0"
+
+[workspace]

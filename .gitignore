@@ -1,0 +1,19 @@
+/target
+/web/node_modules
+/web/dist
+/web/.vite
+/apps/desktop/src-tauri/target
+/apps/desktop/node_modules
+/apps/mobile/node_modules
+/apps/mobile/src-tauri/target
+# generated Windows installer / portable build
+/dist
+# generated release artifacts and signing material — never commit
+/apps/mobile/release/
+/apps/mobile/signing/
+/apps/mobile/src-tauri/gen/android/keystore.properties
+/apps/mobile/src-tauri/gen/android/local.properties
+*.log
+.DS_Store
+.idea/
+.vscode/

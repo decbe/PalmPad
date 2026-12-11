@@ -1,0 +1,17 @@
+{
+  "name": "palmpad-desktop-shell",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Tauri v2 desktop shell for PalmPad",
+  "scripts": {
+    "web": "npm --prefix ../../web run build",
+    "bundle": "npm run web && tauri build",
+    "bundle:deb": "npm run web && tauri build --bundles deb",
+    "bundle:appimage": "npm run web && tauri build --bundles appimage",
+    "verify": "bash ../../scripts/verify-bundle.sh",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

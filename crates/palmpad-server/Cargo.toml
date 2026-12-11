@@ -1,0 +1,35 @@
+[package]
+name = "palmpad-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+palmpad-core = { path = "../palmpad-core" }
+palmpad-crypto = { path = "../palmpad-crypto" }
+palmpad-input = { path = "../palmpad-input" }
+palmpad-protocol = { path = "../palmpad-protocol" }
+palmpad-media = { path = "../palmpad-media" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex.workspace = true
+tower-http = { version = "0.6", features = ["fs"] }
+
+[features]
+# Opus encode/decode and PipeWire/PulseAudio capture for the audio lane.
+audio = ["palmpad-media/audio"]
+
+[dev-dependencies]
+tower.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

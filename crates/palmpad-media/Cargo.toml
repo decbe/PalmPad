@@ -1,0 +1,16 @@
+[package]
+name = "palmpad-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+audiopus = { version = "0.2", optional = true }
+
+[features]
+# Opus encoding and PipeWire/PulseAudio capture. Off by default so the CLI can
+# be built without it; `audiopus` vendors the Opus sources, and capture uses
+# the session's `pw-record`/`parec`, so no development packages are required.
+audio = ["dep:audiopus"]

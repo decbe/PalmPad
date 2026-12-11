@@ -1,0 +1,107 @@
+//! PC → phone audio contracts.
+//!
+//! Platform implementations land per OS; keeping the traits and the synthetic
+//! source here lets the server be tested without a sound card.
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("media is not supported on this platform")]
+    Unsupported,
+
+    #[error("capture failed: {0}")]
+    Capture(String),
+
+    #[error("encoder failed: {0}")]
+    Encode(String),
+
+    #[error("decoder failed: {0}")]
+    Decode(String),
+
+    #[error("device unavailable: {0}")]
+    Device(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u16,
+}
+
+impl AudioFormat {
+    pub const VOICE: Self = Self {
+        sample_rate: 48_000,
+        channels: 1,
+        frame_ms: 20,
+    };
+
+    pub fn samples_per_frame(&self) -> usize {
+        (self.sample_rate as usize * self.frame_ms as usize) / 1000 * self.channels as usize
+    }
+}
+
+/// A 16-bit PCM source (the PC's system audio, never its microphone).
+pub trait AudioSource: Send {
+    fn format(&self) -> AudioFormat;
+    fn read(&mut self, out: &mut [i16]) -> Result<usize, MediaError>;
+    fn stop(&mut self);
+}
+
+/// A 16-bit PCM sink (phone playback or PC monitor output).
+pub trait AudioSink: Send {
+    fn format(&self) -> AudioFormat;
+    fn write(&mut self, samples: &[i16]) -> Result<(), MediaError>;
+    fn stop(&mut self);
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+pub mod audio_source;
+#[cfg(feature = "audio")]
+pub mod opus;
+pub mod resample;
+
+pub use audio_source::{
+    AudioSourceFactory, SyntheticAudio, SyntheticAudioFactory, UnsupportedAudio,
+};
+
+#[cfg(feature = "audio")]
+pub use opus::{OpusDecoder, OpusEncoder, MAX_OPUS_PACKET};
+
+pub use resample::{rms, Resampler};
+
+/// Audio factory for the media lane. Requires the `audio` feature; the Linux
+/// backend shells out to `pw-record` (PipeWire) or `parec` (PulseAudio), so no
+/// ALSA development package is needed to build or run it.
+#[cfg(all(target_os = "linux", feature = "audio"))]
+pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
+    std::sync::Arc::new(linux::CommandAudioFactory::detect())
+}
+
+#[cfg(not(all(target_os = "linux", feature = "audio")))]
+pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
+    std::sync::Arc::new(UnsupportedAudio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_frame_is_twenty_ms() {
+        assert_eq!(AudioFormat::VOICE.samples_per_frame(), 960);
+    }
+
+    #[test]
+    fn stereo_frame_counts_both_channels() {
+        let format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            frame_ms: 20,
+        };
+        assert_eq!(format.samples_per_frame(), 1920);
+    }
+}

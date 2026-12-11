@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PalmPad</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar" aria-label="主导航">
+        <div class="brand">
+          <svg class="brand-logo" viewBox="0 0 1024 1024" aria-hidden="true">
+            <defs>
+              <linearGradient id="pp-brand-grad" x1="160" y1="112" x2="864" y2="832" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#22D3EE" />
+                <stop offset="1" stop-color="#5B6CFF" />
+              </linearGradient>
+            </defs>
+            <rect width="1024" height="1024" rx="224" fill="#0B1220" />
+            <rect x="192" y="144" width="640" height="480" rx="112" fill="none" stroke="url(#pp-brand-grad)" stroke-width="64" />
+            <circle cx="512" cy="384" r="92" fill="#E6FFFA" />
+            <rect x="352" y="728" width="64" height="104" rx="32" fill="#22D3EE" />
+            <rect x="480" y="664" width="64" height="168" rx="32" fill="url(#pp-brand-grad)" />
+            <rect x="608" y="728" width="64" height="104" rx="32" fill="#5B6CFF" />
+          </svg>
+          <div class="brand-copy">
+            <strong>PalmPad</strong>
+            <span>桌面控制台</span>
+          </div>
+        </div>
+
+        <nav class="nav" role="tablist" aria-label="功能分区">
+          <button type="button" class="nav-item active" data-tab="overview" role="tab" aria-selected="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+            </svg>
+            <span class="nav-label">概览配对</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="devices" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="7" y="2.5" width="10" height="19" rx="2.5" />
+              <path d="M11 18h2" />
+            </svg>
+            <span class="nav-label">设备管理</span>
+            <span class="nav-badge" id="nav-badge-devices">0</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="settings" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" />
+            </svg>
+            <span class="nav-label">触控与显示</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="apps" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="8" height="8" rx="2" />
+              <rect x="13" y="3" width="8" height="8" rx="2" />
+              <rect x="3" y="13" width="8" height="8" rx="2" />
+              <rect x="13" y="13" width="8" height="8" rx="2" />
+            </svg>
+            <span class="nav-label">应用快捷方式</span>
+            <span class="nav-badge" id="nav-badge-apps">0/12</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="audit" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <span class="nav-label">诊断与审计</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="live-pill">
+            <span class="dot" id="dot"></span>
+            <div class="live-copy">
+              <strong id="sidebar-status">服务运行中</strong>
+              <span id="bind" class="mono">0.0.0.0:12000</span>
+            </div>
+          </div>
+          <div class="sidebar-actions">
+            <button type="button" id="theme-toggle" class="icon-chip" title="切换明暗主题">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <span id="theme-label">主题：自动</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="topbar-title">
+            <h1 id="page-title">概览与配对</h1>
+            <p id="page-sub" class="muted">手机扫码即可加密连接，在旁查看实时输入状态。</p>
+          </div>
+          <div class="topbar-tools">
+            <div class="status-pill" id="top-lease-pill">控制中：无</div>
+            <button type="button" id="open-page" class="btn-secondary">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3" />
+              </svg>
+              <span>在浏览器打开</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="banner warn" id="input-warning" hidden></div>
+        <div class="banner error" id="error-banner" hidden><span id="error"></span></div>
+
+        <main class="main">
+          <!-- 视图 1：概览配对 -->
+          <section class="tab-panel active" data-panel="overview">
+            <div class="overview-grid">
+              <div class="card qr-card">
+                <div class="card-head">
+                  <div>
+                    <h2>配对手机</h2>
+                    <p class="card-sub">使用 PalmPad App 或浏览器扫码连接</p>
+                  </div>
+                  <button type="button" id="refresh-pairing" class="ghost">刷新二维码</button>
+                </div>
+
+                <div class="qr-stage">
+                  <div id="qr" class="qr">正在生成…</div>
+                  <div class="ttl-bar" title="配对令牌有效期 120 秒">
+                    <div class="ttl-track"><div class="ttl-fill" id="ttl-fill"></div></div>
+                    <span id="ttl-text" class="mono">120s</span>
+                  </div>
+                </div>
+
+                <div class="url-box">
+                  <span class="url-label">主配对地址</span>
+                  <div class="url-row">
+                    <p class="url" id="pair-url"></p>
+                    <button type="button" id="copy-main-url" class="ghost compact">复制</button>
+                  </div>
+                </div>
+
+                <div id="pair-urls" class="pair-urls" hidden></div>
+                <p class="muted tip-line">令牌一次性有效 120 秒。手机发起配对后，桌面端会自动弹出 6 位验证码供你核对。</p>
+              </div>
+
+              <div class="overview-side">
+                <div class="stats-grid">
+                  <div class="stat-card">
+                    <span class="stat-label">在线设备</span>
+                    <strong class="stat-value" id="stat-online">0</strong>
+                    <span class="stat-meta" id="stat-total">共 0 台已配对</span>
+                  </div>
+                  <div class="stat-card">
+                    <span class="stat-label">控制权归属</span>
+                    <strong class="stat-value text" id="stat-control">空闲</strong>
+                    <span class="stat-meta">同一时刻仅一台设备可操作</span>
+                  </div>
+                  <div class="stat-card">
+                    <span class="stat-label">输入注入后端</span>
+                    <strong class="stat-value text" id="stat-input">检测中…</strong>
+                    <span class="stat-meta" id="stat-input-frames">指针事件 0</span>
+                  </div>
+                  <div class="stat-card">
+                    <span class="stat-label">局域网自动发现</span>
+                    <strong class="stat-value text" id="stat-discovery">检测中…</strong>
+                    <span class="stat-meta" id="discovery">正在读取广播状态…</span>
+                  </div>
+                </div>
+
+                <div class="card guide-card">
+                  <div class="card-head">
+                    <h2>快速上手与注意事项</h2>
+                  </div>
+                  <ol class="steps-list">
+                    <li>
+                      <span class="step-num">1</span>
+                      <div>
+                        <strong>同网段扫码或自动发现</strong>
+                        <p class="muted">手机端打开 PalmPad App 会自动通过 mDNS / 广播寻找本机；网页端可直接扫码进入。</p>
+                      </div>
+                    </li>
+                    <li>
+                      <span class="step-num">2</span>
+                      <div>
+                        <strong>核对 6 位安全码（Noise 加密）</strong>
+                        <p class="muted">所有触控、键盘、文本与音频流量均采用端到端加密，首次配对请确认双端数字完全一致。</p>
+                      </div>
+                    </li>
+                    <li>
+                      <span class="step-num">3</span>
+                      <div>
+                        <strong>上屏前点击电脑目标输入框</strong>
+                        <p class="muted">若电脑焦点仍停留在 PalmPad 窗口，手机会提示上屏失败并自动保留草稿，防止误输入。</p>
+                      </div>
+                    </li>
+                  </ol>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 2：设备管理 -->
+          <section class="tab-panel" data-panel="devices" hidden>
+            <div class="card devices-card">
+              <div class="card-head">
+                <div>
+                  <h2>设备管理</h2>
+                  <p class="card-sub">管理已配对手机的接入状态与细粒度权限</p>
+                </div>
+                <button type="button" id="refresh-devices" class="ghost">刷新</button>
+              </div>
+
+              <div class="toolbar">
+                <div class="device-summary" id="device-summary">
+                  <span class="chip" id="count-total">0 台已配对</span>
+                  <span class="chip online" id="count-online">0 台在线</span>
+                  <span class="chip lease" id="count-lease">控制中：无</span>
+                </div>
+                <label class="search-box">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="m21 21-4.3-4.3" />
+                  </svg>
+                  <input type="search" id="device-filter" placeholder="按名称或 ID 过滤…" autocomplete="off" />
+                </label>
+              </div>
+
+              <div id="devices" class="devices">
+                <p class="muted">还没有设备。手机扫码配对后会出现在这里。</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 3：触控与显示设置 -->
+          <section class="tab-panel" data-panel="settings" hidden>
+            <div class="card settings-card">
+              <div class="card-head">
+                <div>
+                  <h2>输入与触控设置</h2>
+                  <p class="card-sub">修改后实时持久化并立即同步至所有在线手机</p>
+                </div>
+                <span class="save-badge" id="settings-status" role="status"></span>
+              </div>
+
+              <div class="settings-sections">
+                <div class="settings-block">
+                  <h3>文本上屏与发送</h3>
+                  <div class="settings-grid two">
+                    <label class="setting">
+                      <span class="setting-label">文本上屏方式</span>
+                      <select id="insert-mode">
+                        <option value="paste">剪贴板粘贴（推荐）</option>
+                        <option value="type">模拟键盘输入</option>
+                        <option value="direct">直接差分（边说边改）</option>
+                      </select>
+                      <span class="setting-hint">终端等不支持 Ctrl+V 的程序请选「模拟键盘输入」。</span>
+                    </label>
+
+                    <label class="setting">
+                      <span class="setting-label">手机默认发送模式</span>
+                      <select id="send-mode">
+                        <option value="auto">自动（点击发送即上屏）</option>
+                        <option value="manual">手动（在输入区审阅后发送）</option>
+                      </select>
+                      <span class="setting-hint">连接后手机端的默认模式，手机端仍可随时临时切换。</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="settings-block">
+                  <div class="block-head">
+                    <h3>触控板手感</h3>
+                    <div class="preset-group" role="group" aria-label="手感预设">
+                      <button type="button" class="preset-btn" data-preset="precision">精准办公</button>
+                      <button type="button" class="preset-btn" data-preset="balanced">均衡默认</button>
+                      <button type="button" class="preset-btn" data-preset="fast">大屏极速</button>
+                    </div>
+                  </div>
+                  <div class="settings-grid two">
+                    <label class="setting">
+                      <span class="setting-label">触控板灵敏度 <output id="pointer-sensitivity-value">1.6</output></span>
+                      <input id="pointer-sensitivity" type="range" min="0.5" max="3" step="0.05" value="1.6" />
+                      <span class="setting-hint">决定每滑动 1 像素手指距离对应的桌面光标移动倍率。</span>
+                    </label>
+
+                    <label class="setting">
+                      <span class="setting-label">指针加速 <output id="pointer-acceleration-value">0.35</output></span>
+                      <input id="pointer-acceleration" type="range" min="0" max="2" step="0.05" value="0.35" />
+                      <span class="setting-hint">慢速精确瞄准，快速甩动时自动跨越整块屏幕。</span>
+                    </label>
+
+                    <label class="setting">
+                      <span class="setting-label">惯性滑行 <output id="pointer-inertia-value">0.0</output></span>
+                      <input id="pointer-inertia" type="range" min="0" max="1.5" step="0.05" value="0" />
+                      <span class="setting-hint">保留滚动惯性余量；0 表示像实体触控板一样离手即停。</span>
+                    </label>
+
+                    <label class="setting-toggle">
+                      <div>
+                        <strong>三 / 四指全局手势</strong>
+                        <span>支持 Alt+Tab 切窗与 Alt+←/→ 前进后退</span>
+                      </div>
+                      <input id="pointer-gestures" type="checkbox" checked />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="settings-block">
+                  <div class="block-head">
+                    <h3>桌面输入 HUD</h3>
+                    <span class="setting-hint" id="input-hud-state">默认位置 · 主屏底部居中</span>
+                  </div>
+                  <label class="setting-toggle">
+                    <div>
+                      <strong>显示桌面输入 HUD</strong>
+                      <span>在桌面浮层实时预览手机正在输入的文字；关闭后文字上屏不受影响。</span>
+                    </div>
+                    <input id="input-hud-enabled" type="checkbox" checked />
+                  </label>
+                  <div class="hud-move-actions">
+                    <button type="button" id="input-hud-move" class="ghost">调整位置…</button>
+                    <button type="button" id="input-hud-reset" class="ghost">恢复底部居中</button>
+                    <span class="setting-hint">
+                      点「调整位置」后直接把 HUD 拖到想要的位置，再回来点「完成调整」；调整期间 HUD 会临时接收鼠标点击，完成后自动恢复点击穿透。
+                    </span>
+                  </div>
+                </div>
+
+                <div class="settings-block">
+                  <h3>手机端遥测 HUD</h3>
+                  <div class="hud-studio">
+                    <div class="hud-controls">
+                      <label class="setting">
+                        <span class="setting-label">HUD 显示形态</span>
+                        <select id="hud-mode">
+                          <option value="watermark">全屏淡字水印（触控区居中）</option>
+                          <option value="strip">顶部细条（含完整遥测变量）</option>
+                        </select>
+                        <span class="setting-hint">常驻在手机触控板上，完全只读且不拦截手指触控。</span>
+                      </label>
+
+                      <label class="setting">
+                        <span class="setting-label">HUD 透明度 <output id="hud-opacity-value">22%</output></span>
+                        <input id="hud-opacity" type="range" min="10" max="60" step="1" value="22" />
+                        <span class="setting-hint">范围 10% – 60%，水印模式建议 18%–28% 兼顾可读与清透。</span>
+                      </label>
+                    </div>
+
+                    <div class="hud-preview-box" aria-label="手机 HUD 实时效果预览">
+                      <div class="mini-phone" id="hud-preview-phone">
+                        <div class="mini-strip" id="hud-preview-strip">
+                          <span>已连接 · 12ms · 输入 linux-uinput</span>
+                          <span class="mini-vars">PALMPAD_TEXT_MODE=auto PALMPAD_LATENCY_MS=12</span>
+                        </div>
+                        <div class="mini-bar">
+                          <span class="mini-dot"></span>
+                          <b>PalmPad</b>
+                        </div>
+                        <div class="mini-pad">
+                          <div class="mini-watermark" id="hud-preview-watermark">已连接 · 12ms · 指针 320</div>
+                        </div>
+                        <div class="mini-composer"></div>
+                      </div>
+                      <span class="preview-caption">实时手机端效果预览</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 4：应用快捷方式 -->
+          <section class="tab-panel" data-panel="apps" hidden>
+            <div class="card apps-card">
+              <div class="card-head">
+                <div>
+                  <h2>应用快捷方式</h2>
+                  <p class="card-sub">选中的应用会出现在手机端顶部，点击即可唤醒已有窗口或启动应用（最多 12 个）</p>
+                </div>
+                <button type="button" id="refresh-apps" class="ghost">刷新列表</button>
+              </div>
+
+              <div class="toolbar">
+                <div class="apps-quota">
+                  <span class="muted" id="apps-note">0 个已选 / 0 个可用</span>
+                  <div class="quota-track"><div class="quota-fill" id="apps-quota-fill"></div></div>
+                </div>
+                <div class="apps-filter-tools">
+                  <div class="segmented" role="group" aria-label="筛选应用">
+                    <button type="button" class="seg-btn active" data-apps-view="all">全部</button>
+                    <button type="button" class="seg-btn" data-apps-view="selected">仅看已选</button>
+                  </div>
+                  <label class="search-box">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="11" cy="11" r="8" />
+                      <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input type="search" id="apps-filter" placeholder="按名称或 ID 过滤…" autocomplete="off" />
+                  </label>
+                </div>
+              </div>
+
+              <div id="apps" class="apps">
+                <p class="muted">正在读取应用列表…</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 5：诊断与审计 -->
+          <section class="tab-panel" data-panel="audit" hidden>
+            <div class="audit-stack">
+              <div class="card diag-card">
+                <div class="card-head">
+                  <div>
+                    <h2>系统运行环境</h2>
+                    <p class="card-sub">输入后端、目录路径与实时事件计数</p>
+                  </div>
+                </div>
+                <div class="diag-list">
+                  <div class="diag-row">
+                    <span class="diag-key">输入注入引擎</span>
+                    <span class="diag-val" id="input-name">正在检测…</span>
+                  </div>
+                  <div class="diag-row">
+                    <span class="diag-key">指针事件统计</span>
+                    <span class="diag-val mono" id="input-stats">指针事件 0</span>
+                  </div>
+                  <div class="diag-row">
+                    <span class="diag-key">数据与日志路径</span>
+                    <span class="diag-val mono" id="paths">正在读取…</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card audit-card">
+                <div class="card-head">
+                  <div>
+                    <h2>审计日志</h2>
+                    <p class="card-sub">记录配对、权限变更、文本/应用触发等安全事件</p>
+                  </div>
+                  <button type="button" id="refresh-audit" class="ghost">刷新</button>
+                </div>
+                <p class="audit-meta mono" id="audit-summary">正在读取…</p>
+                <div class="actions">
+                  <button type="button" id="export-audit">导出到数据目录</button>
+                  <button type="button" id="rotate-audit" class="ghost">立即轮转</button>
+                </div>
+                <p class="muted audit-note" id="audit-note"></p>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div class="modal" id="modal" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pending-title">
+        <div class="dialog-badge">安全配对验证</div>
+        <h2 id="pending-title">配对请求</h2>
+        <p class="muted" id="pending-name"></p>
+        <p class="code" id="pending-sas"></p>
+        <p class="muted">请核对手机屏幕显示的 6 位数字是否与上方完全一致；若不一致可能存在中间人拦截，请立即拒绝。</p>
+        <div class="actions end">
+          <button type="button" id="deny" class="ghost">拒绝</button>
+          <button type="button" id="approve">确认并允许</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal" id="confirm" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+        <h2 id="confirm-title">确认</h2>
+        <p class="muted" id="confirm-body"></p>
+        <div class="actions end">
+          <button type="button" id="confirm-no" class="ghost">取消</button>
+          <button type="button" id="confirm-yes" class="danger">撤销设备</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="main.js"></script>
+  </body>
+</html>

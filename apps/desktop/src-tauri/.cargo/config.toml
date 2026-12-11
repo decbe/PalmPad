@@ -1,0 +1,4 @@
+# Link the vendored Opus build statically so the desktop package does not need
+# libopus0 installed on the target machine.
+[env]
+OPUS_STATIC = "1"

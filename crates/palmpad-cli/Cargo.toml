@@ -1,0 +1,21 @@
+[package]
+name = "palmpad-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "palmpad"
+path = "src/main.rs"
+
+[dependencies]
+palmpad-core = { path = "../palmpad-core" }
+palmpad-discovery = { path = "../palmpad-discovery" }
+palmpad-input = { path = "../palmpad-input" }
+palmpad-media = { path = "../palmpad-media" }
+palmpad-server = { path = "../palmpad-server" }
+axum.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+qrcode = { version = "0.14", default-features = false }

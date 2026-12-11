@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#5B6CFF" />
+    <title>PalmPad</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <script>
+      // The Svelte 5 runtime calls String.prototype.replaceAll while mounting
+      // templates. Android WebView < 85 (e.g. 83 on Android 10) lacks it, which
+      // leaves the page blank. Define it before the module bundle runs.
+      if (!String.prototype.replaceAll) {
+        Object.defineProperty(String.prototype, "replaceAll", {
+          configurable: true,
+          writable: true,
+          value: function (search, replacement) {
+            if (search instanceof RegExp) {
+              if (!search.global) {
+                throw new TypeError("replaceAll must be called with a global RegExp");
+              }
+              return this.replace(search, replacement);
+            }
+            var string = String(this);
+            var find = String(search);
+            if (typeof replacement === "function") {
+              var out = "";
+              var index = 0;
+              var next;
+              while ((next = string.indexOf(find, index)) !== -1) {
+                out += string.slice(index, next) + replacement(find, next);
+                index = next + (find.length || 1);
+              }
+              return out + string.slice(index);
+            }
+            return string.split(find).join(String(replacement));
+          },
+        });
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,227 @@
+/**
+ * Ranking and auto-connect policy.
+ *
+ * The ranking is intentionally conservative: a PC whose key matches a saved
+ * pairing always wins; an unpaired PC never auto-connects because first
+ * pairing needs the PC-side SAS approval.
+ */
+
+import type { Address, DiscoverySource, FoundServer } from "./discovery";
+import type { KnownServer } from "./servers";
+
+export interface Candidate {
+  pk: string;
+  fp: string;
+  name: string;
+  addresses: Address[];
+  paired: boolean;
+  /** A live source saw it, or a probe reached the port. */
+  reachable: boolean;
+  inSubnet: boolean;
+  rttMs: number | null;
+  lastOk: number;
+  sources: DiscoverySource[];
+}
+
+interface Group {
+  pk: string;
+  fp: string;
+  name: string;
+  addresses: Map<string, Address & { local: boolean }>;
+  sources: Set<DiscoverySource>;
+  rttMs: number | null;
+  local: boolean;
+  reachable: boolean;
+  nameFromLiveSource: boolean;
+}
+
+export function rankTargets(
+  found: FoundServer[],
+  known: KnownServer[],
+  pageHostname?: string,
+): Candidate[] {
+  const groups = new Map<string, Group>();
+  for (const server of found) {
+    const key = server.pk || `fp:${server.fp}`;
+    const live = server.source !== "history" && server.source !== "manual";
+    const entry = groups.get(key) ?? {
+      pk: server.pk,
+      fp: server.fp,
+      name: server.name,
+      addresses: new Map(),
+      sources: new Set<DiscoverySource>(),
+      rttMs: null,
+      local: false,
+      reachable: false,
+      nameFromLiveSource: false,
+    };
+    if ((!entry.name || (!entry.nameFromLiveSource && live)) && server.name) {
+      entry.name = server.name;
+      entry.nameFromLiveSource = live || entry.nameFromLiveSource;
+    }
+    if (server.fp) entry.fp = server.fp;
+    const addressKey = `${server.address.host}:${server.address.port}`;
+    const previous = entry.addresses.get(addressKey);
+    entry.addresses.set(addressKey, {
+      host: server.address.host,
+      port: server.address.port,
+      local: Boolean(server.local) || Boolean(previous?.local),
+    });
+    entry.sources.add(server.source);
+    if (server.rttMs !== undefined && (entry.rttMs === null || server.rttMs < entry.rttMs)) {
+      entry.rttMs = server.rttMs;
+    }
+    if (server.local) entry.local = true;
+    if (live) entry.reachable = true;
+    groups.set(key, entry);
+  }
+
+  const candidates: Candidate[] = [];
+  for (const group of groups.values()) {
+    const saved = known.find((server) =>
+      group.pk ? server.pk === group.pk : server.fp === group.fp,
+    );
+    const addresses = [...group.addresses.values()].sort((left, right) =>
+      addressOrder(left, group.local, pageHostname),
+    );
+    candidates.push({
+      pk: group.pk,
+      fp: group.fp,
+      name: group.name || "PalmPad",
+      addresses: addresses.map(({ host, port }) => ({ host, port })),
+      paired: Boolean(saved),
+      reachable: group.reachable,
+      inSubnet:
+        addresses.some((address) => address.local) ||
+        addresses.some((address) => sameSubnet(address.host, pageHostname)),
+      rttMs: group.rttMs,
+      lastOk: saved?.lastOk ?? 0,
+      sources: [...group.sources].sort(),
+    });
+  }
+
+  candidates.sort((left, right) => {
+    const tier = (candidate: Candidate): number => {
+      if (candidate.paired && candidate.reachable) return 0;
+      if (candidate.paired) return 1;
+      if (candidate.reachable && candidate.inSubnet) return 2;
+      if (candidate.reachable) return 3;
+      return 4;
+    };
+    return (
+      tier(left) - tier(right) ||
+      right.lastOk - left.lastOk ||
+      (left.rttMs ?? Number.MAX_SAFE_INTEGER) - (right.rttMs ?? Number.MAX_SAFE_INTEGER) ||
+      left.name.localeCompare(right.name)
+    );
+  });
+  return candidates;
+}
+
+/**
+ * Exactly one paired candidate is safe to connect without asking. If several
+ * are present the user picks; if none are present a remembered address may be
+ * retried once (a stale address fails harmlessly and discovery corrects it).
+ */
+export function pickAutoTarget(candidates: Candidate[]): Candidate | null {
+  const presentPaired = candidates.filter((candidate) => candidate.paired && candidate.reachable);
+  if (presentPaired.length === 1) return presentPaired[0];
+  if (presentPaired.length > 1) return null;
+  const paired = candidates.filter((candidate) => candidate.paired);
+  return paired.length === 1 ? paired[0] : null;
+}
+
+export function candidateFromKnown(server: KnownServer): Candidate {
+  return {
+    pk: server.pk,
+    fp: server.fp,
+    name: server.name,
+    addresses: [{ host: server.host, port: server.port }],
+    paired: true,
+    reachable: false,
+    inSubnet: false,
+    rttMs: null,
+    lastOk: server.lastOk,
+    sources: ["history"],
+  };
+}
+
+/** Try addresses in order; the caller supplies a per-attempt timeout. */
+export async function tryAddresses<T>(
+  addresses: Address[],
+  connect: (address: Address) => Promise<T>,
+): Promise<T> {
+  let lastError: unknown;
+  for (const address of addresses) {
+    try {
+      return await connect(address);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("没有可连接地址");
+}
+
+/** `ms <= 0` means "no timeout" (first pairing waits for PC approval). */
+export function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeout?: () => void,
+): Promise<T> {
+  if (ms <= 0) return promise;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      onTimeout?.();
+      reject(new Error(`连接超时（${ms}ms）`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export function sameSubnet(host: string, other?: string): boolean {
+  const left = ipv4(host);
+  const right = other ? ipv4(other) : null;
+  if (!left || !right) return false;
+  return left[0] === right[0] && left[1] === right[1] && left[2] === right[2];
+}
+
+function ipv4(host: string): number[] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const numbers = parts.map(Number);
+  return numbers.every((part) => Number.isInteger(part) && part >= 0 && part <= 255)
+    ? numbers
+    : null;
+}
+
+function addressOrder(
+  address: Address & { local: boolean },
+  anyLocal: boolean,
+  pageHostname?: string,
+): number {
+  const local = address.local || sameSubnet(address.host, pageHostname);
+  if (anyLocal && !local) return 1;
+  if (local) return 0;
+  const ip = ipv4(address.host);
+  if (!ip) return 3;
+  if (ip[0] === 127) return 5;
+  if (ip[0] === 169 && ip[1] === 254) return 4;
+  if (
+    ip[0] === 10 ||
+    (ip[0] === 172 && ip[1] >= 16 && ip[1] <= 31) ||
+    (ip[0] === 192 && ip[1] === 168) ||
+    (ip[0] === 100 && ip[1] >= 64 && ip[1] <= 127)
+  ) {
+    return 0;
+  }
+  return 2;
+}
