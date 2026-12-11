@@ -2,8 +2,10 @@
 //!
 //! The shell owns the Rust server in-process: it serves the PWA for phones,
 //! shows the pairing QR, asks the local user to approve new devices, and edits
-//! device scopes. Tray support is left for when the Linux appindicator
-//! development package is available; the window is the MVP surface.
+//! device scopes. A system-tray icon keeps the server resident while the
+//! window is hidden; see [`tray`].
+
+mod tray;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +92,9 @@ impl PairingApprover for DesktopApprover {
                 name: device_name.to_owned(),
             },
         );
+        // The window may be hidden in the tray; the SAS prompt lives in the
+        // shell UI, so surface it instead of timing the pairing out unseen.
+        show_main_window(&self.handle);
         match receiver.recv_timeout(Duration::from_secs(120)) {
             Ok(approved) => approved,
             Err(RecvTimeoutError::Timeout) => {
@@ -434,12 +439,25 @@ fn set_hud(state: State<'_, DesktopState>, mode: String, opacity: f32) -> Result
 /// Show or hide the desktop input HUD. Text preview and commit keep working
 /// when it is off; only the overlay disappears.
 #[tauri::command]
-fn set_input_hud(state: State<'_, DesktopState>, enabled: bool) -> Result<Value, String> {
+fn set_input_hud(app: AppHandle, enabled: bool) -> Result<Value, String> {
+    set_input_hud_enabled(&app, enabled)
+}
+
+/// Persist and apply the desktop HUD switch. Shared by the settings page and
+/// the tray menu so both controls stay in sync.
+fn set_input_hud_enabled(app: &AppHandle, enabled: bool) -> Result<Value, String> {
+    let state = app.state::<DesktopState>();
     let mut settings = state.settings();
     settings.input_hud.enabled = enabled;
     let settings = state.store_settings(settings)?;
     state.input_hud.set_enabled(settings.input_hud.enabled)?;
-    Ok(input_hud_json(&settings))
+    if let Some(menu) = app.try_state::<tray::TrayMenu>() {
+        let _ = menu.hud.set_checked(settings.input_hud.enabled);
+    }
+    let payload = input_hud_json(&settings);
+    // An open settings page should reflect changes made from the tray.
+    let _ = app.emit("input-hud-changed", payload.clone());
+    Ok(payload)
 }
 
 /// Enter the drag-to-position mode: the HUD temporarily accepts pointer
@@ -662,10 +680,18 @@ fn default_input_hud_position(app: &AppHandle) -> Option<LogicalPosition<f64>> {
 /// paints the card (its bottom centre) still lands on a connected monitor.
 /// This catches unplugged monitors and resolution changes at startup.
 fn hud_position_visible(app: &AppHandle, window: &tauri::WebviewWindow, pos: HudPosition) -> bool {
+    // A window that has not been mapped yet can report a zero outer size, so
+    // fall back to the configured size (physical pixels) in that case.
+    let scale = window.scale_factor().unwrap_or(1.0);
     let size = window
         .outer_size()
+        .ok()
+        .filter(|size| size.width > 0 && size.height > 0)
         .map(|size| (size.width as i32, size.height as i32))
-        .unwrap_or((INPUT_HUD_WIDTH as i32, INPUT_HUD_HEIGHT as i32));
+        .unwrap_or((
+            (INPUT_HUD_WIDTH * scale) as i32,
+            (INPUT_HUD_HEIGHT * scale) as i32,
+        ));
     let anchor = (pos.x + size.0 / 2, pos.y + size.1 - 60);
     app.available_monitors()
         .map(|monitors| {
@@ -1058,9 +1084,8 @@ fn init_logging() {
     use tracing_subscriber::util::SubscriberInitExt;
 
     let filter = || {
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            "palmpad_server=info,palmpad_desktop_lib=info".into()
-        })
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "palmpad_server=info,palmpad_desktop_lib=info".into())
     };
     let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     match open_log_file() {
@@ -1081,6 +1106,27 @@ fn init_logging() {
                 .init();
         }
     }
+}
+
+/// Bring the shell window back from the tray (or from a minimised state).
+fn show_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // Show before unminimising: a window hidden while iconic may still be
+    // iconic when mapped again, and focus has to come last.
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// `PALMPAD_TRAY=off` disables the tray and keeps the old close-to-exit
+/// behaviour, for headless debugging and desktops without a tray.
+fn tray_enabled() -> bool {
+    !matches!(
+        std::env::var("PALMPAD_TRAY").as_deref(),
+        Ok("off") | Ok("0") | Ok("false")
+    )
 }
 
 pub fn run() {
@@ -1109,6 +1155,12 @@ pub fn run() {
 
     let focus = ShellFocus::new();
     let focus_for_setup = focus.clone();
+    // Shared with the window-event handler: until the tray icon exists,
+    // closing the window must keep exiting the process (otherwise a failed
+    // tray would leave PalmPad running with no way back).
+    let tray_ready = Arc::new(AtomicBool::new(false));
+    let tray_ready_setup = tray_ready.clone();
+    let tray_ready_events = tray_ready.clone();
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -1148,10 +1200,8 @@ pub fn run() {
                 port,
                 palmpad_core::PROTOCOL_VERSION,
             );
-            let presence = palmpad_discovery::start(
-                &advert,
-                &palmpad_discovery::PresenceOptions::from_env(),
-            );
+            let presence =
+                palmpad_discovery::start(&advert, &palmpad_discovery::PresenceOptions::from_env());
             {
                 let info = presence.info();
                 tracing::info!(?info, "discovery");
@@ -1187,19 +1237,47 @@ pub fn run() {
                 input_hud: hud_for_state,
                 text_sink,
             });
+            // The tray reads the persisted HUD switch, so it is created after
+            // DesktopState is managed. A missing AppIndicator runtime only
+            // disables the tray; startup continues and close keeps exiting.
+            if tray_enabled() {
+                if let Err(error) = tray::setup(app.handle(), tray_ready_setup.clone()) {
+                    tracing::warn!(
+                        %error,
+                        "system tray unavailable; closing the window will exit"
+                    );
+                }
+            }
             Ok(())
         })
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::Focused(focused) = event {
                 focus.observe(window.label(), *focused);
             }
-            // Closing the shell must end the process. The input HUD window is
-            // mapped permanently and hidden windows keep the event loop alive,
-            // so let Tauri's default "last window closed" rule never decide.
-            if window.label() == "main"
-                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
-            {
-                window.app_handle().exit(0);
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                // Hide to the tray instead of ending the process that keeps
+                // the phone connected. Without a tray icon there would be no
+                // way back, so fall back to the previous exit behaviour.
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if tray_ready_events.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        window.app_handle().exit(0);
+                    }
+                }
+                // Tauri has no minimised event; hide the window when the
+                // compositor reports the minimised state after a resize.
+                tauri::WindowEvent::Resized(_)
+                    if tray_ready_events.load(Ordering::SeqCst)
+                        && window.is_minimized().unwrap_or(false) =>
+                {
+                    let _ = window.hide();
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

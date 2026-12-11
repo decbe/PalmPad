@@ -26,6 +26,7 @@ hardware".
 | Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a |
 | Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` |
 | HUD click-through | ✅ | ✅ | ⚠️ | ⚠️ | n/a | n/a | n/a |
+| Tray / minimize-to-tray | ✅ notification area (compile-checked) | ✅ menu bar (compile-checked) | ✅ AppIndicator (verified) | ✅ AppIndicator (verified; GNOME needs the extension) | n/a | n/a | n/a |
 | Background audio | n/a | n/a | n/a | n/a | ⚠️ audio session + review | ✅ foreground service | ❌ |
 | mDNS advertisement (PC) | ✅ | ✅ | ✅ | ✅ | n/a | n/a | n/a |
 | LAN discovery (phone) | n/a | n/a | n/a | n/a | ⚠️ plist config; needs a macOS build | ✅ mDNS + beacon + deep scan | ⚠️ saved-address probe only |
@@ -46,6 +47,9 @@ supported.
 - Capture: Windows Graphics Capture is the primary path; fall back to
   `PrintWindow`/BitBlt only if needed.
 - Packaging: MSI or NSIS; WebView2 is required for the Tauri shell.
+- Tray: the shell uses Tauri's cross-platform tray API (notification area);
+  closing/minimising hides the window while the server keeps running. This
+  path is compile-checked only until a Windows host runs it.
 - Status: `palmpad-input/src/windows.rs` implements SendInput keys/pointer/
   wheel, `KEYEVENTF_UNICODE` text, paste with clipboard restore and the Win32
   clipboard. It passes `cargo check/clippy --target x86_64-pc-windows-gnu`;
@@ -60,6 +64,8 @@ supported.
   device; document this instead of pretending it works.
 - Mic requires `NSMicrophoneUsageDescription`.
 - Packaging: signed and notarized DMG; TestFlight/Ad Hoc for the phone app.
+- Tray: a menu-bar item using the same Tauri tray API; close/minimise hides
+  the window and keeps the server resident. Compile-checked only for now.
 - Status: `palmpad-input/src/macos.rs` implements CGEvent keys/pointer/wheel,
   chunked Unicode text, Cmd+V paste with clipboard restore and `arboard`
   clipboard access. It passes `cargo check/clippy --target
@@ -91,6 +97,16 @@ supported.
 - Window capture requires the desktop portal (PipeWire). Automatic "current
   window" capture may show a picker or be unavailable; the UI must say so.
 - Clipboard: `wl-clipboard`.
+- Tray: AppIndicator via `libayatana-appindicator3-1` (dlopen'd at
+  runtime; the Tauri bundler additionally needs
+  `libayatana-appindicator3-dev` at release-build time to detect the
+  library and add the deb dependency). GNOME only shows the icon with the
+  `gnome-shell-extension-appindicator` extension enabled (Debian UUID
+  `ubuntu-appindicators@ubuntu.com`; upstream
+  `appindicatorsupport@rgcjonas.gmail.com`); KDE shows it natively. Closing or
+  minimising hides the window, the server keeps running, and the tray menu
+  restores it or quits. If the icon cannot be created, closing the window
+  falls back to exiting.
 - HUD click-through depends on the compositor. The desktop shell maps the
   input HUD once, after its page loads, and keeps it mapped: GNOME/Wayland
   gives a newly mapped `always_on_top` toplevel keyboard focus even with

@@ -18,6 +18,12 @@ cargo --version && node --version && npm --version
 # Tauri v2 Linux dependencies (GTK3 + WebKitGTK 4.1)
 sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev
 
+# AppIndicator: the tray runtime, plus the -dev package the Tauri bundler needs
+# to detect the library and add the deb dependency
+sudo apt install libayatana-appindicator3-1 libayatana-appindicator3-dev
+# GNOME only: show tray icons (installed with the deb as a Recommends)
+sudo apt install gnome-shell-extension-appindicator
+
 # to inspect the deb in the verification step
 sudo apt install dpkg
 ```
@@ -154,6 +160,18 @@ chmod +x PalmPad_0.1.0_amd64.AppImage
 udev rule and its `postinst` reloads udev, loads `uinput` and grants the active
 desktop user access. The AppImage cannot install system files, so AppImage
 users still need to run `sudo bash scripts/setup-uinput.sh` once.
+
+Closing or minimising the window hides it to the system tray; the server keeps
+running and the tray menu restores the window or quits. The deb depends on
+`libayatana-appindicator3-1` (the binary loads it at runtime) and recommends
+`gnome-shell-extension-appindicator`, because GNOME does not draw AppIndicator
+icons without that extension; enable it once with `gnome-extensions enable
+<uuid>` (Debian's package uses `ubuntu-appindicators@ubuntu.com`, upstream uses
+`appindicatorsupport@rgcjonas.gmail.com`; `gnome-extensions list --system`
+prints the right one). A shell restart or re-login is needed if the extension
+was installed after the session started. AppImage users must install both
+packages themselves. `PALMPAD_TRAY=off` disables the tray and restores
+close-to-exit.
 
 The shell binds `0.0.0.0:12000` by default (`PALMPAD_PORT` overrides it) and
 prints/serves the pairing QR. Data (device registry, identity key, audit log,

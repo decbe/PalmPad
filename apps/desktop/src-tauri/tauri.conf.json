@@ -43,6 +43,9 @@
       "deb": {
         "section": "utils",
         "priority": "optional",
+        "recommends": [
+          "gnome-shell-extension-appindicator"
+        ],
         "files": {
           "/etc/udev/rules.d/99-palmpad-uinput.rules": "linux/99-palmpad-uinput.rules"
         },

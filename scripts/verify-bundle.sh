@@ -45,9 +45,11 @@ deps="$(printf '%s\n' "$fields" | sed -n 's/^Depends: //p')"
 printf '%s\n' "$deps" | grep -q 'libgtk-3-0' || fail "the deb does not depend on libgtk-3-0"
 printf '%s\n' "$deps" | grep -q 'libwebkit2gtk-4\.1-0' ||
   fail "the deb does not depend on webkit2gtk-4.1-0"
+printf '%s\n' "$deps" | grep -q 'libayatana-appindicator3-1' ||
+  fail "the deb does not depend on libayatana-appindicator3-1 (tray icon)"
 dups="$(printf '%s' "$deps" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | sort | uniq -d)"
 [ -z "$dups" ] || fail "duplicate dependencies: $dups"
-ok "depends on GTK3 + WebKitGTK 4.1 without duplicates"
+ok "depends on GTK3 + WebKitGTK 4.1 + AppIndicator without duplicates"
 
 contents="$(dpkg-deb -c "$deb")"
 printf '%s\n' "$contents" | grep -q 'usr/bin/palmpad-desktop$' ||

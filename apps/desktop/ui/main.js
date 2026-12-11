@@ -579,6 +579,13 @@ async function initSettings() {
   $("input-hud-move").addEventListener("click", () => void toggleInputHudMove());
   $("input-hud-reset").addEventListener("click", () => void resetInputHudPosition());
 
+  // The tray menu can toggle the desktop HUD while this page is open.
+  await listen("input-hud-changed", (event) => {
+    const state = event.payload || {};
+    if (!state.enabled) inputHudMoving = false;
+    applyInputHud(state);
+  });
+
   for (const id of ["pointer-sensitivity", "pointer-acceleration", "pointer-inertia"]) {
     $(id).addEventListener("input", renderPointerLabels);
     $(id).addEventListener("change", savePointer);

@@ -76,7 +76,7 @@ audio continuity, and Windows `ShellExecuteW` runtime behaviour.
 | Rust↔TS cross-language tests | done | `web/tests/cross-language.test.ts` |
 | Android native shell | partial | Tauri v2 debug APK built; emulator verified XX pairing, text commit, IK reconnect. Transport still in WebView; QR scan/foreground service/Rust host pending |
 | iOS native shell | blocked | requires macOS + Xcode |
-| Desktop shell/tray | partial | `apps/desktop`: Tauri v2 window with pairing QR, SAS approval, scope editing, HUD style and app shortcut picker; embedded server verified (health, pairing, audit). Tray needs `libayatana-appindicator3-dev` |
+| Desktop shell/tray | done (Linux) | `apps/desktop`: Tauri v2 window with pairing QR, SAS approval, scope editing, HUD style and app shortcut picker; embedded server verified (health, pairing, audit). Tray icon with close/minimise-to-tray, HUD toggle and quit; icon creation + hide behaviour verified on Linux, menu needs the GNOME appindicator extension enabled; Windows/macOS code-level only |
 
 ### M2 — remote, files, clipboard, multi-device
 
@@ -125,7 +125,8 @@ audio continuity, and Windows `ShellExecuteW` runtime behaviour.
 | Rust Android targets | rustup | aarch64/armv7/x86_64/i686 |
 | Emulator + system image | `~/Android/Sdk` | installing via sdkmanager |
 | GTK3 + WebKitGTK 4.1 + libsoup3 dev | installed | `pkg-config` reports gtk+-3.0 3.24, webkit2gtk-4.1 2.54, libsoup-3.0 3.6; desktop shell builds |
-| `libayatana-appindicator3-dev` | missing | blocks only the system tray; the window shell works |
+| `libayatana-appindicator3` runtime | installed | loaded at runtime via dlopen by `libappindicator-sys` |
+| `libayatana-appindicator3-dev` | installed | the Tauri CLI needs it (pkg-config) to add the deb tray dependency; the Rust build itself does not |
 | Xcode / iOS simulator | missing | requires macOS |
 
 `~/.bashrc` exports `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` and adds the
@@ -189,6 +190,7 @@ share folder, and Linux installers (`npm run bundle` → deb + AppImage, checked
 `scripts/verify-bundle.sh`; `docs/packaging.md`). Code signing, the updater,
 Windows/macOS installers and Android/iOS release distribution are not started.
 The Windows/macOS input backends are written and type-check clean but have not
-run on hardware; the iOS shell and the desktop tray are blocked by the missing
-macOS toolchain and `libayatana-appindicator3`. The plan's own estimate is 9–13
-months for two people; this workspace is not there yet.
+run on hardware; the tray exists on Linux and is compile-level only on
+Windows/macOS; the iOS shell still needs the missing macOS toolchain. The
+plan's own estimate is 9–13 months for two people; this workspace is not there
+yet.

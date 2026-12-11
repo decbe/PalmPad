@@ -27,9 +27,15 @@ edits device scopes.
   sensitivity / acceleration / inertia / gesture toggle. Every change is
   sanitized, persisted to `settings.json`, applied to the running server and
   pushed to connected phones without a reconnect.
-- Closing the main window exits the process. The input HUD stays mapped for
-  its whole life, so Tauri's "last window closed" rule would never fire; the
-  close handler calls `exit(0)` explicitly.
+- System tray: minimising the window, or closing it with ×, hides it to the
+  tray while the server, input injection and paired phones keep running. The
+  tray menu restores the window (`show → unminimize → focus`), toggles the
+  desktop input HUD, and is the only explicit quit path; left-clicking the
+  icon toggles the window on Windows/macOS (Linux AppIndicator opens the menu
+  on any click). A pairing request surfaces the window automatically so the
+  SAS prompt is never missed. `PALMPAD_TRAY=off` disables the tray and keeps
+  the old close-to-exit behaviour. If the icon cannot be created (missing
+  AppIndicator runtime), startup continues and closing the window exits.
 - Focus guard: text is pasted into whatever window has keyboard focus. If a
   commit arrives while the PalmPad window (or its HUD) owns the focus, the
   sink returns a failure with "先在电脑上点一下要输入的位置" instead of
@@ -71,7 +77,13 @@ PALMPAD_WEB_DIR=../../../web/dist cargo run
 Environment: `PALMPAD_PORT`, `PALMPAD_DATA_DIR`, `PALMPAD_DOWNLOAD_DIR`,
 `PALMPAD_WEB_DIR`, `PALMPAD_PREVIEW`, `PALMPAD_AUDIO` (on by default;
 `off` or `synthetic` override), `PALMPAD_CLIPBOARD`,
-`PALMPAD_CLIPBOARD_WATCH`.
+`PALMPAD_CLIPBOARD_WATCH`, `PALMPAD_TRAY` (`off` disables the tray).
+
+Linux notes: the tray uses the AppIndicator runtime
+(`libayatana-appindicator3-1`); bundling additionally needs
+`libayatana-appindicator3-dev` so the Tauri CLI can detect it.
+GNOME needs the `gnome-shell-extension-appindicator` extension to draw the
+icon.
 
 ## Installers (Linux)
 
@@ -95,9 +107,8 @@ prints SHA-256 digests. Details and prerequisites: `docs/packaging.md`.
 
 ## Not yet done
 
-- System tray: Tauri's tray needs `libayatana-appindicator3-dev`, which is not
-  installed here; the window covers the MVP surface. Install it and add the
-  `tray-icon` feature for autostart/HUD.
+- Autostart (launch at login). The tray exists; starting the shell silently
+  with the window hidden is still to be wired.
 - Code signing, the updater, and Windows/macOS installers (the bundler config
   only lists Linux targets).
 - The webview still loads the local settings UI only; the phone PWA is served
