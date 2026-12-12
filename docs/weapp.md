@@ -5,8 +5,9 @@ same protocol and TypeScript core as the PWA: one control socket and, while
 audio is on, one media socket. No extra server endpoint is needed.
 
 Status: development/experience build for self-use. It is not submitted for
-review. Full feature set: text, all touchpad gestures, app shortcuts, send
-history, HUD, file upload from a WeChat chat, and PC system audio.
+review. Full feature set: text, voice input (WechatSI speech recognition), all
+touchpad gestures, app shortcuts, send history, HUD, file upload from a WeChat
+chat, and PC system audio.
 
 ---
 
@@ -17,6 +18,7 @@ history, HUD, file upload from a WeChat chat, and PC system audio.
 | Mini-program project | `apps/weapp/` | Open this folder in DevTools |
 | Pages / WXSS | `apps/weapp/miniprogram/` | single `pages/home`; sheets for session/apps/history |
 | Icon PNGs | `apps/weapp/miniprogram/assets/icons/` | PWA tones × light/dark, official brand PNG |
+| Voice recognition | WechatSI plugin | speech-to-text, text only, real device |
 | Runtime polyfills | `apps/weapp/miniprogram/lib/runtime.js` | UTF-8, base64, synchronous random pool |
 | Generated core bundle | `apps/weapp/miniprogram/lib/palmpad.js` | esbuild CJS, committed |
 | Bundle entry | `web/src/weapp/index.ts` | exports the session/audio/transport API |
@@ -181,8 +183,37 @@ composition intermediate states to the PC. `maxlength="-1"`, paste from the
 clipboard, send history and the 17-key F-key/navigation drawer are available.
 `auto_send` follows the PC's config.
 
-Live text binding (`text_live_v1`), clipboard images and microphone capture
-are not implemented in the mini program.
+Live text binding (`text_live_v1`), clipboard images and microphone audio
+uplink to the PC are not implemented in the mini program; voice input is
+converted to text on the phone through WechatSI instead (see below).
+
+### Voice input (ASR)
+
+The mic button uses the official **微信同声传译 / WechatSI** plugin
+(`wx069ba97219f66d99`). Speech stays on WeChat's recognition service; the mini
+program never uploads microphone audio to the PalmPad PC. Partial results are
+written into the composer as they arrive, and the final result replaces them
+when the user taps the mic again or the 60 s limit is reached. Nothing is sent
+automatically — edit the text, then press send.
+
+Prerequisites:
+
+1. On mp.weixin.qq.com open 设置 → 第三方设置 → 插件管理 → 添加插件 and add
+   “微信同声传译” (`wx069ba97219f66d99`).
+2. Keep `app.json`'s `plugins.WechatSI.version` equal to a version the console
+   lists (currently `0.3.5`; the official sample still shows `0.0.7`).
+3. The `scope.record` permission is declared in `app.json`; the first tap asks
+   for microphone access. If it was denied, the client offers 去设置.
+4. Add the microphone/recording purpose to the mini program's privacy guide
+   (用户隐私保护指引). Development builds usually work without it, but review
+   and release builds require it.
+
+The WechatSI plugin does not run in the DevTools simulator. Test voice input
+with 预览/真机调试 on a phone. If `requirePlugin("WechatSI")` throws (plugin
+not added to the account), tapping the mic shows the console setup steps as a
+native modal instead of failing silently. The server-side ASR pipeline
+described in `docs/m3-status.md` was removed in protocol v2 and is unrelated
+to this path.
 
 ### Files
 
