@@ -6,9 +6,9 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::response::Response;
 use palmpad_core::{
-    decode_control, encode_control, AppList, AudioCodec, AudioTicket, AuthChallenge, AuthOk,
-    ClientRole, Config, ControlMessage, ErrorMessage, FileAccept, FileAck, FileListResult,
-    FileResult, FileStatus, Hello, HistoryList, MouseAction, MouseButton, MouseEvent, Pong,
+    decode_control, encode_control, AppList, AudioTicket, AuthChallenge, AuthOk, ClientRole,
+    Config, ControlMessage, ErrorMessage, FileAccept, FileAck, FileListResult, FileResult,
+    FileStatus, Hello, HistoryList, MouseAction, MouseButton, MouseEvent, Pong,
     TextFieldListResult, TextResult, TextStatus, TextTarget, TextTargetStatus, PROTOCOL_VERSION,
     TEXT_LIVE_CAPABILITY,
 };
@@ -685,9 +685,8 @@ async fn handle_frame(
             if !device.has_scope("audio") {
                 return Ok(denied(state, device, "audio"));
             }
-            let codec = start.codec.unwrap_or(AudioCodec::Opus);
             let Some(ticket) =
-                state.issue_audio_ticket(&device.id, session_generation, start.bitrate, codec)
+                state.issue_audio_ticket(&device.id, session_generation, start.bitrate)
             else {
                 let (code, message) = if state.audio_factory().is_none() {
                     (
@@ -708,7 +707,7 @@ async fn handle_frame(
             state.audit(
                 "audio_start",
                 Some(device),
-                serde_json::json!({ "bitrate": start.bitrate, "codec": codec }),
+                serde_json::json!({ "bitrate": start.bitrate }),
             );
             Ok(vec![ControlMessage::AudioTicket(AudioTicket {
                 ticket,
@@ -717,7 +716,6 @@ async fn handle_frame(
                 frame_ms: 20,
                 bitrate: start.bitrate,
                 expires_ms: crate::state::MEDIA_TICKET_TTL.as_millis() as u64,
-                codec,
             })])
         }
         ControlMessage::AudioStop(_) => Ok(Vec::new()),

@@ -1,8 +1,6 @@
 use crate::FrameError;
 
 pub const KIND_AUDIO_OPUS: u8 = 0x10;
-/// Raw signed 16-bit little-endian PCM, used by the WeChat mini program.
-pub const KIND_PCM_S16LE: u8 = 0x11;
 
 /// `kind(1) + stream(1) + seq(4) + pts_ms(8) + flags(1)`.
 pub const MEDIA_HEADER_LEN: usize = 15;
@@ -30,22 +28,6 @@ impl MediaFrame {
             pts_ms,
             flags: 0,
             payload: opus,
-        }
-    }
-
-    /// Pack one 20 ms PCM frame as little-endian i16 samples.
-    pub fn pcm(stream: u8, seq: u32, pts_ms: u64, samples: &[i16]) -> Self {
-        let mut payload = Vec::with_capacity(samples.len() * 2);
-        for sample in samples {
-            payload.extend_from_slice(&sample.to_le_bytes());
-        }
-        Self {
-            kind: KIND_PCM_S16LE,
-            stream,
-            seq,
-            pts_ms,
-            flags: 0,
-            payload,
         }
     }
 
@@ -85,26 +67,6 @@ mod tests {
         let decoded = MediaFrame::decode(&frame.encode()).unwrap();
         assert_eq!(decoded, frame);
         assert_eq!(decoded.kind, KIND_AUDIO_OPUS);
-    }
-
-    #[test]
-    fn pcm_round_trips() {
-        let frame = MediaFrame::pcm(1, 9, 42, &[0, 1, -1, i16::MAX, i16::MIN]);
-        let decoded = MediaFrame::decode(&frame.encode()).unwrap();
-        assert_eq!(decoded.kind, KIND_PCM_S16LE);
-        assert_eq!(decoded.payload.len(), 10);
-        assert_eq!(
-            i16::from_le_bytes([decoded.payload[0], decoded.payload[1]]),
-            0
-        );
-        assert_eq!(
-            i16::from_le_bytes([decoded.payload[2], decoded.payload[3]]),
-            1
-        );
-        assert_eq!(
-            i16::from_le_bytes([decoded.payload[4], decoded.payload[5]]),
-            -1
-        );
     }
 
     #[test]

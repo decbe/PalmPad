@@ -12,25 +12,25 @@ hardware".
 
 ## 1. Capability matrix
 
-| Capability | Windows | macOS | Linux X11 | Linux Wayland | iOS native | Android native | PWA | WeChat mini program |
-|---|---|---|---|---|---|---|---|---|
-| Text paste | ✅ SendInput + clipboard | ✅ CGEvent + clipboard | ✅ XTest + clipboard | ✅ wl-clipboard + uinput paste | ✅ host API | ✅ host API | ✅ (HTTP: clipboard restricted) | ✅ `text_commit` |
-| Unicode typing | ✅ SendInput | ✅ CGEvent | ⚠️ xdotool/wtype | ⚠️ wtype/uinput keymap | ✅ host API | ✅ host API | ❌ | ✅ host-side |
-| Direct preview typing | ✅ | ✅ | ⚠️ | ❌/limited | ✅ host API | ✅ host API | ❌ | ✅ host-side |
-| Key/mouse injection | ✅ | ✅ Accessibility | ✅ XTest/uinput | ✅ uinput | n/a (phone is client) | n/a | n/a | n/a |
-| Focus detection | ✅ GetForegroundWindow + GetGUIThreadInfo | ✅ AXUIElement | ✅ `_NET_ACTIVE_WINDOW` | ⚠️ compositor/AT-SPI | n/a | n/a | n/a | n/a |
-| Live text mirroring (field binding) | ❌ `unsupported` (UIA not wired) | ❌ `unsupported` (AX not wired) | ✅ AT-SPI: bind, read, caret/selection, mirror | ⚠️ AT-SPI bridge (GTK/Qt usually; Chromium needs a11y flags) | n/a | n/a | ✅ client when the host advertises `text_live_v1` and the device has `fields` | ❌ not implemented |
-| Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context | ⚠️ `wx.getClipboardData` (system prompt) |
-| Clipboard image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ❌ |
-| Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames | ❌ removed |
-| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | plays frames | ✅ PCM, foreground only |
-| Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a | n/a |
-| Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` | ❌ not implemented |
-| HUD click-through | ✅ | ✅ | ⚠️ | ⚠️ | n/a | n/a | n/a | n/a |
-| Tray / minimize-to-tray | ✅ notification area (compile-checked) | ✅ menu bar (compile-checked) | ✅ AppIndicator (verified) | ✅ AppIndicator (verified; GNOME needs the extension) | n/a | n/a | n/a | n/a |
-| Background audio | n/a | n/a | n/a | n/a | ⚠️ audio session + review | ✅ foreground service | ❌ | ❌ 5 s suspend |
-| mDNS advertisement (PC) | ✅ | ✅ | ✅ | ✅ | n/a | n/a | n/a | n/a |
-| LAN discovery (phone) | n/a | n/a | n/a | n/a | ⚠️ plist config; needs a macOS build | ✅ mDNS + beacon + deep scan | ⚠️ saved-address probe only | ✅ UDP beacon + QR (no mDNS) |
+| Capability | Windows | macOS | Linux X11 | Linux Wayland | iOS native | Android native | PWA |
+|---|---|---|---|---|---|---|---|
+| Text paste | ✅ SendInput + clipboard | ✅ CGEvent + clipboard | ✅ XTest + clipboard | ✅ wl-clipboard + uinput paste | ✅ host API | ✅ host API | ✅ (HTTP: clipboard restricted) |
+| Unicode typing | ✅ SendInput | ✅ CGEvent | ⚠️ xdotool/wtype | ⚠️ wtype/uinput keymap | ✅ host API | ✅ host API | ❌ |
+| Direct preview typing | ✅ | ✅ | ⚠️ | ❌/limited | ✅ host API | ✅ host API | ❌ |
+| Key/mouse injection | ✅ | ✅ Accessibility | ✅ XTest/uinput | ✅ uinput | n/a (phone is client) | n/a | n/a |
+| Focus detection | ✅ GetForegroundWindow + GetGUIThreadInfo | ✅ AXUIElement | ✅ `_NET_ACTIVE_WINDOW` | ⚠️ compositor/AT-SPI | n/a | n/a | n/a |
+| Live text mirroring (field binding) | ❌ `unsupported` (UIA not wired) | ❌ `unsupported` (AX not wired) | ✅ AT-SPI: bind, read, caret/selection, mirror | ⚠️ AT-SPI bridge (GTK/Qt usually; Chromium needs a11y flags) | n/a | n/a | ✅ client when the host advertises `text_live_v1` and the device has `fields` |
+| Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context |
+| Clipboard image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ |
+| Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames |
+| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | plays frames |
+| Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a |
+| Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` |
+| HUD click-through | ✅ | ✅ | ⚠️ | ⚠️ | n/a | n/a | n/a |
+| Tray / minimize-to-tray | ✅ notification area (compile-checked) | ✅ menu bar (compile-checked) | ✅ AppIndicator (verified) | ✅ AppIndicator (verified; GNOME needs the extension) | n/a | n/a | n/a |
+| Background audio | n/a | n/a | n/a | n/a | ⚠️ audio session + review | ✅ foreground service | ❌ |
+| mDNS advertisement (PC) | ✅ | ✅ | ✅ | ✅ | n/a | n/a | n/a |
+| LAN discovery (phone) | n/a | n/a | n/a | n/a | ⚠️ plist config; needs a macOS build | ✅ mDNS + beacon + deep scan | ⚠️ saved-address probe only |
 
 Legend: ✅ first-class, ⚠️ conditional/needs a portal or permission, ❌ not
 supported.
@@ -151,33 +151,6 @@ supported.
   target Android version.
 - Distribution: signed APK first; Play Store later.
 
-### WeChat mini program
-
-- Runs in WeChat's dual-thread JS runtime. The control socket and the media
-  socket are the only connections; the UI sends pointer frames directly from
-  `touchmove` without a `setData` round-trip.
-- LAN `ws://` to a same-subnet, non-local IP is allowed by the WeChat
-  exception, so no TLS or domain allowlist is needed. TLS and server domain
-  checks are not involved on that path.
-- Text, pointer, apps, history, files and PC audio work. File input comes from
-  `wx.chooseMessageFile`, not a file picker. Live text binding
-  (`text_live_v1`) and microphone capture are not implemented.
-- Audio is PCM s16le (`kind 0x11`) played with `wx.createWebAudioContext`;
-  `live-player` cannot carry the stream and there is no Opus decoder. Output
-  latency is roughly 150–300 ms. WeChat suspends the JS thread after ~5 s in
-  the background, so audio is foreground-only; the client stops it on hide
-  and re-requests a ticket on show.
-- No mDNS: discovery uses the UDP beacon on 12001, `/health` probes, QR and a
-  typed address. iOS asks for local-network permission; guest Wi-Fi/AP
-  isolation blocks everything.
-- Base library 2.24.0+ is required (BigInt-backed X25519, UDP sockets). The
-  runtime polyfills `TextEncoder`/`TextDecoder` and a synchronous random pool.
-  `wx.createWebAudioContext` is feature-detected; without it audio is disabled
-  and the rest keeps working.
-- Publishing needs an enterprise entity, a suitable category and a privacy
-  policy (clipboard/files). The current build is for development/experience
-  use only.
-
 ### PWA
 
 - Over HTTP: text/remote/files/preview/PC→phone audio playback work; microphone,
@@ -208,10 +181,6 @@ supported.
   never authenticates a server by itself.
 - The PWA cannot do mDNS or broadcast. It probes saved addresses, relies on the
   Noise IK handshake for identity, and still uses the QR for first pairing.
-- The WeChat mini program cannot do mDNS either. It sends the UDP broadcast
-  beacon, probes `/health`, scans a QR with `wx.scanCode`, or accepts a typed
-  `host:port`; saved servers reconnect with IK. The beacon reply carries the
-  real TCP port, so the 12000–12099 fallback stays invisible.
 - Firewall: the first launch must prompt the user to allow inbound TCP on the
   chosen port. Windows Firewall and macOS application firewall are the common
   blockers.
@@ -220,28 +189,22 @@ supported.
 
 ---
 
-## 4. WeChat mini program (implemented)
-
-`apps/weapp` is a full companion client: text, full touchpad gestures, app
-shortcuts, history, HUD, files and foreground PC audio. It reuses the shared
-TypeScript core (Noise/lanes/touchpad/pointer) bundled by esbuild; no Taro or
-uni-app build step is involved.
+## 4. Mini program (future, not MVP)
 
 | Item | Fact |
 |---|---|
 | LAN WebSocket | `wx.connectSocket` can use `ws://IP:PORT` when same subnet and IP != phone IP; no wss/domain check |
-| Concurrency | 5 WebSocket connections (the client uses 2) |
+| Concurrency | 5 WebSocket connections |
 | Background | JS thread suspended after 5 s; socket dies; reconnect on foreground |
-| iOS discovery | WeChat 7.0.18+ disables mDNS; UDP beacon, QR/manual IP |
+| iOS discovery | WeChat 7.0.18+ disables mDNS; QR/manual IP only |
 | `web-view` | Cannot load `http://192.168.x.x`; requires HTTPS + ICP domain |
-| Composition events | Only Skyline + base library 3.2.0+; WebView has none. The client uses a send model, not live IME binding |
-| PC→phone audio | PCM s16le `kind 0x11` via `wx.createWebAudioContext`; 150–300 ms latency, foreground only |
-| File input | `wx.chooseMessageFile` from a WeChat chat; `readFile(position,length)` + BLAKE3 upload |
-| Voice | Not implemented; `RecorderManager` + `onFrameRecorded` remains a possible later uplink |
-| Review | Enterprise entity, category fit, remote-control wording and clipboard/file privacy policy risk |
+| Composition events | Only Skyline + base library 3.2.0+; WebView has none |
+| PC→phone audio | Not viable for real-time: `live-player` is RTMP/FLV + category-gated; WebAudio PCM has 150–300 ms latency |
+| Voice | `RecorderManager` + `onFrameRecorded` → PC ASR; WechatSI real-time partials are deprecated |
+| Review | Enterprise entity, category fit, remote-control wording risk |
 
-The client is self-use (development/experience build) for now; see
-`docs/weapp.md` for the DevTools workflow and the physical-device checklist.
+Conclusion: a future mini program can be a text/control/files companion, not a
+full audio client.
 
 ---
 
@@ -260,9 +223,3 @@ The client is self-use (development/experience build) for now; see
 
 CI runners cannot exercise interactive input or capture reliably; those rows are
 manual release checks with a recorded checklist.
-
-The WeChat mini program is exercised automatically against the real Rust CLI
-with a fake `wx` object (`web/tests/weapp-session.test.ts`: XX pairing, SAS,
-Chinese text, file upload byte-for-byte) plus isolated tests for the runtime
-polyfills, pairing parser, storage and the PCM player. DevTools, emulator and
-physical-device runs are manual; the checklist lives in `docs/weapp.md`.

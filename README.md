@@ -2,9 +2,9 @@
 
 手机即触控板、键盘与音频端点。Your phone is the trackpad for your PC.
 
-Rust core + native mobile shell + PWA fallback + WeChat mini program for
-PalmPad. This workspace is independent of the existing Python PhoneMic app; it
-does not modify or replace it.
+Rust core + native mobile shell + PWA fallback for PalmPad. This workspace is
+independent of the existing Python PhoneMic app; it does not modify or replace
+it.
 
 ## Status: phone client reduced to one screen; protocol v4
 
@@ -50,17 +50,6 @@ What the phone does today:
   the phone waits silently and resumes on the next touch/key press. A device
   has at most one audio stream: a newer session or ticket retires the old one,
   and a replaced tab receives `superseded` instead of reconnecting in a loop.
-  The WeChat mini program cannot decode Opus, so it requests the same lane as
-  PCM s16le (`kind 0x11`); the PWA/native path is unchanged.
-- **WeChat mini program**: a full companion client in `apps/weapp` with text,
-  the complete touchpad gesture set, app shortcuts, history, HUD, file upload
-  from a WeChat chat and foreground PC audio. Its single-screen UI is a
-  one-to-one port of the PWA (same palette, spacing, top pill, setup/pairing,
-  pad, composer, sheets and preferences); the brand mark is the official
-  web/iOS PNG. It reuses this repository's TypeScript core through an esbuild
-  bundle, connects over the WeChat LAN `ws://` exception, and pairs via UDP
-  discovery/QR/SAS. Audio is foreground-only (WeChat suspends the JS thread
-  after ~5 s); see `docs/weapp.md`.
 
 Removed from the phone (and from the protocol): speech recognition (ASR),
 window preview/video capture, the clipboard control plane, declarative panels,
@@ -68,14 +57,12 @@ the virtual joystick, the letter keyboard page and the eight-tab navigation.
 The `InputBackend` clipboard primitives stay because paste-mode insertion uses
 them.
 
-**File transfer is hidden in the PWA, not deleted.** The transfer/share code,
-`file_*` messages, the `files` scope and their tests all remain; the PWA simply
-has no entry point for them yet. The WeChat mini program does expose file
-upload from a chat and uses the same messages.
+**File transfer is hidden, not deleted.** The transfer/share code, `file_*`
+messages, the `files` scope and their tests all remain; the phone simply has no
+entry point for them yet, so they can be re-exposed without protocol work.
 
-`PROTOCOL_VERSION` is **4**: v4 drops the audio source choice, live text
-(`text_live_v1`) is negotiated through Hello capabilities, and the optional
-audio `codec` field (`opus`/`pcm_s16_le`) is additive, all without a version
+`PROTOCOL_VERSION` is **4**: v4 drops the audio source choice, and live text
+(`text_live_v1`) is negotiated through Hello capabilities without a version
 bump. An old cached page receives an explicit `unsupported` only when the
 versions differ; older phones simply do not see the binding UI.
 
@@ -120,12 +107,6 @@ What is implemented:
   touchpad
   gesture model, pointer acceleration/inertia, the HUD formatter and the
   keyboard model.
-- `apps/weapp`: native WeChat mini program (WXML/WXSS/JS) reusing the
-  TypeScript core through an esbuild bundle. Full feature set including
-  foreground PCM audio; runtime polyfills for real-device `TextEncoder` and
-  synchronous randomness; fake-`wx` end-to-end tests against the real CLI.
-  `web/src/weapp/` holds the adapter/session/audio code; `docs/weapp.md`
-  covers the build, DevTools flow and device limits.
 
 ## Layout
 
@@ -141,13 +122,9 @@ crates/
 apps/
   desktop/              Tauri v2 PC shell: QR, approval, scopes, apps, HUD
   mobile/               Tauri v2 Android/iOS shell (M1/M2)
-  weapp/                native WeChat mini program (generated core bundle)
 web/                    Svelte 5 PWA: home screen, full-screen touchpad, HUD
-  src/weapp/            mini-program adapter, session controller, PCM player
 docs/
   protocol.md           wire protocol v4
-  weapp.md              mini-program build, DevTools, features and limits
-  adr/0002-weapp-companion.md  why a native mini program and PCM audio
   security.md           threat model + handshake + scopes
   platform-matrix.md    per-OS capability matrix and fallbacks
   m0-status.md          toolchain and spike status
@@ -192,28 +169,6 @@ docs/
 PWA 不支持 mDNS/广播，只能用已保存地址做连通性探测和无限重连；首次配对仍靠
 电脑上的二维码。
 
-## 微信小程序
-
-`apps/weapp` 是原生微信小程序客户端：文本、触控板全手势、应用快捷方式、发送
-历史、HUD、从微信聊天选文件上传、PC 系统音频（PCM，仅前台）。它复用同一套
-TypeScript 协议核心（esbuild 打成 CommonJS bundle，产物已提交），因此 Win10
-虚拟机里的开发者工具通过共享文件夹直接打开即可，不需要安装 Node。
-
-```bash
-cd web
-npm ci
-npm run build:weapp && npm run check:weapp
-
-# 服务端；音频需要 audio feature（桌面壳已启用）
-cargo run -p palmpad-cli --features audio -- 0.0.0.0:12000
-```
-
-在开发者工具中打开 `apps/weapp`（AppID `wx6d8e33143b3e4b89`），本地设置勾选
-“不校验合法域名…”、开启 ES6/增强编译；手机与电脑同一 Wi-Fi，防火墙放行
-TCP 12000–12099 与 UDP 12001，iOS 首次连接允许“本地网络”。首次配对在电脑上
-确认 6 位 SAS，之后自动 IK 重连。音频约 150–300ms 延迟，微信切后台约 5 秒后
-暂停；详细步骤、限制与真机清单见 [`docs/weapp.md`](docs/weapp.md)。
-
 ## Linux input on Wayland
 
 Wayland compositors do not deliver XTEST events to native windows. The deb
@@ -235,13 +190,12 @@ apps and the phone shows a warning. See `docs/linux-input.md`.
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace                      # 277 tests
-cargo test --workspace --all-features       # 286 tests (ignored live tests need pw-record or parec)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                      # 245 tests
+cargo test --workspace --all-features       # 252 tests (ignored live tests need pw-record or parec)
 cargo clippy --target x86_64-pc-windows-gnu -p palmpad-input --all-targets -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml   # 8 tests
-cd web && npm run check && npm test && npm run build           # 112 tests
-npm run build:weapp && npm run check:weapp                     # mini-program bundle
+cd web && npm run check && npm test && npm run build           # 58 tests
 
 # Discovery smoke test: start the server in one terminal, then
 cargo run -p palmpad-cli -- 0.0.0.0:12000
@@ -251,20 +205,19 @@ cargo run -p palmpad-discovery --example discover
 cd apps/desktop && npm ci && npm run bundle && npm run verify
 ```
 
-277 Rust tests (286 with the `audio` feature), 8 desktop-shell tests and 112 web
+245 Rust tests (252 with the `audio` feature), 8 desktop-shell tests and 58 web
 tests run today. See `docs/m1-status.md`, `docs/m2-status.md` and
 `docs/m3-status.md` for usage, limits and what is still missing;
-`docs/packaging.md` covers the installers, `docs/weapp.md` the mini program and
-`docs/plan-status.md` audits every milestone.
+`docs/packaging.md` covers the installers and `docs/plan-status.md` audits every
+milestone.
 
 ## Scope guard
 
 - Default voice input is still the phone IME; there is no ASR pipeline in this
   workspace any more.
-- The PWA UI is deliberately single-screen; file transfer and clipboard
-  controls are not exposed there, though their implementation (files) or
-  primitives (clipboard) remain. The mini program does expose file upload.
-- The WeChat mini program is a development/experience build for self-use, not
-  a submitted release. It is foreground-only for audio and cannot bind live
-  text fields or capture the microphone.
+- The phone UI is deliberately single-screen; file transfer and clipboard
+  controls are not exposed, though their implementation (files) or primitives
+  (clipboard) remain.
+- The WeChat mini program is **not** in the MVP. The LAN `ws://` exception is
+  documented for a future text/control/files companion, not for audio.
 - No production deployment is performed by this workspace.

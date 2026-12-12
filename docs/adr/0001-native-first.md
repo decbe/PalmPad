@@ -41,8 +41,6 @@ crypto, and host crates across the server, desktop shell, and mobile shell.
 
 The WeChat LAN exception allows `ws://IP:PORT` for same-subnet, non-local IPs,
 which makes a text/control/files companion technically viable. It cannot carry
-the Opus stream (`live-player` is RTMP/FLV and category-gated), it suspends
-after 5 s in the background, and review requires an enterprise entity. It was
-therefore not in the original MVP. **Superseded for the mini program by
-[ADR 0002](0002-weapp-companion.md):** a PCM s16le branch makes foreground
-audio possible, and the full companion client was built.
+real-time PC audio (`live-player` is RTMP/FLV and category-gated; WebAudio PCM
+is 150–300 ms), it suspends after 5 s in the background, and review requires an
+enterprise entity. It is therefore not in the MVP.

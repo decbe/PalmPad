@@ -18,7 +18,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::response::Response;
-use palmpad_core::AudioCodec;
 use palmpad_crypto::{Direction, LaneCipher};
 #[cfg(feature = "audio")]
 use palmpad_protocol::MediaFrame;
@@ -60,25 +59,23 @@ pub async fn handle_media(mut socket: WebSocket, state: Arc<AppState>, ticket: O
     };
 
     match redeemed.kind.clone() {
-        MediaTicketKind::Audio { bitrate, codec } => {
-            stream_audio(socket, state, redeemed, tx, bitrate, codec).await;
+        MediaTicketKind::Audio { bitrate } => {
+            stream_audio(socket, state, redeemed, tx, bitrate).await;
         }
     }
 }
 
-/// Stream audio from the configured capture factory.
+/// Stream Opus audio from the configured capture factory.
 ///
 /// Without the `audio` cargo feature the encoder is unavailable, so the lane
 /// explains that instead of sending silence. With it, each loop iteration
-/// captures one 20 ms frame, encodes it (Opus) or packs it (PCM s16le), and
-/// paces to real time.
+/// captures one 20 ms frame, encodes it, and paces to real time.
 async fn stream_audio(
     mut socket: WebSocket,
     state: Arc<AppState>,
     redeemed: RedeemedMedia,
     mut tx: LaneCipher,
     bitrate: u32,
-    codec: AudioCodec,
 ) {
     let session_generation = redeemed.session_generation;
     let audio_epoch = redeemed.audio_epoch;
@@ -94,7 +91,6 @@ async fn stream_audio(
         let _ = (
             factory,
             bitrate,
-            codec,
             format,
             session_generation,
             audio_epoch,
@@ -104,7 +100,7 @@ async fn stream_audio(
         state.audit("audio_denied", Some(&device), serde_json::json!({}));
         reject(
             &mut socket,
-            "this build has no audio encoder (rebuild with --features audio)",
+            "this build has no Opus encoder (rebuild with --features audio)",
         )
         .await;
     }
@@ -126,32 +122,28 @@ async fn stream_audio(
                 return;
             }
         };
-        let mut encoder = if codec == AudioCodec::Opus {
-            match palmpad_media::OpusEncoder::new(format, bitrate) {
-                Ok(encoder) => Some(encoder),
-                Err(error) => {
-                    // The factory opened a real capture; a custom AudioSource is
-                    // not required to stop in Drop, so release it before returning.
-                    if let Ok(mut capture) = capture.lock() {
-                        capture.stop();
-                    }
-                    state.audit(
-                        "audio_denied",
-                        Some(&device),
-                        serde_json::json!({ "reason": "encoder_error", "detail": error.to_string() }),
-                    );
-                    reject(&mut socket, &format!("opus init failed: {error}")).await;
-                    return;
+        let mut encoder = match palmpad_media::OpusEncoder::new(format, bitrate) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                // The factory opened a real capture; a custom AudioSource is
+                // not required to stop in Drop, so release it before returning.
+                if let Ok(mut capture) = capture.lock() {
+                    capture.stop();
                 }
+                state.audit(
+                    "audio_denied",
+                    Some(&device),
+                    serde_json::json!({ "reason": "encoder_error", "detail": error.to_string() }),
+                );
+                reject(&mut socket, &format!("opus init failed: {error}")).await;
+                return;
             }
-        } else {
-            None
         };
 
         state.audit(
             "audio_stream",
             Some(&device),
-            serde_json::json!({ "bitrate": bitrate, "source": "system", "codec": codec }),
+            serde_json::json!({ "bitrate": bitrate, "source": "system" }),
         );
 
         let frame_samples = format.samples_per_frame();
@@ -219,18 +211,13 @@ async fn stream_audio(
                     break;
                 }
             };
-            let packet: Option<Vec<u8>> = if codec == AudioCodec::Opus {
-                let encoder = encoder.as_mut().expect("opus encoder initialized");
-                match encoder.encode(&samples[..read]) {
-                    Ok(packet) => Some(packet),
-                    Err(error) => {
-                        tracing::warn!(%error, "opus encode failed");
-                        reason = "encode_error";
-                        break;
-                    }
+            let packet = match encoder.encode(&samples[..read]) {
+                Ok(packet) => packet,
+                Err(error) => {
+                    tracing::warn!(%error, "opus encode failed");
+                    reason = "encode_error";
+                    break;
                 }
-            } else {
-                None
             };
             // The capture read and encode can take a while; check the lease
             // once more right before putting a frame on the wire so a stream
@@ -251,10 +238,7 @@ async fn stream_audio(
                 }
             }
             seq = seq.wrapping_add(1);
-            let frame = match packet {
-                Some(packet) => MediaFrame::audio(1, seq, unix_millis(), packet),
-                None => MediaFrame::pcm(1, seq, unix_millis(), &samples[..read]),
-            };
+            let frame = MediaFrame::audio(1, seq, unix_millis(), packet);
             match tx.seal(&frame.encode()) {
                 Ok(sealed) => {
                     if socket.send(Message::Binary(sealed.into())).await.is_err() {

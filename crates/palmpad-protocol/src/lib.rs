@@ -8,7 +8,7 @@ pub mod fast;
 pub mod media;
 
 pub use fast::{FastPointer, FAST_POINTER_LEN, KIND_FAST_POINTER};
-pub use media::{MediaFrame, KIND_AUDIO_OPUS, KIND_PCM_S16LE, MEDIA_HEADER_LEN};
+pub use media::{MediaFrame, KIND_AUDIO_OPUS, MEDIA_HEADER_LEN};
 
 use thiserror::Error;
 

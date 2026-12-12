@@ -8,12 +8,6 @@
 > accepted sockets set `TCP_NODELAY`, the capture queue is capped at 250 ms and
 > the phone adds an adaptive 20–120 ms playout cushion. The preview and ASR
 > sections below are historical.
->
-> **Update 2026-12-13 (mini program).** `audio_start` gained an optional
-> `codec`; the default is still Opus (`kind 0x10`). The WeChat mini program
-> requests `pcm_s16_le` and receives raw `kind 0x11` frames (48 kHz
-> mono, 20 ms, 1920 B) because it has no Opus decoder. The PWA/native Opus path
-> is unchanged; see `docs/weapp.md` and `docs/protocol.md`.
 
 M3 turned the phone into a remote screen for the current PC window and added
 speech. Three of the four M3 pieces are implemented: **preview end to end**,

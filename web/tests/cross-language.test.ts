@@ -13,7 +13,7 @@ import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 
-import { PalmpadClient, type FileSource, type SocketLike } from "../src/lib/client";
+import { PalmpadClient, type SocketLike } from "../src/lib/client";
 import { generateKeyPair } from "../src/lib/noise";
 import { AudioStream } from "../src/lib/audio";
 import { decodeMediaFrame, KIND_AUDIO_OPUS, mediaUrl } from "../src/lib/media";
@@ -128,7 +128,6 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
 
   const identity = generateKeyPair();
   let sas = "";
-  const configs: Array<{ key: string; value: unknown }> = [];
   const client = new PalmpadClient();
   const info = await client.connect({
     url: `ws://127.0.0.1:${port}/ws/control`,
@@ -138,13 +137,10 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     socketFactory,
     handlers: {
       onSas: (code) => (sas = code),
-      onConfig: (key, value) => configs.push({ key, value }),
     },
   });
 
   expect(sas).toMatch(/^\d{6}$/);
-  // The first config (auto_send) must reach the app, not be dropped in connect.
-  expect(configs.some((entry) => entry.key === "auto_send")).toBe(true);
   expect(info.deviceId).toHaveLength(16);
   expect(info.serverPublicKey).toHaveLength(32);
 
@@ -193,24 +189,6 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
   expect(saved.length).toBe(payload.length);
   expect(Buffer.compare(saved, Buffer.from(payload))).toBe(0);
 
-  // The mini program uploads through a FileSource instead of a browser File.
-  const sourcePayload = new Uint8Array(300 * 1024);
-  for (let index = 0; index < sourcePayload.length; index += 1) {
-    sourcePayload[index] = (index * 17 + 3) % 256;
-  }
-  const source: FileSource = {
-    name: "source-upload.bin",
-    size: sourcePayload.length,
-    type: "application/octet-stream",
-    async read(offset: number, length: number): Promise<Uint8Array> {
-      return sourcePayload.slice(offset, Math.min(offset + length, sourcePayload.length));
-    },
-  };
-  const fromSource = await again.uploadSource(source, { chunkSize: 64 * 1024 });
-  expect(fromSource.status).toBe("done");
-  const savedSource = readFileSync(fromSource.path!);
-  expect(Buffer.compare(savedSource, Buffer.from(sourcePayload))).toBe(0);
-
   // Audio lane: a ticket from the control lane, then Opus frames over the same
   // /ws/media endpoint. The media keys come from the same Noise transcript.
   const hash = again.handshakeHash();
@@ -238,7 +216,7 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     audioSocket.onerror = () => reject(new Error("audio socket error"));
   });
   if (typeof firstAudio === "string") {
-    expect(firstAudio).toContain("audio encoder");
+    expect(firstAudio).toContain("Opus encoder");
   } else {
     expect(firstAudio).toBeGreaterThan(0);
   }

@@ -2,7 +2,6 @@
 
 import { fromHex, hex } from "./bytes";
 import { generateKeyPair, type KeyPair } from "./noise";
-import { browserStorage, type StorageLike } from "./storageLike";
 
 const STORAGE_KEY = "palmpad.identity.v1";
 
@@ -21,10 +20,9 @@ export interface StoredState {
   deviceName?: string;
 }
 
-export function loadState(storage?: StorageLike): StoredState {
-  const target = storage ?? browserStorage();
+export function loadState(): StoredState {
   try {
-    const raw = target?.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as StoredShape;
       const identity = {
@@ -46,13 +44,11 @@ export function loadState(storage?: StorageLike): StoredState {
     // Corrupt or unavailable storage: fall through to a fresh identity.
   }
   const identity = generateKeyPair();
-  save({ identity }, storage);
+  save({ identity });
   return { identity };
 }
 
-export function save(state: StoredState, storage?: StorageLike): void {
-  const target = storage ?? browserStorage();
-  if (!target) return;
+export function save(state: StoredState): void {
   const value: StoredShape = {
     secretKey: hex(state.identity.secretKey),
     publicKey: hex(state.identity.publicKey),
@@ -61,16 +57,15 @@ export function save(state: StoredState, storage?: StorageLike): void {
     deviceName: state.deviceName,
   };
   try {
-    target.setItem(STORAGE_KEY, JSON.stringify(value));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
   } catch {
     // Private mode or quota: pairing will not survive this page load.
   }
 }
 
-export function forget(storage?: StorageLike): void {
-  const target = storage ?? browserStorage();
+export function forget(): void {
   try {
-    target?.removeItem(STORAGE_KEY);
+    localStorage.removeItem(STORAGE_KEY);
   } catch {
     // Nothing to do.
   }

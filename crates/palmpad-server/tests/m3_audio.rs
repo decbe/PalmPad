@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
-    decode_control, encode_control, AudioCodec, AudioStart, Auth, AuthChallenge, ClientRole,
-    ControlMessage, Hello, PROTOCOL_VERSION,
+    decode_control, encode_control, AudioStart, Auth, AuthChallenge, ClientRole, ControlMessage,
+    Hello, PROTOCOL_VERSION,
 };
 use palmpad_crypto::{Direction, Handshake, LaneCipher, StaticKeypair};
 use palmpad_input::UnsupportedBackend;
 use palmpad_media::{AudioFormat, SyntheticAudioFactory};
-use palmpad_protocol::{MediaFrame, KIND_AUDIO_OPUS, KIND_PCM_S16LE};
+use palmpad_protocol::{MediaFrame, KIND_AUDIO_OPUS};
 use palmpad_server::pairing::AutoApprover;
 use palmpad_server::{app, AppState, MemoryDeviceStore, RecordingTextSink};
 use tokio::net::TcpListener;
@@ -171,7 +171,6 @@ async fn request_ticket(
             channels: 1,
             frame_ms: 20,
             bitrate: 48_000,
-            codec: None,
         }),
     )
     .await;
@@ -259,11 +258,11 @@ async fn saw_superseded(ws: &mut Ws, rx: &mut LaneCipher) -> bool {
         }
         match tokio::time::timeout(remaining, ws.next()).await {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                if let Ok(ControlMessage::Error(error)) =
-                    decode_control(&rx.open(&bytes).unwrap_or_default())
-                {
-                    if error.code == "superseded" {
-                        return true;
+                if let Ok(message) = decode_control(&rx.open(&bytes).unwrap_or_default()) {
+                    if let ControlMessage::Error(error) = message {
+                        if error.code == "superseded" {
+                            return true;
+                        }
                     }
                 }
             }
@@ -287,7 +286,6 @@ async fn audio_start_returns_a_ticket_and_metadata() {
             channels: 1,
             frame_ms: 20,
             bitrate: 48_000,
-            codec: None,
         }),
     )
     .await;
@@ -298,7 +296,6 @@ async fn audio_start_returns_a_ticket_and_metadata() {
             assert_eq!(ticket.channels, 1);
             assert_eq!(ticket.frame_ms, 20);
             assert_eq!(ticket.bitrate, 48_000);
-            assert_eq!(ticket.codec, AudioCodec::Opus);
             assert!(ticket.expires_ms > 0);
 
             let url = server.media_url(&ticket.ticket);
@@ -317,7 +314,7 @@ async fn audio_start_returns_a_ticket_and_metadata() {
                     if cfg!(feature = "audio") {
                         panic!("audio feature must stream frames, got: {text}");
                     }
-                    assert!(text.contains("audio encoder"), "{text}");
+                    assert!(text.contains("Opus encoder"), "{text}");
                 }
                 Message::Binary(bytes) => {
                     if !cfg!(feature = "audio") {
@@ -337,50 +334,6 @@ async fn audio_start_returns_a_ticket_and_metadata() {
         }
         other => panic!("expected an audio ticket, got {other:?}"),
     }
-}
-
-/// The mini program asks for PCM and expects 960 mono i16 samples per 20 ms.
-#[cfg(feature = "audio")]
-#[tokio::test]
-async fn pcm_ticket_streams_1920_byte_frames() {
-    let server = start().await;
-    let keys = StaticKeypair::generate().unwrap();
-    let (mut ws, mut tx, mut rx, hash) = pair(&server, &keys).await;
-
-    send_lane(
-        &mut ws,
-        &mut tx,
-        &ControlMessage::AudioStart(AudioStart {
-            sample_rate: 48_000,
-            channels: 1,
-            frame_ms: 20,
-            bitrate: 48_000,
-            codec: Some(AudioCodec::PcmS16Le),
-        }),
-    )
-    .await;
-    let ticket = match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::AudioTicket(ticket) => ticket,
-        other => panic!("expected an audio ticket, got {other:?}"),
-    };
-    assert_eq!(ticket.codec, AudioCodec::PcmS16Le);
-
-    let (mut media, _) = connect_async(server.media_url(&ticket.ticket))
-        .await
-        .unwrap();
-    let (_, mut media_rx) =
-        LaneCipher::for_peer(&hash, b"media", Direction::InitiatorToResponder).unwrap();
-    let mut non_zero = false;
-    for _ in 0..8 {
-        let frame = next_media(&mut media, &mut media_rx).await;
-        assert_eq!(frame.kind, KIND_PCM_S16LE);
-        assert_eq!(frame.stream, 1);
-        assert_eq!(frame.payload.len(), 960 * 2);
-        if frame.payload.iter().any(|byte| *byte != 0) {
-            non_zero = true;
-        }
-    }
-    assert!(non_zero, "the synthetic PCM source sent only silence");
 }
 
 /// The lane must deliver 20 ms frames at 20 ms intervals. Sleeping *after*
@@ -499,7 +452,7 @@ async fn a_reconnect_supersedes_the_old_session_and_its_ticket() {
         Message::Text(text) => {
             // Without the audio feature the current session is still allowed
             // to open the lane; it only lacks the encoder.
-            assert!(text.contains("audio encoder"), "{text}");
+            assert!(text.contains("Opus encoder"), "{text}");
         }
         other => panic!("unexpected media frame: {other:?}"),
     }
@@ -523,7 +476,6 @@ async fn the_audio_lane_keeps_real_time_pace() {
             channels: 1,
             frame_ms: 20,
             bitrate: 48_000,
-            codec: None,
         }),
     )
     .await;
@@ -618,7 +570,6 @@ async fn audio_requires_the_scope() {
             channels: 1,
             frame_ms: 20,
             bitrate: 32_000,
-            codec: None,
         }),
     )
     .await;
@@ -654,7 +605,6 @@ async fn live_system_audio_reaches_the_media_lane() {
             channels: 1,
             frame_ms: 20,
             bitrate: 48_000,
-            codec: None,
         }),
     )
     .await;
