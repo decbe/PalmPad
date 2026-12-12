@@ -204,6 +204,14 @@ verify file transfer on a real phone.
   adaptive cushion, fade-in after underruns and sample-scaled volume. It works
   in the foreground only and adds roughly 150–300 ms of output latency; it is
   suitable for music/video, not for monitoring.
+- The audio context is created and `resume()`d synchronously inside the audio
+  toggle / connect tap. If WeChat still leaves it suspended (base library
+  2.25.3+, iOS 17.5+ high-performance mode), the client retries and recreates
+  it once; a persistent failure is reported as "音频：…" and shown in the
+  session sheet's 音频 row.
+- iPhone 静音键会静音 `WebAudioContext`（`wx.setInnerAudioOption` 不作用于
+  WebAudio），媒体音量为 0 时同样无声。先关静音键、调高音量，再看音频行是否
+  为“播放中”。
 - On hide the client closes the media socket; on show it requests a new ticket.
   A call/alarm interruption also stops the stream and fetches a fresh ticket
   when it ends; the WebAudio clock freezes while suspended, so resuming the
@@ -276,7 +284,8 @@ Do not `require("./lib/palmpad.js")` before `runtime.install()` and
 | Connects then drops every few seconds | Another session took the lease (`superseded`); close the other tab/phone. Check PC firewall/port changes |
 | Audio button says unsupported | Base library < 2.19 or `wx.createWebAudioContext` unavailable; update WeChat/DevTools |
 | Audio error "not PCM" | Server is old; rebuild with the PCM codec and enable `--features audio` |
-| Audio silent | PC audio feature enabled? `PALMPAD_AUDIO=off`? System is playing to the default sink? Volume/audio focus? |
+| Audio silent | Session sheet 音频 row: “播放中” means frames arrive — turn off the iPhone silent switch, raise media volume, check the output route; “未开启” means tap the speaker again (the context must start from a tap) |
+| Audio row shows an error | Read the “音频：…” toast. `audio capture is not configured` → start the PC with `--features audio` / the desktop shell; `音频未启动` → tap the speaker again and check the silent switch |
 | File picker empty in simulator | `chooseMessageFile` needs a real WeChat chat; test on a phone |
 | Bundle errors about `TextEncoder` / `crypto` | `app.js` must install/seed the runtime before requiring `lib/palmpad.js` |
 | `Cannot convert a BigInt value to a number` at `montgomery` | DevTools transpiles `**` to `Math.pow`, which rejects BigInt. Rebuild with `npm run build:weapp` (it precomputes @noble/curves' X25519 range constants); `npm run check:weapp` rejects any BigInt `**` regression |

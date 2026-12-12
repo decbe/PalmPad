@@ -20,6 +20,7 @@ export const KIND_PCM_S16LE = 0x11;
 const PREBUFFER_FRAMES = 3;
 const MAX_QUEUED_FRAMES = 12;
 const FADE_IN_SECONDS = 0.02;
+const RESUME_RETRY_MS = 250;
 
 interface AudioBufferLike {
   duration: number;
@@ -97,6 +98,60 @@ export class MiniAudio {
     this.volume = Math.min(1, Math.max(0, volume));
   }
 
+  /**
+   * Create/resume the context synchronously from a user gesture (the audio
+   * toggle or a connect tap). WeChat on iOS can leave a context created after
+   * the ticket round trip permanently suspended, which plays no sound.
+   */
+  prime(): void {
+    const context = this.ensureContext();
+    if (!context) return;
+    this.kickResume(context);
+    // Base library 2.25.3+ sometimes needs a second resume after creation.
+    setTimeout(() => this.kickResume(context), RESUME_RETRY_MS);
+  }
+
+  private kickResume(context: WebAudioContextLike): void {
+    if (this.context !== context) return;
+    if (!context.state || context.state === "running") return;
+    try {
+      const result = context.resume();
+      if (result && typeof (result as Promise<void>).catch === "function") {
+        (result as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // `start()` reports the state if it still cannot run.
+    }
+  }
+
+  private async resumeContext(context: WebAudioContextLike): Promise<boolean> {
+    if (!context.state || context.state === "running") return true;
+    try {
+      await context.resume();
+    } catch {
+      // Retried below; the context may be closed.
+    }
+    if (!context.state || context.state === "running") return true;
+    await new Promise((resolve) => setTimeout(resolve, RESUME_RETRY_MS));
+    try {
+      await context.resume();
+    } catch {
+      // The caller decides whether to recreate or report an error.
+    }
+    return !context.state || context.state === "running";
+  }
+
+  private recreateContext(): WebAudioContextLike | null {
+    const previous = this.context;
+    this.context = null;
+    try {
+      void previous?.close?.();
+    } catch {
+      // Already closed.
+    }
+    return this.ensureContext();
+  }
+
   /** Create/resume the context from a user gesture (the audio toggle). */
   private ensureContext(): WebAudioContextLike | null {
     if (this.context) return this.context;
@@ -119,15 +174,18 @@ export class MiniAudio {
       this.fail("电脑端返回的音频编码不是 PCM，请升级电脑端");
       return;
     }
-    const context = this.ensureContext();
+    let context = this.ensureContext();
     if (!context) {
       this.fail("当前微信版本不支持实时音频");
       return;
     }
-    try {
-      await context.resume();
-    } catch {
-      this.fail("无法恢复音频上下文");
+    if (!(await this.resumeContext(context))) {
+      // iOS 17.5+ high-performance mode cannot resume a context that was
+      // suspended in the background; a fresh context is required.
+      context = this.recreateContext() ?? context;
+    }
+    if (!(await this.resumeContext(context))) {
+      this.fail("音频未启动。请在手机上再点一次扬声器；若仍无声，请关闭静音键并调高媒体音量");
       return;
     }
     const hash = client.handshakeHash();

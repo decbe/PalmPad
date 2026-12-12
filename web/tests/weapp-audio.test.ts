@@ -91,6 +91,108 @@ function fakeWx(): { wx: WxLike; current: () => FakeTask | null } {
 }
 
 describe("mini PCM player", () => {
+  it("primes a suspended context synchronously from the audio toggle", () => {
+    const calls: string[] = [];
+    const wx = {
+      connectSocket(): WxSocketTask {
+        throw new Error("unused");
+      },
+      getStorageSync(): unknown {
+        return "";
+      },
+      setStorageSync(): void {},
+      removeStorageSync(): void {},
+      createWebAudioContext(): unknown {
+        const context = {
+          sampleRate: 48_000,
+          currentTime: 0,
+          destination: {},
+          state: "suspended",
+          createBuffer(): never {
+            throw new Error("unused");
+          },
+          createBufferSource(): never {
+            throw new Error("unused");
+          },
+          resume(): Promise<void> {
+            calls.push("resume");
+            context.state = "running";
+            return Promise.resolve();
+          },
+          suspend(): Promise<void> {
+            return Promise.resolve();
+          },
+          close(): Promise<void> {
+            return Promise.resolve();
+          },
+        };
+        return context;
+      },
+    } as unknown as WxLike;
+    const audio = new MiniAudio(wx, () => {});
+    audio.prime();
+    expect(calls).toEqual(["resume"]);
+  });
+
+  it("recreates a context that never reaches running", async () => {
+    let created = 0;
+    let closed = 0;
+    const statuses: AudioStatus[] = [];
+    const wx = {
+      connectSocket(): WxSocketTask {
+        throw new Error("unused");
+      },
+      getStorageSync(): unknown {
+        return "";
+      },
+      setStorageSync(): void {},
+      removeStorageSync(): void {},
+      createWebAudioContext(): unknown {
+        created += 1;
+        return {
+          sampleRate: 48_000,
+          currentTime: 0,
+          destination: {},
+          state: "suspended",
+          createBuffer(): never {
+            throw new Error("unused");
+          },
+          createBufferSource(): never {
+            throw new Error("unused");
+          },
+          resume(): Promise<void> {
+            return Promise.resolve();
+          },
+          suspend(): Promise<void> {
+            return Promise.resolve();
+          },
+          close(): Promise<void> {
+            closed += 1;
+            return Promise.resolve();
+          },
+        };
+      },
+    } as unknown as WxLike;
+    const audio = new MiniAudio(wx, (status) => statuses.push(status));
+    const client = { handshakeHash: () => new Uint8Array(32) } as unknown as PalmpadClient;
+
+    await audio.start(client, "ws://127.0.0.1:12000/ws/control", {
+      ticket: "test-ticket",
+      sampleRate: 48_000,
+      channels: 1,
+      frameMs: 20,
+      bitrate: 48_000,
+      expiresMs: 60_000,
+      codec: PCM_CODEC,
+    });
+
+    const last = statuses[statuses.length - 1];
+    expect(created).toBe(2);
+    expect(closed).toBe(1);
+    expect(last?.state).toBe("error");
+    expect(last?.detail).toContain("音频未启动");
+  });
+
   it("rejects a non-PCM ticket without opening the media lane", async () => {
     const { wx, current } = fakeWx();
     const statuses: AudioStatus[] = [];

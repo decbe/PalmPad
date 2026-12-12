@@ -8159,6 +8159,7 @@ var KIND_PCM_S16LE = 17;
 var PREBUFFER_FRAMES = 3;
 var MAX_QUEUED_FRAMES = 12;
 var FADE_IN_SECONDS = 0.02;
+var RESUME_RETRY_MS = 250;
 function audioAvailable(wx) {
   return typeof wx.createWebAudioContext === "function";
 }
@@ -8194,6 +8195,52 @@ var MiniAudio = class {
   setVolume(volume) {
     this.volume = Math.min(1, Math.max(0, volume));
   }
+  /**
+   * Create/resume the context synchronously from a user gesture (the audio
+   * toggle or a connect tap). WeChat on iOS can leave a context created after
+   * the ticket round trip permanently suspended, which plays no sound.
+   */
+  prime() {
+    const context = this.ensureContext();
+    if (!context) return;
+    this.kickResume(context);
+    setTimeout(() => this.kickResume(context), RESUME_RETRY_MS);
+  }
+  kickResume(context) {
+    if (this.context !== context) return;
+    if (!context.state || context.state === "running") return;
+    try {
+      const result = context.resume();
+      if (result && typeof result.catch === "function") {
+        result.catch(() => {
+        });
+      }
+    } catch {
+    }
+  }
+  async resumeContext(context) {
+    if (!context.state || context.state === "running") return true;
+    try {
+      await context.resume();
+    } catch {
+    }
+    if (!context.state || context.state === "running") return true;
+    await new Promise((resolve) => setTimeout(resolve, RESUME_RETRY_MS));
+    try {
+      await context.resume();
+    } catch {
+    }
+    return !context.state || context.state === "running";
+  }
+  recreateContext() {
+    const previous = this.context;
+    this.context = null;
+    try {
+      void previous?.close?.();
+    } catch {
+    }
+    return this.ensureContext();
+  }
   /** Create/resume the context from a user gesture (the audio toggle). */
   ensureContext() {
     if (this.context) return this.context;
@@ -8215,15 +8262,16 @@ var MiniAudio = class {
       this.fail("电脑端返回的音频编码不是 PCM，请升级电脑端");
       return;
     }
-    const context = this.ensureContext();
+    let context = this.ensureContext();
     if (!context) {
       this.fail("当前微信版本不支持实时音频");
       return;
     }
-    try {
-      await context.resume();
-    } catch {
-      this.fail("无法恢复音频上下文");
+    if (!await this.resumeContext(context)) {
+      context = this.recreateContext() ?? context;
+    }
+    if (!await this.resumeContext(context)) {
+      this.fail("音频未启动。请在手机上再点一次扬声器；若仍无声，请关闭静音键并调高媒体音量");
       return;
     }
     const hash2 = client.handshakeHash();
@@ -8778,6 +8826,7 @@ var MiniSession = class {
     __publicField(this, "dragLocked", false);
     __publicField(this, "audioOn", false);
     __publicField(this, "audioInterrupted", false);
+    __publicField(this, "audioStarting", false);
     __publicField(this, "audioStatus", {
       state: "off",
       detail: null,
@@ -8807,6 +8856,7 @@ var MiniSession = class {
       if (status.state === "error") {
         this.audioOn = false;
         if (this.server) saveAudioIntent(this.server.pk, false, this.storage);
+        if (status.detail) this.showToast(`音频：${status.detail}`);
       }
       this.emit();
     });
@@ -8876,6 +8926,7 @@ var MiniSession = class {
   }
   /** Pair with a QR/manual payload. */
   async pair(info) {
+    this.audio.prime();
     await this.connectTo({
       host: info.host,
       port: info.port,
@@ -8896,6 +8947,7 @@ var MiniSession = class {
     return true;
   }
   async connectDevice(device) {
+    this.audio.prime();
     const saved = this.servers.find(
       (item) => item.pk === device.key || item.fp === device.fp
     );
@@ -8918,6 +8970,7 @@ var MiniSession = class {
     });
   }
   async connectCandidate(candidate) {
+    this.audio.prime();
     const address = candidate.addresses[0];
     if (!address) return;
     const saved = this.servers.find(
@@ -9236,6 +9289,7 @@ var MiniSession = class {
     }
     this.audioOn = true;
     this.audioInterrupted = false;
+    this.audio.prime();
     if (this.server) saveAudioIntent(this.server.pk, true, this.storage);
     this.emit();
     await this.startAudio();
@@ -9258,19 +9312,21 @@ var MiniSession = class {
   async startAudio() {
     const client = this.client;
     if (!client || this.phase !== "connected" || !this.audioOn || this.audioInterrupted) return;
+    if (this.audioStarting) return;
+    this.audioStarting = true;
     try {
       const ticket = await client.requestAudio(48e3, PCM_CODEC);
       if (this.client !== client || !this.audioOn || this.audioInterrupted || this.phase !== "connected") return;
       await this.audio.start(client, this.controlUrl(), ticket);
     } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
       this.audioOn = false;
-      this.audioStatus = {
-        ...this.audioStatus,
-        state: "error",
-        detail: cause instanceof Error ? cause.message : String(cause)
-      };
+      this.audioStatus = { ...this.audioStatus, state: "error", detail };
       if (this.server) saveAudioIntent(this.server.pk, false, this.storage);
+      this.showToast(`音频：${detail}`);
       this.emit();
+    } finally {
+      this.audioStarting = false;
     }
   }
   // ---------- internals ----------
