@@ -194,6 +194,7 @@ export class MiniSession {
 
   private audioOn = false;
   private audioInterrupted = false;
+  private audioStarting = false;
   private audioStatus: AudioStatus = {
     state: "off",
     detail: null,
@@ -227,6 +228,7 @@ export class MiniSession {
       if (status.state === "error") {
         this.audioOn = false;
         if (this.server) saveAudioIntent(this.server.pk, false, this.storage);
+        if (status.detail) this.showToast(`音频：${status.detail}`);
       }
       this.emit();
     });
@@ -301,6 +303,8 @@ export class MiniSession {
 
   /** Pair with a QR/manual payload. */
   async pair(info: PairingInfo): Promise<void> {
+    // Run inside the tap gesture so WebAudio can start on iOS.
+    this.audio.prime();
     await this.connectTo({
       host: info.host,
       port: info.port,
@@ -323,6 +327,7 @@ export class MiniSession {
   }
 
   async connectDevice(device: MiniDevice): Promise<void> {
+    this.audio.prime();
     const saved = this.servers.find(
       (item) => item.pk === device.key || item.fp === device.fp,
     );
@@ -346,6 +351,7 @@ export class MiniSession {
   }
 
   async connectCandidate(candidate: Candidate): Promise<void> {
+    this.audio.prime();
     const address = candidate.addresses[0];
     if (!address) return;
     const saved = this.servers.find(
@@ -704,6 +710,8 @@ export class MiniSession {
     }
     this.audioOn = true;
     this.audioInterrupted = false;
+    // Still inside the tap: create/resume the WebAudio context now.
+    this.audio.prime();
     if (this.server) saveAudioIntent(this.server.pk, true, this.storage);
     this.emit();
     await this.startAudio();
@@ -729,6 +737,8 @@ export class MiniSession {
   private async startAudio(): Promise<void> {
     const client = this.client;
     if (!client || this.phase !== "connected" || !this.audioOn || this.audioInterrupted) return;
+    if (this.audioStarting) return;
+    this.audioStarting = true;
     try {
       const ticket = await client.requestAudio(48_000, PCM_CODEC);
       // The user may have toggled audio off, or the session may have dropped,
@@ -736,14 +746,14 @@ export class MiniSession {
       if (this.client !== client || !this.audioOn || this.audioInterrupted || this.phase !== "connected") return;
       await this.audio.start(client, this.controlUrl(), ticket);
     } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
       this.audioOn = false;
-      this.audioStatus = {
-        ...this.audioStatus,
-        state: "error",
-        detail: cause instanceof Error ? cause.message : String(cause),
-      };
+      this.audioStatus = { ...this.audioStatus, state: "error", detail };
       if (this.server) saveAudioIntent(this.server.pk, false, this.storage);
+      this.showToast(`音频：${detail}`);
       this.emit();
+    } finally {
+      this.audioStarting = false;
     }
   }
 

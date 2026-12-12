@@ -486,7 +486,12 @@
                 <text class="session-label">延迟 / 输入后端</text>
                 <text class="session-value mono">{{latencyText}} · {{inputBackend || '未知'}}</text>
               </view>
+              <view class="session-row">
+                <text class="session-label">音频</text>
+                <text class="session-value">{{audioStateLabel}}<text wx:if="{{audioBackend}}"> · {{audioBackend}}</text></text>
+              </view>
             </view>
+            <text wx:if="{{audioOn}}" class="audio-hint">听不到声音？请关闭手机静音键并调高媒体音量</text>
 
             <view class="pref-group">
               <view class="pref-row">

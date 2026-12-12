@@ -55,6 +55,14 @@ function appLetter(app) {
   return (name[0] || "A").toUpperCase();
 }
 
+function audioLabel(audio) {
+  if (!audio) return "未开启";
+  if (audio.state === "starting") return "连接中…";
+  if (audio.state === "playing") return "播放中";
+  if (audio.state === "error") return audio.detail || "出错";
+  return audio.on ? "已开启" : "未开启";
+}
+
 Page({
   data: {
     theme: "light",
@@ -123,6 +131,8 @@ Page({
 
     audioOn: false,
     audioBusy: false,
+    audioStateLabel: "未开启",
+    audioBackend: "",
     file: null,
 
     prefs: {
@@ -354,6 +364,8 @@ Page({
       hudVars: core.formatVars(telemetry),
       audioOn: snapshot.audio.on,
       audioBusy: snapshot.audio.state === "starting",
+      audioStateLabel: audioLabel(snapshot.audio),
+      audioBackend: (telemetry && telemetry.audioBackend) || "",
       file,
       latencyText:
         telemetry && telemetry.latencyMs !== null

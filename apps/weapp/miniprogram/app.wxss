@@ -1620,6 +1620,13 @@ image {
   font-weight: 500;
   overflow-wrap: anywhere;
 }
+.audio-hint {
+  display: block;
+  margin: -8px 4px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
 
 .pref-group {
   display: flex;
