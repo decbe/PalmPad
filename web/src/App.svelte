@@ -1371,24 +1371,23 @@
         <p class="sas-hint">请确认电脑屏幕上显示的数字与上方完全一致后再点允许；若数字不符请立即取消。</p>
         <button type="button" class="ghost-btn full" onclick={cancelPairing}>取消本次配对</button>
       </div>
+
+      <div class="hud setup-hud" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+        <p class="hud-main">{hudMain}</p>
+        <p class="hud-vars">{hudVars}</p>
+      </div>
     </section>
   {:else if !connected}
     <section class="setup">
       <div class="setup-card">
         <div class="setup-head">
           <svg class="setup-logo" viewBox="0 0 1024 1024" aria-hidden="true">
-            <defs>
-              <linearGradient id="pp-setup-grad" x1="160" y1="112" x2="864" y2="832" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#22D3EE" />
-                <stop offset="1" stop-color="#5B6CFF" />
-              </linearGradient>
-            </defs>
-            <rect width="1024" height="1024" rx="224" fill="#0B1220" />
-            <rect x="192" y="144" width="640" height="480" rx="112" fill="none" stroke="url(#pp-setup-grad)" stroke-width="64" />
-            <circle cx="512" cy="384" r="92" fill="#E6FFFA" />
-            <rect x="352" y="728" width="64" height="104" rx="32" fill="#22D3EE" />
-            <rect x="480" y="664" width="64" height="168" rx="32" fill="url(#pp-setup-grad)" />
-            <rect x="608" y="728" width="64" height="104" rx="32" fill="#5B6CFF" />
+            <rect class="tile" width="1024" height="1024" rx="224" />
+            <rect class="outline" x="192" y="144" width="640" height="480" rx="112" fill="none" stroke-width="64" />
+            <circle class="eye" cx="512" cy="384" r="92" />
+            <rect class="bar" x="352" y="728" width="64" height="104" rx="32" />
+            <rect class="bar-accent" x="480" y="664" width="64" height="168" rx="32" />
+            <rect class="bar" x="608" y="728" width="64" height="104" rx="32" />
           </svg>
           <div>
             <h1>连接电脑</h1>
@@ -1494,6 +1493,11 @@
             <button type="button" class="primary" onclick={() => void connectManual()}>连接</button>
           </details>
         {/if}
+      </div>
+
+      <div class="hud setup-hud" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+        <p class="hud-main">{hudMain}</p>
+        <p class="hud-vars">{hudVars}</p>
       </div>
     </section>
   {:else}
@@ -1696,7 +1700,11 @@
                 {autoSend ? "自动" : "手动"}
               </button>
             </div>
-            <button type="submit" class="send" disabled={!text.trim() || !connected}>发送</button>
+            <button type="submit" class="send" disabled={!text.trim() || !connected} aria-label="发送" title="发送">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" />
+              </svg>
+            </button>
           </form>
         </div>
 
@@ -1744,7 +1752,12 @@
                 <button type="button" onclick={() => press("esc")}>Esc</button>
                 <button type="button" onclick={() => press("tab")}>Tab</button>
                 <button type="button" onclick={() => press("space")}>Space</button>
-                <button type="button" onclick={() => press("backspace")}>⌫</button>
+                <button type="button" onclick={() => press("backspace")} aria-label="退格">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
+                    <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
+                  </svg>
+                </button>
                 <button type="button" class="enter" onclick={() => press("enter")}>Enter</button>
               </div>
               {#if keyboardPage === "fn"}
