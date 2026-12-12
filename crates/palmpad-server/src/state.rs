@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use palmpad_core::{ControlMessage, TextResult, TextSyncState};
+use palmpad_core::{ControlMessage, ErrorMessage, TextResult, TextSyncState};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
 use palmpad_media::{AudioFormat, AudioSourceFactory};
@@ -34,11 +34,27 @@ pub enum MediaTicketKind {
     Audio { bitrate: u32 },
 }
 
+/// Why a media stream's lease is (or is not) still valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaLease {
+    Current,
+    /// The device's control session went away.
+    ControlClosed,
+    /// A newer control session or a newer audio ticket took over.
+    Superseded,
+}
+
 pub struct RedeemedMedia {
     pub device: Device,
     pub handshake_hash: Vec<u8>,
     pub kind: MediaTicketKind,
     pub format: AudioFormat,
+    /// The control session that minted the ticket. A media stream is only
+    /// valid while this session is still the current one for the device.
+    pub session_generation: u64,
+    /// Bumped on every ticket for the device, so a newer ticket supersedes an
+    /// older media stream even within the same control session.
+    pub audio_epoch: u64,
 }
 
 struct MediaTicket {
@@ -46,6 +62,8 @@ struct MediaTicket {
     handshake_hash: Vec<u8>,
     kind: MediaTicketKind,
     expires_at: Instant,
+    session_generation: u64,
+    audio_epoch: u64,
 }
 
 /// A download waiting for one ack from the device that asked for it.
@@ -60,6 +78,10 @@ struct SessionEntry {
     /// Distinguishes two sessions from the same device. A stale session's drop
     /// must not unregister the newer one that replaced it.
     generation: u64,
+    /// Bumped on every new ticket and inherited (plus one) by a replacement
+    /// session. Together with `generation` it forms the media lease: a stream
+    /// is only allowed to run while this entry still matches its ticket.
+    audio_epoch: u64,
 }
 
 /// Warning text for an input backend name and session type. Extracted from
@@ -402,25 +424,48 @@ impl AppState {
     ) -> (tokio::sync::mpsc::UnboundedReceiver<ControlMessage>, u64) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let generation = self.session_generation.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().unwrap().insert(
+        let mut sessions = self.sessions.lock().unwrap();
+        let previous = sessions.remove(device_id);
+        let audio_epoch = previous
+            .as_ref()
+            .map(|entry| entry.audio_epoch.wrapping_add(1))
+            .unwrap_or(1);
+        if let Some(previous) = &previous {
+            // Tell the page that is being replaced why its control lane is
+            // closing. The phone stops auto-reconnecting on this code instead
+            // of reconnecting and superseding the new page in a loop.
+            let _ = previous.push.send(ControlMessage::Error(ErrorMessage {
+                code: "superseded".into(),
+                message: "another session took over".into(),
+            }));
+        }
+        sessions.insert(
             device_id.to_owned(),
             SessionEntry {
                 push: tx,
                 handshake_hash: handshake_hash.to_vec(),
                 generation,
+                audio_epoch,
             },
         );
+        drop(sessions);
         (rx, generation)
     }
 
     /// Remove a session only when it is still the current one for the device.
-    pub fn unregister_session(&self, device_id: &str, generation: u64) {
+    /// Returns true when this call actually removed it, so a late Drop from a
+    /// replaced session cannot release the new session's control lease or live
+    /// text mirror.
+    pub fn unregister_session(&self, device_id: &str, generation: u64) -> bool {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions
             .get(device_id)
             .is_some_and(|entry| entry.generation == generation)
         {
             sessions.remove(device_id);
+            true
+        } else {
+            false
         }
     }
 
@@ -516,6 +561,18 @@ impl AppState {
         if Instant::now() >= ticket.expires_at {
             return None;
         }
+        // The media lane is a lease on the control session that minted the
+        // ticket. A ticket from a replaced session or an older ticket for the
+        // same session is stale, even within its TTL.
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let entry = sessions.get(&ticket.device_id)?;
+            if entry.generation != ticket.session_generation
+                || entry.audio_epoch != ticket.audio_epoch
+            {
+                return None;
+            }
+        }
         let device = self.devices.find_by_id(&ticket.device_id)?;
         if device.revoked || !device.has_scope("audio") || self.is_revoked(&device.id) {
             return None;
@@ -525,7 +582,37 @@ impl AppState {
             handshake_hash: ticket.handshake_hash,
             kind: ticket.kind,
             format: AudioFormat::VOICE,
+            session_generation: ticket.session_generation,
+            audio_epoch: ticket.audio_epoch,
         })
+    }
+
+    /// Whether a media stream still belongs to the current control session and
+    /// has not been superseded by a newer audio ticket.
+    pub fn media_lease_current(
+        &self,
+        device_id: &str,
+        session_generation: u64,
+        audio_epoch: u64,
+    ) -> bool {
+        self.media_lease(device_id, session_generation, audio_epoch) == MediaLease::Current
+    }
+
+    /// The lease state, with enough detail for the stop audit reason.
+    pub fn media_lease(
+        &self,
+        device_id: &str,
+        session_generation: u64,
+        audio_epoch: u64,
+    ) -> MediaLease {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(entry) = sessions.get(device_id) else {
+            return MediaLease::ControlClosed;
+        };
+        if entry.generation != session_generation || entry.audio_epoch != audio_epoch {
+            return MediaLease::Superseded;
+        }
+        MediaLease::Current
     }
 
     /// Name of the active input-injection backend (`linux-uinput`,
@@ -626,24 +713,41 @@ impl AppState {
             .map(|factory| factory.name().to_owned())
     }
 
-    /// Mint an audio ticket. `None` when audio is not configured, the device has
-    /// no live session, or it lacks the `audio` scope.
-    pub fn issue_audio_ticket(&self, device_id: &str, bitrate: u32) -> Option<String> {
+    /// Mint an audio ticket. `None` when audio is not configured, the caller is
+    /// not the device's current control session, the device has no live
+    /// session, or it lacks the `audio` scope.
+    pub fn issue_audio_ticket(
+        &self,
+        device_id: &str,
+        caller_generation: u64,
+        bitrate: u32,
+    ) -> Option<String> {
         self.audio_factory()?;
         let device = self.devices.find_by_id(device_id)?;
         if !device.has_scope("audio") {
             return None;
         }
-        let handshake_hash = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(device_id)
-            .map(|entry| entry.handshake_hash.clone())?;
+        // One lock covers the generation check and the epoch bump: a stale
+        // control socket cannot mint a ticket bound to the new session's
+        // handshake hash, and two tickets for the same device are ordered.
+        let (handshake_hash, session_generation, audio_epoch) = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let entry = sessions.get_mut(device_id)?;
+            if entry.generation != caller_generation {
+                return None;
+            }
+            entry.audio_epoch = entry.audio_epoch.wrapping_add(1);
+            (
+                entry.handshake_hash.clone(),
+                entry.generation,
+                entry.audio_epoch,
+            )
+        };
         let ticket = generate_token();
         let now = Instant::now();
         let mut tickets = self.media_tickets.lock().unwrap();
-        tickets.retain(|_, ticket| ticket.expires_at > now);
+        tickets
+            .retain(|_, ticket| ticket.expires_at > now && ticket.device_id.as_str() != device_id);
         tickets.insert(
             ticket.clone(),
             MediaTicket {
@@ -653,6 +757,8 @@ impl AppState {
                     bitrate: bitrate.clamp(16_000, 128_000),
                 },
                 expires_at: now + MEDIA_TICKET_TTL,
+                session_generation,
+                audio_epoch,
             },
         );
         Some(ticket)
@@ -743,19 +849,57 @@ mod tests {
         let device = Device::new("phone", vec![17u8; 32]);
         let id = device.id.clone();
         state.devices.insert(device);
-        let (_old_rx, old_generation) = state.register_session(&id, &[1u8; 32]);
+        let (mut old_rx, old_generation) = state.register_session(&id, &[1u8; 32]);
         let (mut new_rx, new_generation) = state.register_session(&id, &[2u8; 32]);
         assert_ne!(old_generation, new_generation);
 
+        // The replaced session is told why it lost the lane.
+        match old_rx.try_recv() {
+            Ok(ControlMessage::Error(error)) => assert_eq!(error.code, "superseded"),
+            other => panic!("replaced session must be told it was superseded: {other:?}"),
+        }
+
         // The old socket closes after the new one registered.
-        state.unregister_session(&id, old_generation);
+        assert!(!state.unregister_session(&id, old_generation));
         state.push_to_device(&id, ControlMessage::Pong(palmpad_core::Pong { t: 7 }));
         match new_rx.try_recv() {
             Ok(ControlMessage::Pong(pong)) => assert_eq!(pong.t, 7),
             other => panic!("new session must survive: {other:?}"),
         }
-        state.unregister_session(&id, new_generation);
+        assert!(state.unregister_session(&id, new_generation));
         assert!(!state.push_to_device(&id, ControlMessage::Pong(palmpad_core::Pong { t: 8 })));
+    }
+
+    #[test]
+    fn audio_ticket_is_a_lease_on_the_current_session() {
+        let state = state();
+        let device = Device::new("phone", vec![18u8; 32]);
+        let id = device.id.clone();
+        state.devices.insert(device);
+        state.configure_audio(Arc::new(palmpad_media::SyntheticAudioFactory));
+
+        let (_rx, generation) = state.register_session(&id, &[3u8; 32]);
+        // A stale generation cannot mint a ticket.
+        assert!(state
+            .issue_audio_ticket(&id, generation.wrapping_add(1), 48_000)
+            .is_none());
+
+        let first = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let redeemed = state.redeem_media_ticket(&first).unwrap();
+        assert_eq!(redeemed.audio_epoch, 2);
+        assert!(state.media_lease_current(&id, generation, 2));
+
+        // A newer ticket bumps the lease; the old stream is no longer valid.
+        let second = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        assert!(!state.media_lease_current(&id, generation, 2));
+        assert!(state.media_lease_current(&id, generation, 3));
+        let redeemed = state.redeem_media_ticket(&second).unwrap();
+        assert_eq!(redeemed.audio_epoch, 3);
+
+        // Removing the control session invalidates the lease and any new ticket.
+        assert!(state.unregister_session(&id, generation));
+        assert!(!state.media_lease_current(&id, generation, 3));
+        assert!(state.issue_audio_ticket(&id, generation, 48_000).is_none());
     }
 
     #[test]

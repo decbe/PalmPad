@@ -22,6 +22,8 @@ use palmpad_crypto::{Direction, LaneCipher};
 #[cfg(feature = "audio")]
 use palmpad_protocol::MediaFrame;
 
+#[cfg(feature = "audio")]
+use crate::state::MediaLease;
 use crate::state::{AppState, MediaTicketKind, RedeemedMedia};
 
 pub async fn ws_media(
@@ -75,6 +77,8 @@ async fn stream_audio(
     mut tx: LaneCipher,
     bitrate: u32,
 ) {
+    let session_generation = redeemed.session_generation;
+    let audio_epoch = redeemed.audio_epoch;
     let device = redeemed.device;
     let format = redeemed.format;
     let Some(factory) = state.audio_factory() else {
@@ -84,7 +88,15 @@ async fn stream_audio(
 
     #[cfg(not(feature = "audio"))]
     {
-        let _ = (factory, bitrate, format, &mut tx, &mut socket);
+        let _ = (
+            factory,
+            bitrate,
+            format,
+            session_generation,
+            audio_epoch,
+            &mut tx,
+            &mut socket,
+        );
         state.audit("audio_denied", Some(&device), serde_json::json!({}));
         reject(
             &mut socket,
@@ -113,6 +125,16 @@ async fn stream_audio(
         let mut encoder = match palmpad_media::OpusEncoder::new(format, bitrate) {
             Ok(encoder) => encoder,
             Err(error) => {
+                // The factory opened a real capture; a custom AudioSource is
+                // not required to stop in Drop, so release it before returning.
+                if let Ok(mut capture) = capture.lock() {
+                    capture.stop();
+                }
+                state.audit(
+                    "audio_denied",
+                    Some(&device),
+                    serde_json::json!({ "reason": "encoder_error", "detail": error.to_string() }),
+                );
                 reject(&mut socket, &format!("opus init failed: {error}")).await;
                 return;
             }
@@ -133,9 +155,22 @@ async fn stream_audio(
         let mut deadline = tokio::time::Instant::now();
         let mut seq: u32 = 0;
         let mut sent: u64 = 0;
+        let mut reason = "client_closed";
         loop {
             if state.is_revoked(&device.id) {
+                reason = "revoked";
                 break;
+            }
+            match state.media_lease(&device.id, session_generation, audio_epoch) {
+                MediaLease::Current => {}
+                MediaLease::ControlClosed => {
+                    reason = "control_closed";
+                    break;
+                }
+                MediaLease::Superseded => {
+                    reason = "superseded";
+                    break;
+                }
             }
             // `AudioSource` is `Send` but not `Sync`, so the read runs on a
             // blocking worker with the device behind a mutex. This keeps the
@@ -158,6 +193,7 @@ async fn stream_audio(
                     continue;
                 }
                 Ok(Err(error)) => {
+                    reason = "capture_error";
                     let _ = socket
                         .send(Message::Text(
                             format!("audio capture failed: {error}").into(),
@@ -166,6 +202,7 @@ async fn stream_audio(
                     break;
                 }
                 Err(error) => {
+                    reason = "capture_error";
                     let _ = socket
                         .send(Message::Text(
                             format!("audio capture task failed: {error}").into(),
@@ -178,9 +215,28 @@ async fn stream_audio(
                 Ok(packet) => packet,
                 Err(error) => {
                     tracing::warn!(%error, "opus encode failed");
+                    reason = "encode_error";
                     break;
                 }
             };
+            // The capture read and encode can take a while; check the lease
+            // once more right before putting a frame on the wire so a stream
+            // that was just superseded does not send another packet.
+            if state.is_revoked(&device.id) {
+                reason = "revoked";
+                break;
+            }
+            match state.media_lease(&device.id, session_generation, audio_epoch) {
+                MediaLease::Current => {}
+                MediaLease::ControlClosed => {
+                    reason = "control_closed";
+                    break;
+                }
+                MediaLease::Superseded => {
+                    reason = "superseded";
+                    break;
+                }
+            }
             seq = seq.wrapping_add(1);
             let frame = MediaFrame::audio(1, seq, unix_millis(), packet);
             match tx.seal(&frame.encode()) {
@@ -192,6 +248,7 @@ async fn stream_audio(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "media frame seal failed");
+                    reason = "encode_error";
                     break;
                 }
             }
@@ -221,7 +278,7 @@ async fn stream_audio(
         state.audit(
             "audio_stop",
             Some(&device),
-            serde_json::json!({ "frames": sent }),
+            serde_json::json!({ "frames": sent, "reason": reason }),
         );
         let _ = socket.send(Message::Close(None)).await;
     }

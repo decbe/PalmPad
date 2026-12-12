@@ -98,6 +98,13 @@ Behaviour:
 - A revoked device or a device without the `audio` scope is refused before the
   lane opens; audit records `audio_start` / `audio_stream` / `audio_stop`.
 - Pause is client-side (gain 0); frames keep arriving so resume is instant.
+- The phone remembers the on/off choice per PC and restores it after a control
+  reconnect, page reload, or screen lock. The media stream is a lease on the
+  current control session: a newer session/ticket retires the old stream, and
+  a replaced tab receives `error {code:"superseded"}` instead of auto-
+  reconnecting. If a browser refuses to resume without a gesture, the phone
+  waits silently and resumes on the next touch/key press (no prompt or
+  dedicated restore button).
 
 ### Building it without system development packages
 

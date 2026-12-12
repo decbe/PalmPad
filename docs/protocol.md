@@ -286,6 +286,20 @@ sink's monitor (system audio), never a microphone. `audio_start` requires the
 be replayed. A build without the `audio` cargo feature answers with a text
 frame saying the encoder is missing instead of opening the lane.
 
+A media ticket is a lease on the control session that minted it: closing that
+session, replacing it with a newer session, or issuing a newer ticket for the
+same device ends the older stream. A device has at most one active audio
+stream; the newest ticket wins. A replaced control session receives
+`error {code:"superseded"}` before its lane closes, and should not reconnect
+automatically.
+
+If audio cannot start, `audio_start` answers with one of:
+
+- `audio_unavailable`: this host has no capture backend/encoder configured;
+- `audio_not_ready`: the control session is not current (usually a reconnect
+  race); the phone may retry after reconnecting;
+- `permission`: the device lacks the `audio` scope.
+
 ---
 
 ## 5. Binary frames
@@ -408,6 +422,9 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `malformed` | unknown type / bad fields | drop, log |
 | `permission` | device lacks the scope | show a clear prompt on the phone |
 | `unsupported` | platform/engine unavailable | fall back to the documented alternative |
+| `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
+| `audio_not_ready` | control session was replaced (reconnect race) | keep the intent and retry after reconnect |
+| `superseded` | another control session took over | stop auto-reconnecting; reconnect only on user action |
 | `ratelimit` | too many pairing attempts | back off |
 
 ---

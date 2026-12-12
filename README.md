@@ -44,6 +44,11 @@ What the phone does today:
   slow drift), over TCP with `TCP_NODELAY`; the phone plays it with a 3-frame
   prebuffer, an adaptive 20–120 ms jitter cushion, fade-in after underruns, and
   coverage/underrun counters in the HUD. One top-bar button turns it on or off.
+  The on/off choice is remembered per PC and restored after a reconnect,
+  reload, or lock screen; when the browser refuses to resume without a gesture,
+  the phone waits silently and resumes on the next touch/key press. A device
+  has at most one audio stream: a newer session or ticket retires the old one,
+  and a replaced tab receives `superseded` instead of reconnecting in a loop.
 
 Removed from the phone (and from the protocol): speech recognition (ASR),
 window preview/video capture, the clipboard control plane, declarative panels,

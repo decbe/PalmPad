@@ -94,11 +94,11 @@ grep -q 'usermod -aG input' "$control/postinst" ||
 ok "installs the uinput rule and configures it from postinst"
 # The PWA served to phones must be the current full-screen build, not a stale
 # copy from before the touchpad-first layout.
-for marker in pad.touched apps-panel history-strip kb-fab hud-vars PALMPAD_TEXT_MODE; do
+for marker in pad.touched apps-panel history-strip composer-card composer-circle hud-vars PALMPAD_TEXT_MODE; do
   grep -Rq -- "$marker" "$tmp/usr/lib/PalmPad/web/assets" ||
     fail "the bundled PWA lacks the current UI marker: $marker"
 done
-ok "unpacked PWA has the full-screen touchpad, app panel, history strip and HUD"
+ok "unpacked PWA has the full-screen touchpad, app panel, history strip, composer and HUD"
 grep -q '^Exec=palmpad-desktop' "$tmp/usr/share/applications/PalmPad.desktop" ||
   fail "the desktop entry does not exec palmpad-desktop"
 ok "desktop entry execs palmpad-desktop"
@@ -154,11 +154,11 @@ else
   [ -f "$appdir/usr/lib/PalmPad/web/index.html" ] ||
     fail "the AppImage payload has no bundled PWA at usr/lib/PalmPad/web/index.html"
   ok "AppImage payload contains the bundled PWA"
-  for marker in pad.touched apps-panel history-strip kb-fab hud-vars PALMPAD_TEXT_MODE; do
+  for marker in pad.touched apps-panel history-strip composer-card composer-circle hud-vars PALMPAD_TEXT_MODE; do
     grep -Rq -- "$marker" "$appdir/usr/lib/PalmPad/web/assets" ||
       fail "the AppImage PWA lacks the current UI marker: $marker"
   done
-  ok "AppImage PWA has the full-screen touchpad, app panel, history strip and HUD"
+  ok "AppImage PWA has the full-screen touchpad, app panel, history strip, composer and HUD"
   [ -x "$appdir/AppRun" ] || fail "the AppImage payload has no AppRun"
   ok "AppImage payload has an AppRun launcher"
   # The AppImage is repackaged by linuxdeploy, so its copy of the binary is not

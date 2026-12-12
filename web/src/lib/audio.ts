@@ -30,6 +30,27 @@ export interface AudioStreamOptions {
    * suspended.
    */
   audioContext?: AudioContext;
+  /**
+   * When false the controller owns the shared AudioContext and this stream
+   * must not close it. Defaults to true for standalone users.
+   */
+  ownsContext?: boolean;
+}
+
+/** The browser refused to start/resume playback without a user gesture. */
+export class AudioBlockedError extends Error {
+  constructor(message = "浏览器要求用户手势后才能播放声音") {
+    super(message);
+    this.name = "AudioBlockedError";
+  }
+}
+
+/** No Web Audio or Opus decoder is available, so the lane cannot play. */
+export class AudioUnsupportedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AudioUnsupportedError";
+  }
 }
 
 /** How many decoded frames may sit ahead of playback before we drop the oldest. */
@@ -62,9 +83,18 @@ export class AudioStream {
   private readonly options: AudioStreamOptions;
   private readonly decoded: AudioBufferSourceNode[] = [];
   private nextStart = 0;
+  private released = false;
+  private ownsContext: boolean;
+  private lastFrameAtValue = 0;
 
   constructor(options: AudioStreamOptions) {
     this.options = options;
+    this.ownsContext = options.ownsContext !== false;
+  }
+
+  /** `performance.now()` of the last valid audio frame, or 0 before any. */
+  get lastFrameAt(): number {
+    return this.lastFrameAtValue;
   }
 
   get frameCount(): number {
@@ -88,6 +118,7 @@ export class AudioStream {
   }
 
   async start(): Promise<void> {
+    if (this.closed) return;
     const factory: SocketFactory =
       this.options.socketFactory ??
       ((url) => new WebSocket(url) as unknown as SocketLike);
@@ -106,6 +137,7 @@ export class AudioStream {
     ws.onclose = () => {
       if (this.closed) return;
       this.closed = true;
+      this.release();
       this.options.onState?.("closed");
     };
 
@@ -123,6 +155,11 @@ export class AudioStream {
     });
 
     await this.startPlayback();
+    // The stream may have been stopped while the WASM fallback was loading.
+    if (this.closed) {
+      this.release();
+      return;
+    }
     this.options.onState?.("playing");
     // Report the frame counter once a second; per-frame UI updates are noise.
     this.ticker = setInterval(() => this.options.onLevel?.(this.level), 1_000);
@@ -135,14 +172,31 @@ export class AudioStream {
   }
 
   stop(): void {
-    if (this.closed) return;
+    if (this.closed) {
+      // `onclose` already set `closed` and released everything; stay
+      // idempotent without skipping cleanup if a caller got here first.
+      this.release();
+      return;
+    }
     this.closed = true;
+    this.release();
+    this.options.onState?.("closed");
+  }
+
+  /** Idempotent teardown shared by `stop()` and the socket `onclose` path. */
+  private release(): void {
+    if (this.released) return;
+    this.released = true;
     if (this.ticker) clearInterval(this.ticker);
     this.ticker = null;
     this.ws?.close();
     this.ws = null;
     this.rx = null;
-    this.decoder?.close();
+    try {
+      this.decoder?.close();
+    } catch {
+      // Already closed.
+    }
     this.decoder = null;
     try {
       this.wasmDecoder?.free();
@@ -158,28 +212,49 @@ export class AudioStream {
         // Already finished.
       }
     }
-    void this.context?.close();
-    this.context = null;
+    try {
+      this.gain?.disconnect();
+    } catch {
+      // Not connected.
+    }
     this.gain = null;
-    this.options.onState?.("closed");
+    const context = this.context;
+    this.context = null;
+    if (context && this.ownsContext) {
+      void context.close().catch(() => {
+        // Already closed.
+      });
+    }
   }
 
   private async startPlayback(): Promise<void> {
-    if (typeof AudioContext === "undefined") {
-      this.options.onError?.("此浏览器不支持 Web Audio 播放");
-      return;
-    }
-    this.context =
-        this.options.audioContext ??
-        new AudioContext({ sampleRate: 48_000, latencyHint: "interactive" });
-    this.gain = this.context.createGain();
-    this.gain.connect(this.context.destination);
-    if (this.context.state === "suspended") {
-      try {
-        await this.context.resume();
-      } catch {
-        // iOS can still refuse; the caller surfaces the frame counter.
+    let context = this.options.audioContext;
+    if (!context) {
+      if (typeof AudioContext === "undefined") {
+        throw new AudioUnsupportedError("此浏览器不支持 Web Audio 播放");
       }
+      context = new AudioContext({ sampleRate: 48_000, latencyHint: "interactive" });
+    }
+    this.context = context;
+    if ((context.state as string) === "closed") {
+      // A closed context can never resume; let the controller discard it and
+      // recreate one inside the next user gesture.
+      throw new AudioBlockedError("音频上下文已关闭");
+    }
+    this.gain = context.createGain();
+    this.gain.connect(context.destination);
+    if ((context.state as string) !== "running") {
+      try {
+        // Safari reports "interrupted" at runtime (not in the TS type); a
+        // resume attempt is the same as for "suspended".
+        await withTimeout(context.resume(), 500);
+      } catch {
+        // Autoplay policy or a still-suspended context; caller decides.
+      }
+    }
+    if (this.closed) throw new Error("音频流已停止");
+    if ((context.state as string) !== "running") {
+      throw new AudioBlockedError();
     }
 
     if (typeof AudioDecoder !== "undefined") {
@@ -187,7 +262,20 @@ export class AudioStream {
         output: (frame) => this.enqueue(frame),
         error: (error) => this.options.onError?.(`Opus 解码失败：${error.message}`),
       });
-      decoder.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 1 });
+      try {
+        decoder.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 1 });
+      } catch (error) {
+        try {
+          decoder.close();
+        } catch {
+          // Already closed.
+        }
+        throw new AudioUnsupportedError(
+          `Opus 解码器初始化失败：${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
       this.decoder = decoder;
       return;
     }
@@ -201,11 +289,12 @@ export class AudioStream {
       await decoder.ready;
       if (this.closed) {
         decoder.free();
-        return;
+        throw new Error("音频流已停止");
       }
       this.wasmDecoder = decoder;
     } catch (error) {
-      this.options.onError?.(
+      if (error instanceof AudioUnsupportedError) throw error;
+      throw new AudioUnsupportedError(
         `此浏览器不支持 WebCodecs，Opus 回退解码器加载失败：${
           error instanceof Error ? error.message : String(error)
         }`,
@@ -320,6 +409,7 @@ export class AudioStream {
     if (frame.kind !== KIND_AUDIO_OPUS) return;
     this.frames += 1;
     this.bytes += frame.payload.length;
+    this.lastFrameAtValue = performance.now();
     if (this.firstFrameAt === 0) this.firstFrameAt = performance.now();
     if (this.paused) return;
     if (this.decoder) {
@@ -354,4 +444,21 @@ function asBytes(data: unknown): Uint8Array {
   }
   if (typeof data === "string") return new TextEncoder().encode(data);
   throw new Error("unexpected media frame type");
+}
+
+/** Reject when `promise` has not settled within `ms`; used for resume(). */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("音频上下文恢复超时")), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }

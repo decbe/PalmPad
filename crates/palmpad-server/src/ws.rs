@@ -271,7 +271,7 @@ async fn finish_session(
                     Err(SessionError::Closed) => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                for response in handle_frame(&frame, state, &device).await? {
+                for response in handle_frame(&frame, state, &device, generation).await? {
                     send_lane(socket, &mut tx, &response).await?;
                 }
             }
@@ -289,6 +289,7 @@ async fn handle_frame(
     frame: &[u8],
     state: &Arc<AppState>,
     device: &Device,
+    session_generation: u64,
 ) -> Result<Vec<ControlMessage>, SessionError> {
     // Scope edits in the desktop device page take effect on the next frame,
     // not only after a reconnect: reload the record so a checkbox change
@@ -684,14 +685,22 @@ async fn handle_frame(
             if !device.has_scope("audio") {
                 return Ok(denied(state, device, "audio"));
             }
-            let Some(ticket) = state.issue_audio_ticket(&device.id, start.bitrate) else {
-                let message = if state.audio_factory().is_none() {
-                    "audio capture is not configured on this host".to_string()
+            let Some(ticket) =
+                state.issue_audio_ticket(&device.id, session_generation, start.bitrate)
+            else {
+                let (code, message) = if state.audio_factory().is_none() {
+                    (
+                        "audio_unavailable",
+                        "audio capture is not configured on this host".to_string(),
+                    )
                 } else {
-                    "audio session is not ready; reconnect the phone".to_string()
+                    (
+                        "audio_not_ready",
+                        "audio session is not ready; reconnect the phone".to_string(),
+                    )
                 };
                 return Ok(vec![ControlMessage::Error(ErrorMessage {
-                    code: "unsupported".into(),
+                    code: code.into(),
                     message,
                 })]);
             };
@@ -1189,12 +1198,19 @@ struct ControlGuard<'a> {
 
 impl Drop for ControlGuard<'_> {
     fn drop(&mut self) {
-        self.state.release_control(self.device_id);
-        self.state
-            .unregister_session(self.device_id, self.generation);
-        // A phone that disconnected cannot keep mirroring: end its live text
-        // session but keep whatever was already written into the field.
-        self.state.live.end_device(self.device_id);
+        // Only the current session may release the device-wide control lease
+        // and live text mirror. A replaced session's late Drop shares the
+        // device id and would otherwise clear the new session's state.
+        if self
+            .state
+            .unregister_session(self.device_id, self.generation)
+        {
+            self.state.release_control(self.device_id);
+            // A phone that disconnected cannot keep mirroring: end its live
+            // text session but keep whatever was already written into the
+            // field.
+            self.state.live.end_device(self.device_id);
+        }
     }
 }
 

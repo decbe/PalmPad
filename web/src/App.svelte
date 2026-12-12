@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { AudioStream } from "./lib/audio";
+  import { AudioController, type AudioStatus } from "./lib/audioSession";
   import {
     PalmpadClient,
     type AppShortcut,
@@ -194,8 +194,20 @@
   let apps = $state<AppShortcut[]>([]);
   let appBusy = $state("");
 
-  let audioStream: AudioStream | null = $state(null);
-  let audioState = $state<"idle" | "starting" | "playing" | "paused" | "closed">("idle");
+  let audioStatus = $state<AudioStatus>("off");
+  const audio = new AudioController({
+    onState: (state) => {
+      audioStatus = state;
+    },
+    onError: (message, automatic) => {
+      if (automatic) {
+        // Restore attempts stay silent; keep a diagnostic breadcrumb only.
+        console.info("palmpad audio:", message);
+      } else {
+        error = message;
+      }
+    },
+  });
 
   let hud = $state<HudConfig>(DEFAULT_HUD);
   let hudTick = $state(0);
@@ -304,10 +316,10 @@
     return formatMain({
       connected,
       latencyMs: latency,
-      audioFrames: audioStream?.frameCount ?? 0,
-      audioBytes: audioStream?.byteCount ?? 0,
-      audioUnderruns: audioStream?.underrunCount ?? 0,
-      audioCoverage: audioStream?.coverage ?? null,
+      audioFrames: audio.frameCount,
+      audioBytes: audio.byteCount,
+      audioUnderruns: audio.underrunCount,
+      audioCoverage: audio.coverage,
       autoSend,
       inputBackend,
       inputDetail,
@@ -325,10 +337,10 @@
     return formatVars({
       connected,
       latencyMs: latency,
-      audioFrames: audioStream?.frameCount ?? 0,
-      audioBytes: audioStream?.byteCount ?? 0,
-      audioUnderruns: audioStream?.underrunCount ?? 0,
-      audioCoverage: audioStream?.coverage ?? null,
+      audioFrames: audio.frameCount,
+      audioBytes: audio.byteCount,
+      audioUnderruns: audio.underrunCount,
+      audioCoverage: audio.coverage,
       autoSend,
       inputBackend,
       inputDetail,
@@ -468,6 +480,7 @@
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", onVisibility);
 
     void bootstrap();
     return () => {
@@ -482,8 +495,10 @@
       window.visualViewport?.removeEventListener("scroll", scheduleViewport);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", onVisibility);
       discoveryHandle?.stop();
       releaseDrag(true);
+      audio.dispose();
       client?.close();
     };
   });
@@ -574,7 +589,12 @@
       return;
     }
     if (manualClose) return;
+    // A long background can leave the WebSocket half-open. Close it first so
+    // the normal reconnect path builds a fresh session; the attach handler
+    // then restores audio without any prompt.
+    const dropped = phase === "connected" && client?.ensureAlive();
     if (phase === "closed") scheduleReconnect(true);
+    if (!dropped) audio.onVisible();
     void probeSaved();
   }
 
@@ -694,6 +714,7 @@
     manualClose = false;
     lastAttemptAt = Date.now();
     clearReconnect();
+    audio.detach();
     releaseDrag(true);
     currentPk = candidate.pk || null;
     connectMs = null;
@@ -740,9 +761,11 @@
                 leaseBlocked = false;
                 reconnectAttempts = 0;
                 clearReconnect();
+                audio.attach(current, mediaUrl(wsUrl()));
               } else if (state === "closed" && established) {
                 phase = "closed";
                 status = "已断开";
+                audio.detach();
                 releaseDrag(true);
                 padCancel();
                 clearLiveLocal();
@@ -754,6 +777,19 @@
                 }
                 scheduleReconnect();
               }
+            },
+            onSuperseded: (message) => {
+              // A stale client can deliver this after the app already moved
+              // on; only the current control session may change global state.
+              if (client !== current) return;
+              manualClose = true;
+              clearReconnect();
+              audio.detach();
+              releaseDrag(true);
+              phase = "closed";
+              status = "已在另一页面使用";
+              error = message || "已在另一页面使用";
+              openSheet("error");
             },
             onTextResult: (result) => {
               previewActive = false;
@@ -871,6 +907,7 @@
       phase = "closed";
       status = "连接失败";
       error = describeConnectError(cause, isPaired);
+      audio.detach();
       scheduleReconnect();
     } finally {
       connecting = false;
@@ -964,7 +1001,7 @@
   function disconnectSession(): void {
     manualClose = true;
     clearReconnect();
-    stopAudio();
+    audio.detach();
     releaseDrag(true);
     padCancel();
     client?.close();
@@ -984,70 +1021,9 @@
     sheet = null;
   }
 
-  async function startAudio(): Promise<void> {
-    if (!client || !connected || audioStream || audioState === "starting") return;
-    const hash = client.handshakeHash();
-    if (!hash) {
-      error = "连接尚未完成握手";
-      return;
-    }
-    error = "";
-    audioState = "starting";
-    let unlocked: AudioContext | undefined;
-    if (typeof AudioContext !== "undefined") {
-      try {
-        unlocked = new AudioContext({ sampleRate: 48_000, latencyHint: "interactive" });
-        if (unlocked.state === "suspended") void unlocked.resume();
-      } catch {
-        unlocked = undefined;
-      }
-    }
-    try {
-      const ticket = await client.requestAudio(48_000);
-      const next = new AudioStream({
-        url: mediaUrl(wsUrl()),
-        ticket: ticket.ticket,
-        handshakeHash: hash,
-        audioContext: unlocked,
-        onState: (state) => {
-          if (state === "closed") {
-            audioState = "idle";
-            audioStream = null;
-            return;
-          }
-          if (state === "connecting") {
-            audioState = "starting";
-            return;
-          }
-          audioState = state;
-        },
-        onError: (message) => {
-          error = message;
-        },
-      });
-      audioStream = next;
-      await next.start();
-    } catch (cause) {
-      audioStream?.stop();
-      audioStream = null;
-      if (unlocked) void unlocked.close().catch(() => {});
-      error = cause instanceof Error ? cause.message : String(cause);
-      audioState = "idle";
-    }
-  }
-
-  function stopAudio(): void {
-    audioStream?.stop();
-    audioStream = null;
-    audioState = "idle";
-    client?.stopAudio();
-  }
-
-  /** One button, two states: system audio on or off. */
+  /** One button, two states: the controller owns the stream and intent. */
   function toggleAudio(): void {
-    if (audioState === "starting") return;
-    if (audioStream) stopAudio();
-    else void startAudio();
+    audio.toggleFromGesture();
   }
 
   function syncTextareaHeight(): void {
@@ -1684,7 +1660,7 @@
   function resetPairing(): void {
     manualClose = true;
     clearReconnect();
-    stopAudio();
+    audio.detach();
     releaseDrag(true);
     client?.close();
     client = null;
@@ -1697,6 +1673,7 @@
     submitBusy = false;
     const pk = currentPk;
     if (pk) {
+      audio.forgetServer(pk);
       // Forget one PC; the shared client identity keeps other pairings valid.
       knownServers = removeServer(pk);
     } else {
@@ -1769,14 +1746,14 @@
         <button
           type="button"
           class="icon-btn audio-toggle"
-          class:on={!!audioStream}
-          class:busy={audioState === "starting"}
+          class:on={audioStatus !== "off"}
+          class:busy={audioStatus === "starting"}
           onclick={toggleAudio}
-          aria-pressed={!!audioStream}
-          aria-label={audioStream ? "关闭电脑声音" : "打开电脑声音"}
-          title={audioStream ? "关闭电脑声音" : "打开电脑声音"}
+          aria-pressed={audioStatus !== "off"}
+          aria-label={audioStatus !== "off" ? "关闭电脑声音" : "打开电脑声音"}
+          title={audioStatus !== "off" ? "关闭电脑声音" : "打开电脑声音"}
         >
-          {#if audioStream}
+          {#if audioStatus !== "off"}
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M11 5.5 6.8 9H4a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1h2.8L11 18.5a.7.7 0 0 0 1.1-.55v-11.9A.7.7 0 0 0 11 5.5Z" />
               <path d="M15.2 9.2a4 4 0 0 1 0 5.6M18 6.6a7.6 7.6 0 0 1 0 10.8" />

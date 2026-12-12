@@ -37,12 +37,25 @@ export interface SocketLike {
 
 export type SocketFactory = (url: string) => SocketLike;
 
+/** A control-lane error that keeps the server's machine-readable code. */
+export class RequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+    this.name = "RequestError";
+  }
+}
+
 export interface ClientHandlers {
   onSas?: (sas: string) => void;
   onState?: (state: "connecting" | "pairing" | "connected" | "closed") => void;
   onTextResult?: (result: CommitResult & { id: string }) => void;
   onError?: (message: string) => void;
   onWarning?: (message: string) => void;
+  /** Another control session replaced this one; do not auto-reconnect. */
+  onSuperseded?: (message: string) => void;
   /** Every `config` push from the PC: auto_send, hud, input backend, … */
   onConfig?: (key: string, value: unknown) => void;
   onLatency?: (milliseconds: number) => void;
@@ -263,6 +276,8 @@ export class PalmpadClient {
   private previewSeq = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pingSentAt = 0;
+  /** Last control-lane message, for detecting a half-open socket after resume. */
+  private lastReceivedAt = 0;
   private closed = false;
   private pointerSeq = 0;
   private transfers = new Map<string, TransferChannel>();
@@ -389,6 +404,7 @@ export class PalmpadClient {
     };
 
     this.startPing();
+    this.lastReceivedAt = Date.now();
     // Ask for the read-only HUD facts (input backend, audio backend, HUD look).
     this.sendLane({ type: "config", key: "telemetry", value: "on" });
     // The app shortcut row is a PC-owned list; only ids and names come back.
@@ -610,6 +626,38 @@ export class PalmpadClient {
     return this.laneHash;
   }
 
+  /** Milliseconds since the last control-lane message; 0 before the first. */
+  idleMs(now = Date.now()): number {
+    return this.lastReceivedAt > 0 ? now - this.lastReceivedAt : 0;
+  }
+
+  /**
+   * Close only the underlying socket so the normal `onclose` path still
+   * reports `closed` and the app can reconnect. Unlike `close()`, this does
+   * not mark the client as deliberately closed.
+   */
+  dropSocket(): void {
+    try {
+      this.ws?.close();
+    } catch {
+      // Already closing.
+    }
+  }
+
+  /**
+   * Called when the page becomes visible again. Mobile browsers can leave a
+   * WebSocket half-open across a long background period; close it once so the
+   * reconnect path builds a fresh session.
+   */
+  ensureAlive(maxIdleMs = 45_000, now = Date.now()): boolean {
+    if (this.closed || !this.ws) return false;
+    if (this.idleMs(now) > maxIdleMs) {
+      this.dropSocket();
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Ask for a one-time audio ticket. The ticket upgrades `/ws/media` and the
    * server streams Opus frames (kind 0x10) of the PC's system audio.
@@ -814,6 +862,7 @@ export class PalmpadClient {
 
   close(): void {
     this.closed = true;
+    this.lastReceivedAt = 0;
     this.stopPing();
     const closed = new Error("client closed");
     this.rejectPending(closed);
@@ -895,6 +944,7 @@ export class PalmpadClient {
   }
 
   private dispatch(message: WireMessage): void {
+    this.lastReceivedAt = Date.now();
     switch (message.type) {
       case "text_result": {
         const id = String(message.id);
@@ -1026,8 +1076,11 @@ export class PalmpadClient {
         break;
       case "error": {
         const text = String(message.message ?? message.code ?? "server error");
-        const handledInline = this.abortAuxiliary(new Error(text));
-        if (message.code === "lease") this.handlers.onLease?.(text);
+        const code = String(message.code ?? "");
+        if (code === "superseded") this.handlers.onSuperseded?.(text);
+        const error = new RequestError(text, code);
+        const handledInline = this.abortAuxiliary(error);
+        if (code === "lease") this.handlers.onLease?.(text);
         if (!handledInline) this.handlers.onError?.(text);
         break;
       }
@@ -1040,6 +1093,12 @@ export class PalmpadClient {
     this.stopPing();
     this.pingTimer = setInterval(() => {
       if (!this.tx) return;
+      // Timers keep running while hidden on some platforms but message
+      // delivery may be frozen; only judge liveness while visible. The
+      // visibility/pageshow handlers call `ensureAlive()` on resume.
+      const visible =
+        typeof document === "undefined" || document.visibilityState === "visible";
+      if (visible && this.ensureAlive()) return;
       this.pingSentAt = Date.now();
       this.sendLane({ type: "ping", t: this.pingSentAt });
     }, 15_000);
