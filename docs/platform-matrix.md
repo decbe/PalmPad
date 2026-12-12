@@ -19,6 +19,7 @@ hardware".
 | Direct preview typing | ✅ | ✅ | ⚠️ | ❌/limited | ✅ host API | ✅ host API | ❌ |
 | Key/mouse injection | ✅ | ✅ Accessibility | ✅ XTest/uinput | ✅ uinput | n/a (phone is client) | n/a | n/a |
 | Focus detection | ✅ GetForegroundWindow + GetGUIThreadInfo | ✅ AXUIElement | ✅ `_NET_ACTIVE_WINDOW` | ⚠️ compositor/AT-SPI | n/a | n/a | n/a |
+| Live text mirroring (field binding) | ❌ `unsupported` (UIA not wired) | ❌ `unsupported` (AX not wired) | ✅ AT-SPI: bind, read, caret/selection, mirror | ⚠️ AT-SPI bridge (GTK/Qt usually; Chromium needs a11y flags) | n/a | n/a | ✅ client when the host advertises `text_live_v1` and the device has `fields` |
 | Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context |
 | Clipboard image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ |
 | Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames |
@@ -42,6 +43,9 @@ supported.
 
 - Input: `SendInput` with `KEYEVENTF_UNICODE`; UIPI blocks injection into
   elevated windows unless PalmPad also runs elevated.
+- Live text: `InputBackend::field_access()` returns `None`; `text_bind`
+  answers `unsupported` and the phone falls back to a single insertion at send
+  time. The `FieldAccess` trait is the seam for a future UIA implementation.
 - Audio: WASAPI loopback captures system audio; some DRM-protected audio is
   excluded by the OS.
 - Capture: Windows Graphics Capture is the primary path; fall back to
@@ -71,11 +75,18 @@ supported.
   clipboard access. It passes `cargo check/clippy --target
   aarch64-apple-darwin`; the focus fingerprint needs AXUIElement and is not
   wired yet, and runtime checks need macOS.
+- Live text: `field_access()` is not implemented yet (AXUIElement is the
+  intended backend), so binding answers `unsupported` without affecting the
+  commit path.
 
 ### Linux X11
 
 - Input: XTest or `uinput`; clipboard via `arboard`/`xclip`.
 - Focus: `_NET_ACTIVE_WINDOW` from EWMH.
+- Live text: AT-SPI2 (`palmpad-input/a11y`, desktop shell enabled by default)
+  binds the focused accessible field, reads its value/caret/selection and
+  mirrors previews with read-back verification. See `docs/linux-input.md` for
+  enabling accessibility in Chromium/Electron and GNOME.
 - Capture: X11 window capture; no portal needed.
 - Audio: PipeWire `pw-record` (or PulseAudio `parec`) captures the default
   sink's monitor (system audio only; the microphone is never captured);

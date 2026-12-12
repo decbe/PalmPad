@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use palmpad_core::{ControlMessage, TextResult};
+use palmpad_core::{ControlMessage, TextResult, TextSyncState};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
 use palmpad_media::{AudioFormat, AudioSourceFactory};
 
 use crate::audit::{AuditExport, AuditLog, RotationPolicy};
 use crate::devices::{Device, DeviceStore};
+use crate::live_text::LiveText;
 use crate::pairing::{
     generate_token, PairingApprover, PairingInfo, PairingToken, PAIRING_TOKEN_TTL,
 };
@@ -91,8 +92,15 @@ pub struct AppState {
     pub devices: Arc<dyn DeviceStore>,
     pub input: Arc<dyn InputBackend>,
     pub text: Arc<dyn TextSink>,
+    /// Live text mirroring sessions (one per bound field).
+    pub live: Arc<LiveText>,
     pub approver: Arc<dyn PairingApprover>,
-    committed: Mutex<HashMap<String, TextResult>>,
+    /// Commit results per (device, commit id). A retry must not insert twice,
+    /// and one device must never read another device's cached result.
+    committed: Mutex<HashMap<(String, String), TextResult>>,
+    /// Commits currently executing, keyed like `committed`. Two frames with
+    /// the same id must not insert the same text twice.
+    committing: Mutex<HashSet<(String, String)>>,
     /// Where incoming files land. `None` means file transfer is disabled.
     downloads: Mutex<Option<Arc<TransferManager>>>,
     /// One device at a time owns pointer/keyboard control.
@@ -117,6 +125,8 @@ pub struct AppState {
     settings: Mutex<Settings>,
     /// Apps the phone may activate. `None` means the shortcut row is empty.
     apps: Mutex<Option<Arc<crate::apps::AppRegistry>>>,
+    /// Sent-text history. `None` means text commits are not recorded.
+    history: Mutex<Option<Arc<dyn crate::history::HistoryStore>>>,
     /// PC → phone shared folder. `None` disables downloads.
     share: Mutex<Option<Arc<ShareFolder>>>,
     /// Outbound downloads waiting for the phone's ack, keyed by transfer id.
@@ -148,7 +158,8 @@ impl AppState {
         text: Arc<dyn TextSink>,
         approver: Arc<dyn PairingApprover>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let live = Arc::new(LiveText::new(input.clone(), text.clone()));
+        let state = Arc::new(Self {
             identity,
             host: host.into(),
             port,
@@ -157,8 +168,10 @@ impl AppState {
             devices,
             input,
             text,
+            live,
             approver,
             committed: Mutex::new(HashMap::new()),
+            committing: Mutex::new(HashSet::new()),
             downloads: Mutex::new(None),
             control: Mutex::new(None),
             revoked_now: Mutex::new(HashSet::new()),
@@ -170,10 +183,46 @@ impl AppState {
             audio: Mutex::new(None),
             settings: Mutex::new(Settings::default()),
             apps: Mutex::new(None),
+            history: Mutex::new(None),
             share: Mutex::new(None),
             fetch_acks: Mutex::new(HashMap::new()),
             audit: AuditLog::disabled(),
-        })
+        });
+        state.install_live_notifier();
+        state
+    }
+
+    /// Route live-session events to the device's control lane. The closure
+    /// holds a weak reference, so it cannot keep the state alive.
+    fn install_live_notifier(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.live.set_notifier(Arc::new(move |device, message| {
+            if let Some(state) = weak.upgrade() {
+                if let ControlMessage::TextSync(sync) = &message {
+                    let device_record = state.devices.find_by_id(device);
+                    state.audit(
+                        "text_sync",
+                        device_record.as_ref(),
+                        serde_json::json!({
+                            "state": serde_json::to_value(sync.state).unwrap_or_default(),
+                        }),
+                    );
+                    let meta = match sync.state {
+                        TextSyncState::Syncing => None,
+                        TextSyncState::PausedFocus => Some("文字同步暂停：电脑焦点已离开"),
+                        TextSyncState::PausedCaret => Some("文字同步暂停：光标已移动或有选区"),
+                        TextSyncState::PausedConflict => Some("文字同步暂停：电脑端也修改了输入框"),
+                        TextSyncState::PausedUnsupported => Some("文字同步暂停：输入框不可读取"),
+                        TextSyncState::TargetLost => Some("文字同步结束：输入框已失效"),
+                        TextSyncState::Ended => Some(""),
+                    };
+                    if let Some(meta) = meta {
+                        state.text.live_meta(device, meta);
+                    }
+                }
+                let _ = state.push_to_device(device, message);
+            }
+        }));
     }
 
     /// Display name for discovery and `/health`. A poisoned lock is not worth
@@ -529,11 +578,26 @@ impl AppState {
 
     /// Replace the PC settings, e.g. after loading or importing them.
     pub fn configure_settings(&self, settings: Settings) {
+        // The store owns the live retention limit; settings are the source of
+        // truth, so a change applies without rebuilding the sink.
+        if let Some(store) = self.history() {
+            store.set_limit(settings.history_limit);
+        }
         *self.settings.lock().unwrap() = settings;
     }
 
     pub fn settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// Install the sent-text history store.
+    pub fn configure_history(&self, store: Arc<dyn crate::history::HistoryStore>) {
+        store.set_limit(self.settings().history_limit);
+        *self.history.lock().unwrap() = Some(store);
+    }
+
+    pub fn history(&self) -> Option<Arc<dyn crate::history::HistoryStore>> {
+        self.history.lock().unwrap().clone()
     }
 
     /// Install the app shortcut registry (selected ids come from settings).
@@ -594,16 +658,36 @@ impl AppState {
         Some(ticket)
     }
 
-    pub fn result_for(&self, id: &str) -> Option<TextResult> {
-        self.committed.lock().unwrap().get(id).cloned()
+    pub fn result_for(&self, device_id: &str, id: &str) -> Option<TextResult> {
+        self.committed
+            .lock()
+            .unwrap()
+            .get(&(device_id.to_owned(), id.to_owned()))
+            .cloned()
     }
 
-    pub fn remember_result(&self, id: &str, result: TextResult) {
+    pub fn remember_result(&self, device_id: &str, id: &str, result: TextResult) {
         let mut results = self.committed.lock().unwrap();
         if results.len() >= MAX_REMEMBERED_RESULTS {
             results.clear();
         }
-        results.insert(id.to_owned(), result);
+        results.insert((device_id.to_owned(), id.to_owned()), result);
+    }
+
+    /// Claim a commit id for execution. False means another frame is already
+    /// inserting with this id.
+    pub fn begin_commit(&self, device_id: &str, id: &str) -> bool {
+        self.committing
+            .lock()
+            .unwrap()
+            .insert((device_id.to_owned(), id.to_owned()))
+    }
+
+    pub fn end_commit(&self, device_id: &str, id: &str) {
+        self.committing
+            .lock()
+            .unwrap()
+            .remove(&(device_id.to_owned(), id.to_owned()));
     }
 }
 
@@ -722,9 +806,15 @@ mod tests {
             id: "id-1".into(),
             status: TextStatus::Inserted,
             detail: None,
+            app: None,
+            entry_id: None,
+            at: None,
         };
-        state.remember_result("id-1", result.clone());
-        assert_eq!(state.result_for("id-1"), Some(result));
-        assert_eq!(state.result_for("missing"), None);
+        state.remember_result("device-1", "id-1", result.clone());
+        assert_eq!(state.result_for("device-1", "id-1"), Some(result));
+        assert_eq!(state.result_for("device-1", "missing"), None);
+        // Results are scoped per device: one phone cannot replay another
+        // phone's committed draft ids.
+        assert_eq!(state.result_for("device-2", "id-1"), None);
     }
 }

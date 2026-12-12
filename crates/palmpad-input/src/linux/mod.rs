@@ -17,6 +17,9 @@ mod keys;
 mod uinput;
 mod x11;
 
+#[cfg(feature = "a11y")]
+pub mod atspi;
+
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -45,6 +48,10 @@ pub struct LinuxBackend {
     fallback_error: Option<String>,
     /// Notified before this process writes the clipboard (paste, phone set).
     clipboard_writes: std::sync::Mutex<Option<ClipboardSink>>,
+    /// Lazily connected accessibility access. The first field operation pays
+    /// for the connection; headless runs never do.
+    #[cfg(feature = "a11y")]
+    fields: std::sync::OnceLock<Option<atspi::AtspiAccess>>,
 }
 
 impl LinuxBackend {
@@ -83,6 +90,8 @@ impl LinuxBackend {
             clipboard: ClipboardTool::detect(),
             fallback_error,
             clipboard_writes: std::sync::Mutex::new(None),
+            #[cfg(feature = "a11y")]
+            fields: std::sync::OnceLock::new(),
         }
     }
 
@@ -236,6 +245,34 @@ impl InputBackend for LinuxBackend {
             }
             _ => Err(InputError::Focus("requires an X11 connection".into())),
         }
+    }
+
+    fn field_access(&self) -> Option<&dyn crate::FieldAccess> {
+        #[cfg(feature = "a11y")]
+        {
+            self.fields
+                .get_or_init(atspi::AtspiAccess::new)
+                .as_ref()
+                .map(|access| access as &dyn crate::FieldAccess)
+        }
+        #[cfg(not(feature = "a11y"))]
+        {
+            None
+        }
+    }
+
+    fn can_type(&self, text: &str) -> bool {
+        match &self.injector {
+            Injector::X11(backend) => backend.can_type(text),
+            Injector::Uinput(backend) => backend.can_type(text),
+            Injector::None => false,
+        }
+    }
+
+    fn foreground(&self) -> Option<crate::ForegroundApp> {
+        // Independent of the injection path: uinput sessions still read the
+        // active window through XWayland when one is running.
+        x11::query_foreground()
     }
 }
 

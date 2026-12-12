@@ -8,14 +8,17 @@ use axum::response::Response;
 use palmpad_core::{
     decode_control, encode_control, AppList, AudioTicket, AuthChallenge, AuthOk, ClientRole,
     Config, ControlMessage, ErrorMessage, FileAccept, FileAck, FileListResult, FileResult,
-    FileStatus, Hello, MouseAction, MouseButton, MouseEvent, Pong, TextResult, TextStatus,
-    PROTOCOL_VERSION,
+    FileStatus, Hello, HistoryList, MouseAction, MouseButton, MouseEvent, Pong,
+    TextFieldListResult, TextResult, TextStatus, TextTarget, TextTargetStatus, PROTOCOL_VERSION,
+    TEXT_LIVE_CAPABILITY,
 };
 use palmpad_crypto::{CryptoError, Direction, Handshake, LaneCipher};
 use palmpad_protocol::{FastPointer, KIND_FAST_POINTER};
 use thiserror::Error;
 
 use crate::devices::Device;
+use crate::history::NewEntry;
+use crate::live_text::{wire_field_list, LiveFinish};
 use crate::share::FETCH_CHUNK_SIZE;
 use crate::state::AppState;
 use crate::text::TextOutcome;
@@ -103,7 +106,7 @@ async fn run(
             device_id: None,
             device_name: Some("PalmPad PC".into()),
             role: ClientRole::Desktop,
-            capabilities: vec!["text".into(), "pointer".into()],
+            capabilities: vec!["text".into(), "pointer".into(), TEXT_LIVE_CAPABILITY.into()],
         }),
     )
     .await?;
@@ -338,16 +341,155 @@ async fn handle_frame(
             if !device.has_scope("text") {
                 return Ok(denied(state, device, "text"));
             }
+            // A late preview for a draft that already committed must not
+            // re-light the HUD or reach a live worker.
+            if state.result_for(&device.id, &preview.id).is_some() {
+                return Ok(Vec::new());
+            }
             state.text.preview(device, &preview.id, &preview.text);
+            if let Some(live_id) = &preview.live_id {
+                state.live.preview(
+                    device,
+                    live_id,
+                    preview.seq,
+                    &preview.text,
+                    preview.composing,
+                );
+            }
+            Ok(Vec::new())
+        }
+        ControlMessage::TextBind(bind) => {
+            if !device.has_scope("text") || !device.has_scope("fields") {
+                state.audit(
+                    "denied",
+                    Some(device),
+                    serde_json::json!({ "scope": "fields" }),
+                );
+                return Ok(vec![ControlMessage::TextTarget(TextTarget {
+                    request: bind.request,
+                    draft: bind.draft,
+                    status: TextTargetStatus::Unsupported,
+                    live_id: None,
+                    target: None,
+                    detail: Some("permission: the PC has not granted the fields scope".into()),
+                })]);
+            }
+            let manager = state.live.clone();
+            let push_state = state.clone();
+            let device = device.clone();
+            let request = bind.request;
+            let draft = bind.draft;
+            let field = bind.field;
+            // Accessibility lookups can take a second on a cold tree. Keep
+            // them off the control lane and answer with a push.
+            tokio::spawn(async move {
+                let bind_device = device.clone();
+                let bind_draft = draft.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    manager.bind(&bind_device, &bind_draft, field.as_deref())
+                })
+                .await;
+                let (status, live_id, target, detail) = match result {
+                    Ok(bind) => (bind.status, bind.live_id, bind.target, bind.detail),
+                    Err(error) => (
+                        TextTargetStatus::Failed,
+                        None,
+                        None,
+                        Some(format!("bind task failed: {error}")),
+                    ),
+                };
+                if status == TextTargetStatus::Bound {
+                    if let Some(target) = &target {
+                        let mode = if target.live {
+                            "实时同步"
+                        } else {
+                            "仅发送时插入"
+                        };
+                        // Audit the binding shape, never the field value.
+                        push_state.audit(
+                            "text_bind",
+                            Some(&device),
+                            serde_json::json!({
+                                "live": target.live,
+                                "role": &target.role,
+                                "chars": target
+                                    .value
+                                    .as_deref()
+                                    .map(|value| value.chars().count())
+                                    .unwrap_or(0),
+                            }),
+                        );
+                        push_state
+                            .text
+                            .live_meta(&device.id, &format!("{mode} → {}", target.app));
+                    }
+                }
+                let _ = push_state.push_to_device(
+                    &device.id,
+                    ControlMessage::TextTarget(TextTarget {
+                        request,
+                        draft,
+                        status,
+                        live_id,
+                        target,
+                        detail,
+                    }),
+                );
+            });
+            Ok(Vec::new())
+        }
+        ControlMessage::TextFieldList(request) => {
+            let request_id = request.request;
+            if !device.has_scope("text") || !device.has_scope("fields") {
+                state.audit(
+                    "denied",
+                    Some(device),
+                    serde_json::json!({ "scope": "fields" }),
+                );
+                return Ok(vec![ControlMessage::TextFieldListResult(
+                    TextFieldListResult {
+                        request: request_id,
+                        app: String::new(),
+                        title: None,
+                        fields: Vec::new(),
+                        detail: Some("permission: the PC has not granted the fields scope".into()),
+                    },
+                )]);
+            }
+            let manager = state.live.clone();
+            let push_state = state.clone();
+            let device = device.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || manager.fields()).await;
+                let (app, title, fields, detail) = match result {
+                    Ok(Ok(list)) => {
+                        let (app, title, fields) = wire_field_list(list);
+                        (app, title, fields, None)
+                    }
+                    Ok(Err(error)) => (String::new(), None, Vec::new(), Some(error)),
+                    Err(error) => (
+                        String::new(),
+                        None,
+                        Vec::new(),
+                        Some(format!("field list task failed: {error}")),
+                    ),
+                };
+                let _ = push_state.push_to_device(
+                    &device.id,
+                    ControlMessage::TextFieldListResult(TextFieldListResult {
+                        request: request_id,
+                        app,
+                        title,
+                        fields,
+                        detail,
+                    }),
+                );
+            });
             Ok(Vec::new())
         }
         ControlMessage::TextCommit(commit) => {
-            if let Some(result) = state.result_for(&commit.id) {
-                return Ok(vec![ControlMessage::TextResult(result)]);
-            }
             if !device.has_scope("text") {
                 let result = failed_result(&commit.id, "permission");
-                state.remember_result(&commit.id, result.clone());
                 state.audit(
                     "denied",
                     Some(device),
@@ -355,24 +497,121 @@ async fn handle_frame(
                 );
                 return Ok(vec![ControlMessage::TextResult(result)]);
             }
+            if let Some(result) = state.result_for(&device.id, &commit.id) {
+                return Ok(vec![ControlMessage::TextResult(result)]);
+            }
+            // Two frames with the same id must not both insert. The guard
+            // releases the id on every exit path, including failures, so a
+            // failed commit can be retried.
+            if !state.begin_commit(&device.id, &commit.id) {
+                return Ok(vec![ControlMessage::TextResult(failed_result(
+                    &commit.id,
+                    "commit is already in progress",
+                ))]);
+            }
+            let _commit_guard = CommitGuard {
+                state,
+                device_id: device.id.clone(),
+                id: commit.id.clone(),
+            };
+            // If a live session is active it must be finalized before the
+            // normal insertion; otherwise the mirrored text would be inserted
+            // twice, or a stale id would write into a different field.
+            let active = state.live.active_for(&device.id);
+            if let Some(active) = &active {
+                if commit.live_id.as_deref() != Some(active.as_str()) {
+                    return Ok(vec![ControlMessage::TextResult(failed_result(
+                        &commit.id,
+                        "live session changed; rebind before sending",
+                    ))]);
+                }
+            }
+            // A live id with no active session (already finalized, or lost on
+            // disconnect) falls through to the plain commit path so a retry is
+            // still possible.
+            let finishing = commit
+                .live_id
+                .clone()
+                .filter(|id| active.as_deref() == Some(id.as_str()));
+            if let Some(live_id) = finishing {
+                let finish_state = state.clone();
+                let finish_device = device.clone();
+                let force = commit.force;
+                let finished = tokio::task::spawn_blocking(move || {
+                    finish_state
+                        .live
+                        .finish(&finish_device, &live_id, LiveFinish::Clear { force })
+                })
+                .await
+                .map_err(|e| SessionError::Task(e.to_string()))?;
+                match finished {
+                    Ok(cleared) => {
+                        if cleared {
+                            state.text.reset_live_memory(device);
+                        }
+                    }
+                    Err(reason) => {
+                        let result = failed_result(&commit.id, &reason);
+                        state.audit(
+                            "text_commit",
+                            Some(device),
+                            serde_json::json!({
+                                "chars": commit.text.chars().count(),
+                                "status": "failed",
+                            }),
+                        );
+                        return Ok(vec![ControlMessage::TextResult(result)]);
+                    }
+                }
+            }
             let sink = state.text.clone();
             let device_for_commit = device.clone();
             let text = commit.text.clone();
+            // Resolve the foreground app before injection: the commit may move
+            // focus (paste + Enter), and the label must describe the window the
+            // text went to. A missing answer stays empty, never guessed.
+            let input = state.input.clone();
+            let focus = tokio::task::spawn_blocking(move || input.foreground())
+                .await
+                .ok()
+                .flatten();
             let outcome =
                 tokio::task::spawn_blocking(move || sink.commit(&device_for_commit, &text))
                     .await
                     .map_err(|e| SessionError::Task(e.to_string()))?;
+            let failed = matches!(outcome, TextOutcome::Failed(_));
             let (status, detail) = match outcome {
                 TextOutcome::Inserted => (TextStatus::Inserted, None),
                 TextOutcome::Command => (TextStatus::Command, None),
                 TextOutcome::Failed(reason) => (TextStatus::Failed, Some(reason)),
             };
+            // A failed commit inserted nothing, so it must not appear in the
+            // history as if it had been sent.
+            let entry = match (failed, state.history()) {
+                (true, _) | (_, None) => None,
+                (false, Some(store)) => store.record(NewEntry {
+                    device_id: &device.id,
+                    device_name: &device.name,
+                    app: focus.as_ref().map(|app| app.app.as_str()).unwrap_or(""),
+                    title: focus.as_ref().and_then(|app| app.title.as_deref()),
+                    text: &commit.text,
+                    status,
+                }),
+            };
             let result = TextResult {
                 id: commit.id.clone(),
                 status,
                 detail,
+                app: focus.map(|app| app.app),
+                entry_id: entry.as_ref().map(|entry| entry.id),
+                at: entry.as_ref().map(|entry| entry.at),
             };
-            state.remember_result(&commit.id, result.clone());
+            // Cache only successful commits: retrying a failed id must be able
+            // to run again (nothing was inserted), while a retried success must
+            // not insert twice.
+            if !failed {
+                state.remember_result(&device.id, &commit.id, result.clone());
+            }
             state.audit(
                 "text_commit",
                 Some(device),
@@ -383,7 +622,20 @@ async fn handle_frame(
             );
             Ok(vec![ControlMessage::TextResult(result)])
         }
-        ControlMessage::TextCancel(_) => Ok(Vec::new()),
+        ControlMessage::TextCancel(cancel) => {
+            state.text.live_meta(&device.id, "");
+            if let Some(live_id) = cancel.live_id {
+                let manager = state.live.clone();
+                let device = device.clone();
+                let restore = cancel.restore;
+                // Restore/Keep may need to read and rewrite the field; keep it
+                // off the control lane. The phone does not wait for a reply.
+                tokio::task::spawn_blocking(move || {
+                    let _ = manager.cancel(&device, &live_id, restore);
+                });
+            }
+            Ok(Vec::new())
+        }
         ControlMessage::AppActivate(request) => {
             if !device.has_scope("apps") {
                 return Ok(denied(state, device, "apps"));
@@ -683,6 +935,27 @@ async fn handle_frame(
                     apps: state.app_list(),
                 })]);
             }
+            if config.key == "history" {
+                if !device.has_scope("text") {
+                    return Ok(denied(state, device, "text"));
+                }
+                let limit = config
+                    .value
+                    .get("limit")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(40)
+                    .clamp(1, 200) as usize;
+                let entries = state
+                    .history()
+                    .map(|store| store.list(limit))
+                    .unwrap_or_default();
+                state.audit(
+                    "history_read",
+                    Some(device),
+                    serde_json::json!({ "limit": limit, "entries": entries.len() }),
+                );
+                return Ok(vec![ControlMessage::HistoryList(HistoryList { entries })]);
+            }
             if config.key == "control" {
                 match config.value.as_str() {
                     Some("take") => {
@@ -919,6 +1192,22 @@ impl Drop for ControlGuard<'_> {
         self.state.release_control(self.device_id);
         self.state
             .unregister_session(self.device_id, self.generation);
+        // A phone that disconnected cannot keep mirroring: end its live text
+        // session but keep whatever was already written into the field.
+        self.state.live.end_device(self.device_id);
+    }
+}
+
+/// Releases a commit id even when the handler returns early or errors.
+struct CommitGuard<'a> {
+    state: &'a Arc<AppState>,
+    device_id: String,
+    id: String,
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        self.state.end_commit(&self.device_id, &self.id);
     }
 }
 
@@ -947,6 +1236,9 @@ fn failed_result(id: &str, detail: &str) -> TextResult {
         id: id.to_owned(),
         status: TextStatus::Failed,
         detail: Some(detail.to_owned()),
+        app: None,
+        entry_id: None,
+        at: None,
     }
 }
 

@@ -26,8 +26,8 @@ const base: TelemetrySnapshot = {
 };
 
 describe("hud config", () => {
-  it("defaults to a faint watermark", () => {
-    expect(DEFAULT_HUD).toEqual({ mode: "watermark", opacity: 0.22 });
+  it("is off by default so the pad owns the screen", () => {
+    expect(DEFAULT_HUD).toEqual({ mode: "off", opacity: 0.22 });
   });
 
   it("clamps opacity and only accepts known modes", () => {
@@ -36,7 +36,7 @@ describe("hud config", () => {
       opacity: 0.6,
     });
     expect(sanitizeHud({ mode: "weird", opacity: 0.01 })).toEqual({
-      mode: "watermark",
+      mode: "off",
       opacity: 0.1,
     });
     expect(sanitizeHud(null)).toEqual(DEFAULT_HUD);

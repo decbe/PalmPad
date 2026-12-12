@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as XprotoExt, Window};
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -253,6 +253,105 @@ fn clamp_i16(value: i32) -> i16 {
     value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
+/// Read a UTF-8-ish text property (EWMH `_NET_WM_NAME`, ICCCM `WM_NAME`).
+fn read_text(conn: &RustConnection, window: Window, name: &[u8]) -> Option<String> {
+    let atom = conn.intern_atom(false, name).ok()?.reply().ok()?.atom;
+    let reply = conn
+        .get_property(false, window, atom, AtomEnum::ANY, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    let text = String::from_utf8_lossy(&reply.value)
+        .trim_end_matches('\0')
+        .to_string();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// `_NET_WM_PID` of a window, when the client advertised it.
+fn window_pid(conn: &RustConnection, window: Window) -> Option<u32> {
+    let atom = conn
+        .intern_atom(false, b"_NET_WM_PID")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let reply = conn
+        .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let pid = reply.value32()?.next().filter(|pid| *pid != 0);
+    pid
+}
+
+/// `WM_CLASS` is `instance\0class\0`; the class is the more stable identifier.
+fn window_class(conn: &RustConnection, window: Window) -> Option<String> {
+    let atom = conn
+        .intern_atom(false, b"WM_CLASS")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let reply = conn
+        .get_property(false, window, atom, AtomEnum::STRING, 0, 64)
+        .ok()?
+        .reply()
+        .ok()?;
+    let raw = String::from_utf8_lossy(&reply.value);
+    raw.split('\0')
+        .map(str::trim)
+        .rfind(|part| !part.is_empty())
+        .map(str::to_owned)
+}
+
+/// Resolve the app name for a window: process image first (the most accurate),
+/// then `WM_CLASS`.
+fn window_app(conn: &RustConnection, window: Window) -> Option<String> {
+    if let Some(pid) = window_pid(conn, window) {
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(stem) = exe.file_name().and_then(|name| name.to_str()) {
+                return Some(stem.to_owned());
+            }
+        }
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            let name = comm.trim();
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    window_class(conn, window)
+}
+
+/// Query the focused window's app/title through a short-lived X11 connection.
+///
+/// Works for X11 and XWayland clients. A Wayland session only exposes the last
+/// X11 window this way, so the answer can describe a window the user is no
+/// longer looking at; callers treat `None` — and a stale name — as best effort.
+pub fn query_foreground() -> Option<crate::ForegroundApp> {
+    // No X display at all means there is nothing to ask.
+    std::env::var_os("DISPLAY")?;
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+    let active = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let reply = conn
+        .get_property(false, root, active, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let window = reply.value32()?.next().filter(|id| *id != 0)?;
+
+    let title =
+        read_text(&conn, window, b"_NET_WM_NAME").or_else(|| read_text(&conn, window, b"WM_NAME"));
+    let app = window_app(&conn, window)?;
+    Some(crate::ForegroundApp { app, title })
+}
+
 pub struct X11Backend {
     injector: Mutex<X11Injector>,
 }
@@ -264,6 +363,16 @@ impl X11Backend {
         Ok(Self {
             injector: Mutex::new(injector),
         })
+    }
+
+    /// `type_text` maps arbitrary Unicode through one spare keycode. Without
+    /// that keycode it fails before typing anything, so callers can choose
+    /// paste up front.
+    pub fn can_type(&self, _text: &str) -> bool {
+        self.injector
+            .lock()
+            .map(|injector| injector.spare_keycode.is_some())
+            .unwrap_or(false)
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut X11Injector) -> InputResult<T>) -> InputResult<T> {

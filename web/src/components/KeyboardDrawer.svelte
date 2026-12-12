@@ -1,0 +1,100 @@
+<script lang="ts">
+  import {
+    ACTION_KEYS,
+    COMBOS,
+    EDGE_KEYS,
+    MOD_KEYS,
+    keyLabel,
+    type ComboKey,
+    type ModifierName,
+  } from "../lib/keyboard";
+
+  interface Props {
+    ctrl: boolean;
+    alt: boolean;
+    shift: boolean;
+    onToggleMod: (key: ModifierName) => void;
+    onPress: (key: string) => void;
+    onCombo: (combo: ComboKey) => void;
+    onClose: () => void;
+  }
+
+  let { ctrl, alt, shift, onToggleMod, onPress, onCombo, onClose }: Props = $props();
+
+  function pressed(key: ModifierName): boolean {
+    if (key === "ctrl") return ctrl;
+    if (key === "alt") return alt;
+    return shift;
+  }
+</script>
+
+<section class="drawer" aria-label="屏幕键盘">
+  <div class="drawer-head">
+    <span class="drawer-grab" aria-hidden="true"></span>
+    <span class="drawer-title">键盘</span>
+    <button type="button" class="drawer-close" onclick={onClose} aria-label="收起键盘">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
+  </div>
+
+  <div class="drawer-body">
+    <div class="kb-row">
+      {#each MOD_KEYS as mod (mod.key)}
+        <button
+          type="button"
+          class="kb-key"
+          aria-pressed={pressed(mod.key)}
+          onclick={() => onToggleMod(mod.key)}
+        >
+          {mod.label}
+        </button>
+      {/each}
+      {#each EDGE_KEYS as key (key)}
+        <button
+          type="button"
+          class="kb-key"
+          aria-label={keyLabel(key)}
+          onclick={() => onPress(key)}
+        >
+          {keyLabel(key)}
+        </button>
+      {/each}
+    </div>
+
+    <div class="kb-row">
+      {#each ACTION_KEYS as key (key)}
+        <button
+          type="button"
+          class="kb-key"
+          aria-label={keyLabel(key)}
+          onclick={() => onPress(key)}
+        >
+          {#if key === "backspace"}
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
+              <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
+            </svg>
+          {:else}
+            {keyLabel(key)}
+          {/if}
+        </button>
+      {/each}
+    </div>
+
+    <div class="kb-row combos">
+      {#each COMBOS as combo (combo.keyLabel)}
+        <button
+          type="button"
+          class="kb-key combo"
+          aria-label={`${combo.modLabel} + ${combo.keyLabel}`}
+          onclick={() => onCombo(combo)}
+        >
+          <span>{combo.modLabel}</span>
+          <b>{combo.keyLabel}</b>
+        </button>
+      {/each}
+    </div>
+  </div>
+</section>

@@ -15,7 +15,7 @@ use std::ptr;
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HWND, POINT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, HWND, POINT};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -23,6 +23,9 @@ use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -36,12 +39,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowTextW,
     GetWindowThreadProcessId, GUITHREADINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::{FocusFingerprint, InputBackend, InputError, TextMode};
+use crate::{FocusFingerprint, ForegroundApp, InputBackend, InputError, TextMode};
 
 const WHEEL_DELTA: i32 = 120;
 const CLIPBOARD_RETRIES: usize = 8;
@@ -300,6 +303,64 @@ impl InputBackend for WindowsBackend {
                 element: element as usize as u64,
             })
         }
+    }
+
+    fn foreground(&self) -> Option<ForegroundApp> {
+        unsafe {
+            let window: HWND = GetForegroundWindow();
+            if window.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, &mut pid);
+            let title = window_title(window);
+            let app = process_name(pid)?;
+            Some(ForegroundApp { app, title })
+        }
+    }
+}
+
+/// Title of a window, up to 512 UTF-16 units. Empty titles are dropped.
+fn window_title(window: HWND) -> Option<String> {
+    let mut buffer = [0u16; 512];
+    let length = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&buffer[..length as usize]);
+    (!title.trim().is_empty()).then_some(title)
+}
+
+/// Executable stem of a process (`Code`, `chrome`, …). Falls back through
+/// `/proc`-style guessing is not available on Windows, so an inaccessible
+/// process simply stays unknown.
+fn process_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            buffer.as_mut_ptr(),
+            &mut length,
+        );
+        CloseHandle(handle);
+        if ok == 0 || length == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buffer[..length as usize]);
+        std::path::Path::new(&path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .map(str::to_owned)
     }
 }
 

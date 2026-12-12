@@ -168,6 +168,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let state =
         AppState::with_identity(host.clone(), port, identity, devices, input, text, approver);
     state.configure_settings(settings.clone());
+    match palmpad_server::SqliteHistoryStore::open(
+        data_dir().join("history.db"),
+        settings.history_limit,
+    ) {
+        Ok(store) => state.configure_history(Arc::new(store)),
+        Err(error) => eprintln!("warning: send history disabled ({error})"),
+    }
     state.configure_apps(palmpad_server::AppRegistry::new(
         palmpad_input::platform_app_control(),
         &settings.apps,

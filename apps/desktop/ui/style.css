@@ -916,6 +916,50 @@ input[type="range"] {
 }
 .mini-phone.is-strip .mini-strip { display: flex; }
 .mini-phone.is-strip .mini-watermark { display: none; }
+.mini-phone.is-off .mini-strip,
+.mini-phone.is-off .mini-watermark { display: none; }
+
+/* ---------- 发送历史 ---------- */
+
+.history-actions {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.history-limit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.history-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.history-entry {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--fill);
+}
+.history-entry-meta {
+  margin: 0 0 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.history-entry-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 .mini-bar { display: flex; align-items: center; gap: 5px; font-size: 10px; padding: 0 2px; }
 .mini-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }

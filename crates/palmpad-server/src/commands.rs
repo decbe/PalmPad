@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use palmpad_input::TextMode;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -597,6 +598,18 @@ impl CommandTextSink {
 impl TextSink for CommandTextSink {
     fn preview(&self, device: &Device, id: &str, text: &str) {
         self.inner.preview(device, id, text);
+    }
+
+    fn reset_live_memory(&self, device: &Device) {
+        self.inner.reset_live_memory(device);
+    }
+
+    fn live_meta(&self, device_id: &str, meta: &str) {
+        self.inner.live_meta(device_id, meta);
+    }
+
+    fn insert_mode(&self) -> Option<TextMode> {
+        self.inner.insert_mode()
     }
 
     fn commit(&self, device: &Device, text: &str) -> TextOutcome {

@@ -119,6 +119,11 @@
       let hideTimer = null;
       let moving = false;
       let current = "";
+      let meta = "";
+
+      function renderLabel() {
+        label.textContent = moving ? MOVE_LABEL : (meta || LABEL);
+      }
 
       function render(startTimer) {
         const body = String(current ?? "");
@@ -141,10 +146,15 @@
         render(true);
       };
 
+      window.__setHudMeta = (value) => {
+        meta = String(value ?? "");
+        renderLabel();
+      };
+
       window.__setHudMoving = (on) => {
         moving = Boolean(on);
         document.body.classList.toggle("moving", moving);
-        label.textContent = moving ? MOVE_LABEL : LABEL;
+        renderLabel();
         hud.setAttribute("aria-hidden", moving ? "false" : "true");
         render(false);
       };

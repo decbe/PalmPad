@@ -18,7 +18,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
-use crate::{FocusFingerprint, InputBackend, InputError, TextMode};
+use crate::{FocusFingerprint, ForegroundApp, InputBackend, InputError, TextMode};
 
 const MOD_CTRL: u8 = 1;
 const MOD_ALT: u8 = 2;
@@ -221,6 +221,65 @@ impl InputBackend for MacosBackend {
         Err(InputError::Focus(
             "focus fingerprint requires the Accessibility API (not wired yet)".into(),
         ))
+    }
+
+    fn foreground(&self) -> Option<ForegroundApp> {
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+        use core_graphics::window::{
+            copy_window_info, kCGNullWindowID, kCGWindowLayer, kCGWindowListExcludeDesktopElements,
+            kCGWindowListOptionOnScreenOnly, kCGWindowName, kCGWindowOwnerName,
+        };
+
+        // On-screen only, front to back. Layer 0 is the normal app layer; the
+        // menu bar, Dock and floating panels sit above it.
+        let windows = copy_window_info(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID,
+        )?;
+        // CF dictionary keys are borrowed `extern static` strings; keep them
+        // alive for the whole scan and treat them as read-only.
+        let (layer_key, owner_key, name_key) = unsafe {
+            (
+                CFString::wrap_under_get_rule(kCGWindowLayer),
+                CFString::wrap_under_get_rule(kCGWindowOwnerName),
+                CFString::wrap_under_get_rule(kCGWindowName),
+            )
+        };
+        for raw in windows.iter() {
+            let dictionary = unsafe {
+                CFDictionary::<CFString, CFType>::wrap_under_get_rule(*raw as CFDictionaryRef)
+            };
+            let layer = dictionary
+                .find(&layer_key)
+                .and_then(|value| value.downcast::<CFNumber>())
+                .and_then(|number| number.to_i32())
+                .unwrap_or(-1);
+            if layer != 0 {
+                continue;
+            }
+            let Some(owner) = dictionary
+                .find(&owner_key)
+                .and_then(|value| value.downcast::<CFString>())
+            else {
+                continue;
+            };
+            let app = owner.to_string();
+            if app.is_empty() || app == "Window Server" || app == "Dock" {
+                continue;
+            }
+            // The window title needs the Screen Recording permission on recent
+            // macOS versions; a missing title only costs the detail line.
+            let title = dictionary
+                .find(&name_key)
+                .and_then(|value| value.downcast::<CFString>())
+                .map(|name| name.to_string())
+                .filter(|name| !name.trim().is_empty());
+            return Some(ForegroundApp { app, title });
+        }
+        None
     }
 }
 

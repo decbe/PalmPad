@@ -7,7 +7,7 @@
  * the wording and the omission rules are unit-testable.
  */
 
-export type HudMode = "watermark" | "strip";
+export type HudMode = "off" | "watermark" | "strip";
 
 export interface HudConfig {
   mode: HudMode;
@@ -15,12 +15,14 @@ export interface HudConfig {
   opacity: number;
 }
 
-export const DEFAULT_HUD: HudConfig = { mode: "watermark", opacity: 0.22 };
+// The touchpad owns the screen by default; the PC can turn the HUD back on.
+export const DEFAULT_HUD: HudConfig = { mode: "off", opacity: 0.22 };
 
 export function sanitizeHud(value: unknown): HudConfig {
   const record =
     value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const mode: HudMode = record.mode === "strip" ? "strip" : "watermark";
+  const mode: HudMode =
+    record.mode === "strip" ? "strip" : record.mode === "watermark" ? "watermark" : "off";
   const raw = Number(record.opacity);
   const opacity = Number.isFinite(raw)
     ? Math.min(0.6, Math.max(0.1, raw))

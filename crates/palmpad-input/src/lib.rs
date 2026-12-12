@@ -9,8 +9,10 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub mod apps;
+pub mod field;
 
 pub use apps::{platform_app_control, AppControl, AppEntry, AppError};
+pub use field::{FieldAccess, FieldInfo, FieldList, FieldSnapshot, MAX_FIELD_TEXT};
 
 pub type InputResult<T> = std::result::Result<T, InputError>;
 
@@ -80,6 +82,19 @@ pub struct FocusFingerprint {
     pub element: u64,
 }
 
+/// Best-effort name of the app that owns keyboard focus right now.
+///
+/// This never routes input: text is always injected into whatever the OS has
+/// focused. It only labels the host-side send history, so a missing answer must
+/// stay "unknown" rather than guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundApp {
+    /// Executable stem, X11 `WM_CLASS` instance or macOS owner name.
+    pub app: String,
+    /// Focused window title, when the platform exposes it.
+    pub title: Option<String>,
+}
+
 pub trait InputBackend: Send + Sync {
     /// Short name of the active injection path, for logs and diagnostics.
     fn name(&self) -> &'static str {
@@ -102,6 +117,26 @@ pub trait InputBackend: Send + Sync {
     fn clipboard_get_text(&self) -> Result<String, InputError>;
     fn clipboard_set_text(&self, text: &str) -> Result<(), InputError>;
     fn focus(&self) -> Result<FocusFingerprint, InputError>;
+
+    /// Platform accessibility access for a specific text field. `None` means
+    /// the platform cannot identify or read fields; live mirroring is then
+    /// unavailable and text is only inserted on commit.
+    fn field_access(&self) -> Option<&dyn FieldAccess> {
+        None
+    }
+
+    /// Whether [`TextMode::Type`] can inject this text on this backend.
+    /// Callers use it to choose paste before sending any backspaces.
+    fn can_type(&self, _text: &str) -> bool {
+        true
+    }
+
+    /// Name of the app holding keyboard focus. `None` on headless hosts, on
+    /// Wayland sessions without XWayland and wherever the platform refuses to
+    /// answer; callers record "unknown" and move on.
+    fn foreground(&self) -> Option<ForegroundApp> {
+        None
+    }
 
     /// Release keys and buttons that may still be held down. A phone session
     /// can end between a key-down and its key-up; the seat's modifier state is

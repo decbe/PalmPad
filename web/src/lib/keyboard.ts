@@ -1,18 +1,32 @@
 /**
- * On-screen keyboard layout. The keys are the canonical protocol names, so the
- * PWA can never ask the PC for a key the input backends do not implement.
+ * On-screen keyboard layout.
+ *
+ * One surface, 17 keys: the modifiers, the five editing keys, four arrows and
+ * the five shortcuts a phone IME cannot produce. Function keys and the
+ * navigation cluster live on the PC's own keyboard; duplicating them here made
+ * the touchpad small and the layout confusing. Keys are canonical protocol
+ * names, so the PWA can never ask the PC for a key it cannot inject.
  */
 
-export type KeyboardPage = "fn" | "nav";
+export type ModifierName = "ctrl" | "alt" | "shift";
 
-export const FUNCTION_ROWS: string[][] = [
-  ["f1", "f2", "f3", "f4", "f5", "f6"],
-  ["f7", "f8", "f9", "f10", "f11", "f12"],
+export const MOD_KEYS: { key: ModifierName; label: string }[] = [
+  { key: "ctrl", label: "Ctrl" },
+  { key: "alt", label: "Alt" },
+  { key: "shift", label: "Shift" },
 ];
 
-export const NAV_ROWS: string[][] = [
-  ["insert", "home", "pageup"],
-  ["delete", "end", "pagedown"],
+/** Row 1 after the modifiers: the three keys that need no chord. */
+export const EDGE_KEYS: string[] = ["esc", "tab", "space"];
+
+/** Row 2: editing and direction. */
+export const ACTION_KEYS: string[] = [
+  "backspace",
+  "enter",
+  "left",
+  "up",
+  "down",
+  "right",
 ];
 
 /** Every name the Rust `Key` enum can carry today. */
@@ -79,16 +93,6 @@ const SHIFTED_DIGITS: Record<string, string> = {
   "0": ")",
 };
 
-export function rowsFor(page: KeyboardPage): string[][] {
-  return page === "fn" ? FUNCTION_ROWS : NAV_ROWS;
-}
-
-/** Flat navigation row (the design shows all six in one line). */
-export const NAV_KEYS: string[] = NAV_ROWS.flat();
-
-/** Directional arrow keys supported by the protocol. */
-export const ARROW_KEYS: string[] = ["left", "up", "down", "right"];
-
 export interface ComboKey {
   key: string;
   ctrl?: boolean;
@@ -98,25 +102,14 @@ export interface ComboKey {
   keyLabel: string;
 }
 
-/** Common shortcuts that cannot be reached from a phone IME. */
+/** Shortcuts that cannot be reached from a phone IME. */
 export const COMBOS: ComboKey[] = [
   { key: "c", ctrl: true, modLabel: "Ctrl", keyLabel: "C" },
   { key: "v", ctrl: true, modLabel: "Ctrl", keyLabel: "V" },
   { key: "x", ctrl: true, modLabel: "Ctrl", keyLabel: "X" },
   { key: "z", ctrl: true, modLabel: "Ctrl", keyLabel: "Z" },
   { key: "a", ctrl: true, modLabel: "Ctrl", keyLabel: "A" },
-  { key: "s", ctrl: true, modLabel: "Ctrl", keyLabel: "S" },
-  { key: "tab", alt: true, modLabel: "Alt", keyLabel: "Tab" },
-  { key: "tab", shift: true, modLabel: "Shift", keyLabel: "Tab" },
 ];
-
-export function nextPage(page: KeyboardPage): KeyboardPage {
-  return page === "fn" ? "nav" : "fn";
-}
-
-export function pageLabel(page: KeyboardPage): string {
-  return page === "fn" ? "F1–F12" : "导航键";
-}
 
 export function keyLabel(key: string, shifted = false): string {
   if (shifted) {
@@ -126,6 +119,6 @@ export function keyLabel(key: string, shifted = false): string {
   return LABELS[key] ?? key;
 }
 
-export function isModifier(key: string): key is "ctrl" | "alt" | "shift" {
+export function isModifier(key: string): key is ModifierName {
   return key === "ctrl" || key === "alt" || key === "shift";
 }

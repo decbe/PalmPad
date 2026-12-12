@@ -10,6 +10,13 @@
 import { blake3 } from "@noble/hashes/blake3";
 import { decodeMediaFrame, type MediaFrame } from "./media";
 import { encodePointer } from "./fast";
+import { parseHistoryList, toHistoryItem, type HistoryItem } from "./history";
+import {
+  parseTextFieldList,
+  parseTextSync,
+  parseTextTarget,
+  parseTextTargetValue,
+} from "./textTarget";
 import { LaneCipher } from "./lane";
 import { NoiseInitiator, type KeyPair } from "./noise";
 import { decodeMessage, encodeMessage, type WireMessage } from "./wire";
@@ -33,11 +40,7 @@ export type SocketFactory = (url: string) => SocketLike;
 export interface ClientHandlers {
   onSas?: (sas: string) => void;
   onState?: (state: "connecting" | "pairing" | "connected" | "closed") => void;
-  onTextResult?: (result: {
-    id: string;
-    status: "inserted" | "command" | "failed";
-    detail: string | null;
-  }) => void;
+  onTextResult?: (result: CommitResult & { id: string }) => void;
   onError?: (message: string) => void;
   onWarning?: (message: string) => void;
   /** Every `config` push from the PC: auto_send, hud, input backend, … */
@@ -46,6 +49,97 @@ export interface ClientHandlers {
   onLease?: (message: string) => void;
   onApps?: (apps: AppShortcut[]) => void;
   onAppResult?: (result: { id: string; status: string }) => void;
+  /** The host's sent-text history, newest first. */
+  onHistory?: (entries: HistoryItem[]) => void;
+  /** Answer to `bindText`: whether a concrete input field is now bound. */
+  onTextTarget?: (target: TextTargetResult) => void;
+  /** Answer to `requestTextFields`. */
+  onTextFields?: (list: TextFieldList) => void;
+  /** Host-side health transition of a live text session. */
+  onTextSync?: (event: TextSyncEvent) => void;
+  /** The computer edited the bound field; the phone may adopt this value. */
+  onTextTargetValue?: (value: TextTargetValue) => void;
+}
+
+/** Result of one `text_commit`, including the history row it created. */
+export interface CommitResult {
+  status: "inserted" | "command" | "failed";
+  detail: string | null;
+  /** Foreground app the host resolved, when it could name one. */
+  app?: string;
+  /** Host history row id and timestamp, for an optimistic list insert. */
+  entryId?: number;
+  at?: number;
+}
+
+export interface TextTargetInfo {
+  app: string;
+  title?: string;
+  role?: string;
+  label?: string;
+  /** Seed value at bind time; password fields omit it. */
+  value?: string;
+  secure: boolean;
+  /** Safe for continuous mirroring (readable, caret at end, no selection). */
+  live: boolean;
+  readable: boolean;
+  caretAtEnd: boolean;
+  hasSelection: boolean;
+}
+
+export type TextTargetState =
+  | "bound"
+  | "needs_focus"
+  | "unsupported"
+  | "busy"
+  | "failed";
+
+export interface TextTargetResult {
+  request: string;
+  draft: string;
+  status: TextTargetState;
+  liveId?: string;
+  target?: TextTargetInfo;
+  detail: string | null;
+}
+
+export interface TextField {
+  id: string;
+  role: string;
+  label?: string;
+  /** Short identification snippet; password fields omit it. */
+  value?: string;
+  focused: boolean;
+  secure: boolean;
+}
+
+export interface TextFieldList {
+  request: string;
+  app: string;
+  title?: string;
+  fields: TextField[];
+  detail: string | null;
+}
+
+export type TextSyncState =
+  | "syncing"
+  | "paused_focus"
+  | "paused_caret"
+  | "paused_conflict"
+  | "paused_unsupported"
+  | "target_lost"
+  | "ended";
+
+export interface TextSyncEvent {
+  liveId: string;
+  state: TextSyncState;
+  detail: string | null;
+}
+
+export interface TextTargetValue {
+  liveId: string;
+  text: string;
+  at: number;
 }
 
 export interface AppShortcut {
@@ -133,7 +227,19 @@ export interface SessionInfo {
 }
 
 interface PendingText {
-  resolve: (result: { status: "inserted" | "command" | "failed"; detail: string | null }) => void;
+  resolve: (result: CommitResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingTarget {
+  resolve: (target: TextTargetResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingFieldList {
+  resolve: (list: TextFieldList) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -150,6 +256,10 @@ export class PalmpadClient {
   }> = [];
   private failure: Error | null = null;
   private pendingText = new Map<string, PendingText>();
+  private pendingTargets = new Map<string, PendingTarget>();
+  private pendingFieldLists = new Map<string, PendingFieldList>();
+  private serverCapabilities: string[] = [];
+  private requestSeq = 0;
   private previewSeq = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pingSentAt = 0;
@@ -172,6 +282,11 @@ export class PalmpadClient {
 
   get serverPublicKey(): Uint8Array | undefined {
     return this.session?.serverPublicKey;
+  }
+
+  /** True when the host can mirror a draft into a concrete input field. */
+  get supportsTextLive(): boolean {
+    return this.serverCapabilities.includes("text_live_v1");
   }
 
   private session?: SessionInfo;
@@ -219,7 +334,7 @@ export class PalmpadClient {
       device_id: options.deviceId ?? null,
       device_name: options.deviceName ?? "Browser",
       role: "pwa",
-      capabilities: ["text", "pointer", "audio", "files"],
+      capabilities: ["text", "pointer", "audio", "files", "text_live_v1"],
     });
 
     const serverHello = await this.nextPlain();
@@ -229,6 +344,11 @@ export class PalmpadClient {
     if (serverHello.protocol !== PROTOCOL_VERSION) {
       throw new Error(`server protocol ${String(serverHello.protocol)} is not supported`);
     }
+    this.serverCapabilities = Array.isArray(serverHello.capabilities)
+      ? serverHello.capabilities.filter(
+          (value): value is string => typeof value === "string",
+        )
+      : [];
 
     const noise =
       options.deviceId && options.serverPublicKey
@@ -273,27 +393,37 @@ export class PalmpadClient {
     this.sendLane({ type: "config", key: "telemetry", value: "on" });
     // The app shortcut row is a PC-owned list; only ids and names come back.
     this.sendLane({ type: "config", key: "apps", value: "on" });
+    // Recent sent-text history lives on the host; this is the first page.
+    this.requestHistory(80);
     this.handlers.onState?.("connected");
     void this.readLoop();
     return this.session;
   }
 
-  preview(id: string, text: string): void {
+  preview(
+    id: string,
+    text: string,
+    options: { liveId?: string | null; composing?: boolean } = {},
+  ): void {
     if (!this.tx) return;
     this.previewSeq += 1;
-    this.sendLane({
+    const message: WireMessage = {
       type: "text_preview",
       id,
       text,
       seq: this.previewSeq,
-    });
+    };
+    if (options.liveId) message.live_id = options.liveId;
+    if (options.composing === true) message.composing = true;
+    this.sendLane(message);
   }
 
   async commit(
     id: string,
     text: string,
     autoSend: boolean,
-  ): Promise<{ status: "inserted" | "command" | "failed"; detail: string | null }> {
+    options: { liveId?: string | null; force?: boolean } = {},
+  ): Promise<CommitResult> {
     if (!this.tx) throw new Error("not connected");
 
     const existing = this.pendingText.get(id);
@@ -302,10 +432,7 @@ export class PalmpadClient {
       this.pendingText.delete(id);
     }
 
-    const result = new Promise<{
-      status: "inserted" | "command" | "failed";
-      detail: string | null;
-    }>((resolve, reject) => {
+    const result = new Promise<CommitResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingText.delete(id);
         reject(new Error("text commit timed out"));
@@ -318,8 +445,73 @@ export class PalmpadClient {
       id,
       text,
       auto_send: autoSend,
+      live_id: options.liveId ?? null,
+      force: options.force === true,
     });
     return result;
+  }
+
+  /**
+   * Ask the host to bind a live target: the focused field by default, or a
+   * field handle from a recent `requestTextFields()`.
+   */
+  bindText(draft: string, field?: string | null): Promise<TextTargetResult> {
+    if (!this.tx) return Promise.reject(new Error("not connected"));
+    if (!this.supportsTextLive) {
+      return Promise.reject(new Error("the host does not support live text"));
+    }
+    const request = this.nextRequestId("B");
+    return new Promise<TextTargetResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingTargets.delete(request);
+        reject(new Error("text bind timed out"));
+      }, 12_000);
+      this.pendingTargets.set(request, { resolve, reject, timer });
+      this.sendLane({
+        type: "text_bind",
+        request,
+        draft,
+        field: field ?? null,
+      });
+    });
+  }
+
+  /** List the editable fields of the focused window (needs the fields scope). */
+  requestTextFields(): Promise<TextFieldList> {
+    if (!this.tx) return Promise.reject(new Error("not connected"));
+    if (!this.supportsTextLive) {
+      return Promise.reject(new Error("the host does not support field discovery"));
+    }
+    const request = this.nextRequestId("F");
+    return new Promise<TextFieldList>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingFieldLists.delete(request);
+        reject(new Error("field list timed out"));
+      }, 12_000);
+      this.pendingFieldLists.set(request, { resolve, reject, timer });
+      this.sendLane({ type: "text_field_list", request });
+    });
+  }
+
+  /** End a live session: keep what is in the field, or restore the bind value. */
+  cancelText(id: string, liveId?: string | null, restore = false): void {
+    if (!this.tx) return;
+    this.sendLane({
+      type: "text_cancel",
+      id,
+      live_id: liveId ?? null,
+      restore,
+    });
+  }
+
+  private nextRequestId(prefix: string): string {
+    this.requestSeq += 1;
+    return `${prefix}${Date.now().toString(36)}-${this.requestSeq}`;
+  }
+
+  /** Ask for the host's recent send history (newest first). */
+  requestHistory(limit = 80): void {
+    this.sendRemote({ type: "config", key: "history", value: { limit } });
   }
 
   /** Move the PC pointer. Deltas are relative and clamped to i16. */
@@ -712,9 +904,51 @@ export class PalmpadClient {
           this.pendingText.delete(id);
           const status = message.status as "inserted" | "command" | "failed";
           const detail = (message.detail as string | null) ?? null;
-          pending.resolve({ status, detail });
-          this.handlers.onTextResult?.({ id, status, detail });
+          const entryId = Number(message.entry_id);
+          const at = Number(message.at);
+          const result: CommitResult = {
+            status,
+            detail,
+            app:
+              typeof message.app === "string" && message.app.length > 0
+                ? message.app
+                : undefined,
+            entryId: Number.isFinite(entryId) ? entryId : undefined,
+            at: Number.isFinite(at) && at > 0 ? at : undefined,
+          };
+          pending.resolve(result);
+          this.handlers.onTextResult?.({ ...result, id });
         }
+        break;
+      }
+      case "text_target": {
+        const target = parseTextTarget(message);
+        const pending = this.pendingTargets.get(target.request);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingTargets.delete(target.request);
+          pending.resolve(target);
+        }
+        this.handlers.onTextTarget?.(target);
+        break;
+      }
+      case "text_field_list_result": {
+        const list = parseTextFieldList(message);
+        const pending = this.pendingFieldLists.get(list.request);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingFieldLists.delete(list.request);
+          pending.resolve(list);
+        }
+        this.handlers.onTextFields?.(list);
+        break;
+      }
+      case "text_sync": {
+        this.handlers.onTextSync?.(parseTextSync(message));
+        break;
+      }
+      case "text_target_value": {
+        this.handlers.onTextTargetValue?.(parseTextTargetValue(message));
         break;
       }
       case "audio_ticket": {
@@ -763,6 +997,10 @@ export class PalmpadClient {
             };
           }),
         );
+        break;
+      }
+      case "history_list": {
+        this.handlers.onHistory?.(parseHistoryList(message.entries));
         break;
       }
       case "config": {
@@ -911,6 +1149,16 @@ export class PalmpadClient {
       pending.reject(error);
     }
     this.pendingText.clear();
+    for (const pending of this.pendingTargets.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pendingTargets.clear();
+    for (const pending of this.pendingFieldLists.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pendingFieldLists.clear();
   }
 }
 

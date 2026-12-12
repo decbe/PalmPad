@@ -18,3 +18,7 @@ pub use protocol::*;
 /// 4: `audio_start` lost its `source` field; the host no longer offers its
 /// microphone, only the default sink's monitor.
 pub const PROTOCOL_VERSION: u16 = 4;
+
+/// Additive capability advertised in `Hello.capabilities`. Phones only show
+/// the live text-target UI and send `text_bind` when the server lists it.
+pub const TEXT_LIVE_CAPABILITY: &str = "text_live_v1";

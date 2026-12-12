@@ -86,7 +86,9 @@ pub struct QuickAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HudMode {
-    /// Large, faint text centred behind the controls (default).
+    /// Hidden. The touchpad is the whole screen by default.
+    Off,
+    /// Large, faint text centred behind the controls.
     Watermark,
     /// Two small lines pinned to the top of the screen.
     Strip,
@@ -105,7 +107,7 @@ pub struct HudSettings {
 impl Default for HudSettings {
     fn default() -> Self {
         Self {
-            mode: HudMode::Watermark,
+            mode: HudMode::Off,
             opacity: 0.22,
         }
     }
@@ -208,12 +210,20 @@ pub const QUICK_LABEL_MAX_CHARS: usize = 8;
 pub const MOBILE_MAX_RECORDS_MIN: i64 = 5;
 pub const MOBILE_MAX_RECORDS_MAX: i64 = 50;
 
+/// How many sent-text entries the host keeps in `history.db`. `0` disables the
+/// history entirely (nothing is written and the phone receives an empty list).
+pub const HISTORY_LIMIT_MIN: i64 = 20;
+pub const HISTORY_LIMIT_MAX: i64 = 1000;
+pub const HISTORY_LIMIT_DEFAULT: i64 = 200;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub insert_mode: InsertMode,
     pub send_mode: SendMode,
     pub max_records: i64,
+    /// Entries kept in the host-side send history (`0` = disabled).
+    pub history_limit: i64,
     pub show_clear_button: bool,
     pub show_quick_bar: bool,
     pub resend_confirm: bool,
@@ -234,6 +244,7 @@ impl Default for Settings {
             insert_mode: InsertMode::Paste,
             send_mode: SendMode::Auto,
             max_records: 10,
+            history_limit: HISTORY_LIMIT_DEFAULT,
             show_clear_button: true,
             show_quick_bar: false,
             resend_confirm: true,
@@ -319,6 +330,12 @@ impl Settings {
         self.max_records = self
             .max_records
             .clamp(MOBILE_MAX_RECORDS_MIN, MOBILE_MAX_RECORDS_MAX);
+        self.history_limit = if self.history_limit <= 0 {
+            0
+        } else {
+            self.history_limit
+                .clamp(HISTORY_LIMIT_MIN, HISTORY_LIMIT_MAX)
+        };
         self.quick_actions = sanitize_quick_actions(&self.quick_actions);
         self.hud = self.hud.sanitized();
         self.pointer = self.pointer.sanitized();
@@ -389,8 +406,10 @@ mod tests {
         assert!(settings.resend_confirm);
         assert_eq!(settings.quick_actions.len(), 4);
         assert!(settings.quick_actions.iter().all(|a| a.label.is_none()));
-        assert_eq!(settings.hud.mode, HudMode::Watermark);
+        // The touchpad owns the screen by default; the HUD is opt-in.
+        assert_eq!(settings.hud.mode, HudMode::Off);
         assert!((settings.hud.opacity - 0.22).abs() < f32::EPSILON);
+        assert_eq!(settings.history_limit, HISTORY_LIMIT_DEFAULT);
         assert!(settings.input_hud.enabled);
         assert_eq!(settings.input_hud.position, None);
         assert!((settings.pointer.sensitivity - 1.6).abs() < f32::EPSILON);

@@ -18,6 +18,21 @@ pub enum TextOutcome {
 pub trait TextSink: Send + Sync {
     fn preview(&self, device: &Device, id: &str, text: &str);
     fn commit(&self, device: &Device, text: &str) -> TextOutcome;
+
+    /// A live session cleared the target field. Drop per-device Direct-mode
+    /// memory so the following commit does not backspace based on text that is
+    /// no longer in the field.
+    fn reset_live_memory(&self, _device: &Device) {}
+
+    /// Desktop-only status line for the input HUD: the bound target or a pause
+    /// reason. Other sinks ignore it.
+    fn live_meta(&self, _device_id: &str, _meta: &str) {}
+
+    /// Configured insertion primitive for live mirroring. `None` keeps the
+    /// live path on clipboard paste, which works for every script.
+    fn insert_mode(&self) -> Option<TextMode> {
+        None
+    }
 }
 
 pub struct BackendTextSink {
@@ -122,6 +137,16 @@ impl TextSink for BackendTextSink {
             Ok(()) => TextOutcome::Inserted,
             Err(e) => TextOutcome::Failed(e),
         }
+    }
+
+    fn reset_live_memory(&self, device: &Device) {
+        if let Ok(mut last) = self.last.lock() {
+            last.remove(&device.id);
+        }
+    }
+
+    fn insert_mode(&self) -> Option<TextMode> {
+        Some(self.mode())
     }
 }
 
