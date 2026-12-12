@@ -10,6 +10,17 @@
     "backgroundTextStyle": "dark"
   },
   "style": "v2",
+  "plugins": {
+    "WechatSI": {
+      "version": "0.3.5",
+      "provider": "wx069ba97219f66d99"
+    }
+  },
+  "permission": {
+    "scope.record": {
+      "desc": "用于语音输入，把你说的内容识别成文字后发送到电脑"
+    }
+  },
   "sitemapLocation": "sitemap.json",
   "lazyCodeLoading": "requiredComponents",
   "darkmode": true,

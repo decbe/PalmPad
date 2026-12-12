@@ -1,6 +1,6 @@
 <view
   class="app theme-{{theme}}"
-  style="--safe-top:{{safeTop}}px;--safe-right:{{topbarRight}}px;--composer-h:{{composerH}}px;--kb-inset:{{kbHeight}}px;"
+  style="--safe-top:{{safeTop}}px;--nav-bottom:{{navBottom}}px;--safe-right:{{topbarRight}}px;--composer-h:{{composerH}}px;--kb-inset:{{kbHeight}}px;"
 >
   <view
     wx:if="{{showStripHud}}"
@@ -259,7 +259,7 @@
             bindinput="onInput"
             bindfocus="onComposerFocus"
             bindconfirm="onSendConfirm"
-            placeholder="随心输入"
+            placeholder="{{voiceOn ? '正在聆听，再点麦克风结束…' : '随心输入'}}"
             placeholder-class="composer-placeholder"
             maxlength="-1"
             adjust-position="{{false}}"
@@ -300,8 +300,12 @@
             >
               <image class="icon-18" src="{{composerPanel === 'keyboard' ? ic.keyboardActive : ic.keyboard}}"></image>
             </button>
-            <button hover-class="press" class="composer-circle voice" disabled aria-label="语音输入（即将开放）">
-              <image class="icon-18" src="{{ic.mic}}"></image>
+            <button hover-class="press"
+              class="composer-circle voice {{voiceOn ? 'on' : ''}} {{voiceBusy ? 'busy' : ''}}"
+              bindtap="toggleVoice"
+              aria-label="{{voiceOn ? '结束语音输入' : '语音输入'}}"
+            >
+              <image class="icon-18" src="{{voiceOn ? ic.micActive : ic.mic}}"></image>
             </button>
           </view>
         </view>
@@ -471,7 +475,7 @@
             <image class="icon-17" src="{{ic.x}}"></image>
           </button>
         </view>
-        <scroll-view class="sheet-body" scroll-y enhanced show-scrollbar="{{false}}">
+        <scroll-view class="sheet-body" scroll-y enhanced show-scrollbar="{{false}}" scroll-top="{{sheetScrollTop}}">
           <view class="sheet-content">
             <view class="session-card">
               <view class="session-row">

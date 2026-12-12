@@ -159,7 +159,9 @@ input {
 }
 
 button {
-  margin: 0;
+  /* WeChat injects `margin-left/right: auto` after app.wxss: without
+     !important every button drifts toward the middle of its flex/grid cell. */
+  margin: 0 !important;
   padding: 0;
   width: auto;
   border: 0;
@@ -167,7 +169,7 @@ button {
   border-radius: 0;
   color: inherit;
   font: inherit;
-  line-height: normal;
+  line-height: normal !important;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1103,8 +1105,19 @@ image {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
+.composer-circle.voice.on {
+  animation: voice-pulse 1.4s ease-out infinite;
+}
+.composer-circle.busy {
+  opacity: 0.55;
+}
 .composer-circle:disabled {
   opacity: 0.45;
+}
+@keyframes voice-pulse {
+  0% { box-shadow: 0 0 0 0 var(--accent-soft); }
+  70% { box-shadow: 0 0 0 10px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
 }
 
 .send-pill {
@@ -1322,7 +1335,7 @@ image {
   z-index: 70;
   display: flex;
   flex-direction: column;
-  padding: calc(var(--safe-top, 0px) + 14px) 12px
+  padding: calc(var(--nav-bottom, 64px) + 10px) 12px
     calc(14px + env(safe-area-inset-bottom, 0px));
   background: rgba(0, 0, 0, 0.22);
   animation: fade-in 0.16s ease;
@@ -1447,7 +1460,7 @@ image {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: calc(var(--safe-top, 0px) + 8px) 16px 10px;
+  padding: calc(var(--nav-bottom, 64px) + 10px) 16px 10px;
   border-bottom: 1px solid var(--line);
 }
 .history-head-main {
@@ -1546,7 +1559,7 @@ image {
 .native-sheet {
   display: flex;
   flex-direction: column;
-  height: 72vh;
+  height: 78vh;
   max-height: 82vh;
   border-radius: 28px 28px 0 0;
   background: var(--surface);
