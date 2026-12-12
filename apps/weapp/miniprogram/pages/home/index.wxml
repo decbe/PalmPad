@@ -105,7 +105,7 @@
           <text>{{error}}</text>
           <view class="error-actions">
             <button hover-class="press" wx:if="{{leaseBlocked}}" class="primary" bindtap="takeControl">接管控制权</button>
-            <button hover-class="press" wx:if="{{canForget}}" class="ghost-btn" bindtap="clearPairing">清除已存配对</button>
+            <button hover-class="press" wx:if="{{canForget}}" class="ghost-btn" bindtap="clearPairingConfirm">清除已存配对</button>
           </view>
         </view>
 
@@ -201,9 +201,6 @@
         style="left:{{fingerX}}px;top:{{fingerY}}px"
       ></view>
 
-      <view wx:if="{{keyFb}}" class="keyfb show">{{keyFb}}</view>
-      <view wx:if="{{toast}}" class="toast show">{{toast}}</view>
-
       <view
         wx:if="{{prefs.scrollRail}}"
         class="pad-scroll-rail {{railActive ? 'active' : ''}}"
@@ -278,11 +275,11 @@
 
         <view class="composer-row">
           <button hover-class="press"
-            class="composer-circle plus {{composerPanel === 'tools' ? 'on' : ''}}"
-            bindtap="toggleTools"
+            class="composer-circle plus"
+            bindtap="openToolsMenu"
             aria-label="更多工具"
           >
-            <image class="icon-20" src="{{composerPanel === 'tools' ? ic.plusActive : ic.plus}}"></image>
+            <image class="icon-20" src="{{ic.plus}}"></image>
           </button>
 
           <view class="composer-actions">
@@ -310,22 +307,7 @@
         </view>
       </view>
 
-      <view wx:if="{{composerPanel === 'tools'}}" class="composer-panel tools">
-        <button hover-class="press" class="tool-tile" bindtap="openHistory">
-          <image class="icon-20" src="{{ic.clock}}"></image>
-          <text>发送记录</text>
-        </button>
-        <button hover-class="press" class="tool-tile" bindtap="pickFile">
-          <image class="icon-20" src="{{ic.field}}"></image>
-          <text>发送文件</text>
-        </button>
-        <button hover-class="press" class="tool-tile {{autoSend ? 'on' : ''}}" bindtap="toggleAutoSend">
-          <image class="icon-20" src="{{autoSend ? ic.boltActive : ic.bolt}}"></image>
-          <text>{{autoSend ? '自动发送' : '手动发送'}}</text>
-        </button>
-      </view>
-
-      <view wx:elif="{{composerPanel === 'keyboard'}}" class="composer-panel keyboard">
+      <view wx:if="{{composerPanel === 'keyboard'}}" class="composer-panel keyboard">
         <view class="drawer">
           <view class="drawer-head">
             <text class="drawer-title">键盘</text>
@@ -471,19 +453,26 @@
       </scroll-view>
     </view>
 
-    <!-- Session preferences / error sheet -->
-    <view wx:if="{{sheet}}" class="scrim" bindtap="closeSheet"></view>
-    <view wx:if="{{sheet}}" class="sheet">
-      <view class="grab"></view>
-      <view class="sheet-head">
-        <text class="sheet-title">{{sheet === 'session' ? '连接与偏好' : '连接异常'}}</text>
-        <button hover-class="press" class="icon-btn" bindtap="closeSheet" aria-label="关闭">
-          <image class="icon-17" src="{{ic.x}}"></image>
-        </button>
-      </view>
-      <scroll-view class="sheet-body" scroll-y enhanced show-scrollbar="{{false}}">
-        <view class="sheet-content">
-          <block wx:if="{{sheet === 'session'}}">
+    <!-- Session preferences: native WeChat popup (page-container). -->
+    <page-container
+      show="{{sheet === 'session'}}"
+      overlay="{{true}}"
+      position="bottom"
+      round="{{true}}"
+      close-on-slide-down="{{true}}"
+      bind:clickoverlay="closeSheet"
+      bind:afterleave="closeSheet"
+    >
+      <view class="native-sheet">
+        <view class="grab"></view>
+        <view class="sheet-head">
+          <text class="sheet-title">连接与偏好</text>
+          <button hover-class="press" class="icon-btn" bindtap="closeSheet" aria-label="关闭">
+            <image class="icon-17" src="{{ic.x}}"></image>
+          </button>
+        </view>
+        <scroll-view class="sheet-body" scroll-y enhanced show-scrollbar="{{false}}">
+          <view class="sheet-content">
             <view class="session-card">
               <view class="session-row">
                 <text class="session-label">当前电脑</text>
@@ -538,20 +527,11 @@
 
             <view class="error-actions">
               <button hover-class="press" class="ghost-btn" bindtap="disconnectSession">断开并切换其他电脑</button>
-              <button hover-class="press" class="danger-btn" bindtap="clearPairing">清除本机配对信息</button>
+              <button hover-class="press" class="danger-btn" bindtap="clearPairingConfirm">清除本机配对信息</button>
             </view>
-          </block>
-
-          <block wx:else>
-            <text class="error-copy">{{error || '连接异常，可以重试或清除配对。'}}</text>
-            <view class="error-actions">
-              <button hover-class="press" wx:if="{{leaseBlocked}}" class="primary" bindtap="takeControlFromSheet">接管控制权</button>
-              <button hover-class="press" class="{{leaseBlocked ? 'ghost-btn' : 'primary'}}" bindtap="retryConnection">重新连接</button>
-              <button hover-class="press" class="danger-btn" bindtap="clearPairingFromSheet">清除配对</button>
-            </view>
-          </block>
-        </view>
-      </scroll-view>
-    </view>
+          </view>
+        </scroll-view>
+      </view>
+    </page-container>
   </block>
 </view>
