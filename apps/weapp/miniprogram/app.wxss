@@ -1,0 +1,238 @@
+/* PalmPad mini program theme: one screen, dark by default, Apple-minimal. */
+
+page {
+  --bg: #0b0d10;
+  --bg-soft: #12151b;
+  --fg: #f2f4f8;
+  --fg-dim: #a7aebd;
+  --muted: #767f92;
+  --card: rgba(255, 255, 255, 0.065);
+  --card-strong: rgba(255, 255, 255, 0.1);
+  --line: rgba(255, 255, 255, 0.1);
+  --accent: #6f9bff;
+  --accent-ink: #06122b;
+  --danger: #ff7b7b;
+  --ok: #63d6a1;
+  --shadow: 0 24rpx 80rpx rgba(0, 0, 0, 0.35);
+
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: light) {
+  page {
+    --bg: #f4f5f7;
+    --bg-soft: #ffffff;
+    --fg: #11151d;
+    --fg-dim: #4c5566;
+    --muted: #7a8394;
+    --card: #ffffff;
+    --card-strong: #ffffff;
+    --line: rgba(17, 21, 29, 0.1);
+    --accent: #2f6bff;
+    --accent-ink: #ffffff;
+    --danger: #d83a3a;
+    --ok: #178a5a;
+    --shadow: 0 24rpx 80rpx rgba(17, 21, 29, 0.12);
+  }
+}
+
+view,
+text,
+button,
+input,
+textarea,
+scroll-view {
+  box-sizing: border-box;
+}
+
+button {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  line-height: normal;
+  border-radius: 0;
+}
+
+button::after {
+  border: none;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.dim {
+  color: var(--fg-dim);
+}
+
+.card {
+  background: var(--card);
+  border: 1rpx solid var(--line);
+  border-radius: 28rpx;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10rpx;
+  padding: 8rpx 18rpx;
+  border-radius: 999rpx;
+  background: var(--card);
+  border: 1rpx solid var(--line);
+  font-size: 24rpx;
+  color: var(--fg-dim);
+}
+
+.dot {
+  width: 12rpx;
+  height: 12rpx;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.dot.on {
+  background: var(--ok);
+}
+
+.dot.warn {
+  background: #f4b860;
+}
+
+.dot.bad {
+  background: var(--danger);
+}
+
+.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12rpx;
+  min-height: 88rpx;
+  padding: 0 32rpx;
+  border-radius: 24rpx;
+  background: var(--card-strong);
+  border: 1rpx solid var(--line);
+  color: var(--fg);
+  font-size: 30rpx;
+  font-weight: 500;
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.btn.ghost {
+  background: transparent;
+}
+
+.btn.small {
+  min-height: 64rpx;
+  padding: 0 24rpx;
+  font-size: 26rpx;
+  border-radius: 18rpx;
+}
+
+.icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 72rpx;
+  height: 72rpx;
+  border-radius: 22rpx;
+  background: var(--card);
+  border: 1rpx solid var(--line);
+  color: var(--fg);
+  font-size: 30rpx;
+}
+
+.icon-btn.on {
+  color: var(--accent);
+  border-color: rgba(111, 155, 255, 0.45);
+}
+
+.input {
+  height: 88rpx;
+  padding: 0 24rpx;
+  border-radius: 20rpx;
+  background: var(--card);
+  border: 1rpx solid var(--line);
+  color: var(--fg);
+  font-size: 28rpx;
+}
+
+.sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 41;
+  max-height: 78vh;
+  padding: 24rpx 28rpx calc(28rpx + env(safe-area-inset-bottom));
+  background: var(--bg-soft);
+  border-radius: 36rpx 36rpx 0 0;
+  box-shadow: var(--shadow);
+}
+
+.sheet-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 20rpx;
+  font-size: 30rpx;
+  font-weight: 600;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(180rpx + env(safe-area-inset-bottom));
+  z-index: 60;
+  transform: translateX(-50%);
+  max-width: 82vw;
+  padding: 16rpx 28rpx;
+  border-radius: 999rpx;
+  background: rgba(20, 23, 30, 0.92);
+  color: #fff;
+  font-size: 26rpx;
+  text-align: center;
+}
+
+.divider {
+  height: 1rpx;
+  background: var(--line);
+  margin: 20rpx 0;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 16rpx;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

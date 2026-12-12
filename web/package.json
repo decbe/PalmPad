@@ -8,7 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:weapp": "node ../scripts/build-weapp.mjs",
+    "check:weapp": "node ../scripts/check-weapp-bundle.mjs"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.0.0",
@@ -22,6 +24,7 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tsconfig/svelte": "^5.0.0",
     "@types/ws": "^8.18.2",
+    "esbuild": "^0.25.12",
     "svelte": "^5.0.0",
     "svelte-check": "^4.0.0",
     "typescript": "^5.6.0",

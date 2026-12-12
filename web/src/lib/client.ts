@@ -178,6 +178,8 @@ export interface AudioTicket {
   frameMs: number;
   bitrate: number;
   expiresMs: number;
+  /** `opus` for the PWA, `pcm_s16le` for the mini program. */
+  codec?: string;
 }
 
 export interface Modifiers {
@@ -191,12 +193,39 @@ export interface UploadOptions {
   chunkSize?: number;
   onProgress?: (sent: number, total: number) => void;
   signal?: AbortSignal;
+  /** Optional transfer id, so the caller can cancel it via `cancelFile`. */
+  id?: string;
 }
 
 export interface UploadResult {
   status: "done" | "failed";
   path: string | null;
   detail: string | null;
+}
+
+/**
+ * A readable file that may live in a browser `File` or a WeChat temp path.
+ * The upload path only needs name/size/type plus chunk reads.
+ */
+export interface FileSource {
+  name: string;
+  size: number;
+  type?: string;
+  /** Read up to `length` bytes at `offset`; shorter only at EOF. */
+  read(offset: number, length: number): Promise<Uint8Array>;
+}
+
+/** Wrap a browser `File` as a `FileSource`. */
+export function blobSource(file: File): FileSource {
+  return {
+    name: file.name,
+    size: file.size,
+    type: file.type,
+    async read(offset: number, length: number): Promise<Uint8Array> {
+      const end = Math.min(offset + length, file.size);
+      return new Uint8Array(await file.slice(offset, end).arrayBuffer());
+    },
+  };
 }
 
 export interface SharedFile {
@@ -231,7 +260,13 @@ export interface ConnectOptions {
   socketFactory?: SocketFactory;
   /** Milliseconds to wait for the WebSocket to open; 0 disables the limit. */
   openTimeoutMs?: number;
+  /** Client role advertised in `hello`; the PWA default is unchanged. */
+  role?: "phone" | "pwa" | "desktop";
+  /** Capability names advertised in `hello`. */
+  capabilities?: string[];
 }
+
+const DEFAULT_CAPABILITIES = ["text", "pointer", "audio", "files", "text_live_v1"];
 
 export interface SessionInfo {
   deviceId: string;
@@ -317,10 +352,11 @@ export class PalmpadClient {
     const factory: SocketFactory =
       options.socketFactory ?? ((url) => new WebSocket(url) as unknown as SocketLike);
 
-    const url = new URL(options.url);
-    if (options.token) url.searchParams.set("token", options.token);
+    const url = options.token
+      ? appendQuery(options.url, "token", options.token)
+      : options.url;
 
-    const ws = factory(url.toString());
+    const ws = factory(url);
     this.ws = ws;
     ws.binaryType = "arraybuffer";
     ws.onmessage = (event) => {
@@ -348,8 +384,8 @@ export class PalmpadClient {
       protocol: PROTOCOL_VERSION,
       device_id: options.deviceId ?? null,
       device_name: options.deviceName ?? "Browser",
-      role: "pwa",
-      capabilities: ["text", "pointer", "audio", "files", "text_live_v1"],
+      role: options.role ?? "pwa",
+      capabilities: options.capabilities ?? DEFAULT_CAPABILITIES,
     });
 
     const serverHello = await this.nextPlain();
@@ -392,6 +428,9 @@ export class PalmpadClient {
     if (config.type !== "config") {
       throw new Error(`expected config, got ${String(config.type)}`);
     }
+    // The first config carries `auto_send`; dispatch it like any later push so
+    // the phone's composer starts with the PC's actual setting.
+    this.dispatch(config);
 
     const serverPublicKey =
       noise.remoteStaticKey ?? options.serverPublicKey;
@@ -662,7 +701,7 @@ export class PalmpadClient {
    * Ask for a one-time audio ticket. The ticket upgrades `/ws/media` and the
    * server streams Opus frames (kind 0x10) of the PC's system audio.
    */
-  requestAudio(bitrate = 48_000): Promise<AudioTicket> {
+  requestAudio(bitrate = 48_000, codec?: string): Promise<AudioTicket> {
     if (!this.tx) return Promise.reject(new Error("not connected"));
     if (this.audioTicket) {
       return Promise.reject(new Error("audio request already pending"));
@@ -679,6 +718,7 @@ export class PalmpadClient {
         channels: 1,
         frame_ms: 20,
         bitrate,
+        ...(codec ? { codec } : {}),
       });
     });
   }
@@ -692,24 +732,32 @@ export class PalmpadClient {
    * partial file and verifies BLAKE3 before returning the final path.
    */
   async uploadFile(file: File, options: UploadOptions = {}): Promise<UploadResult> {
+    return this.uploadSource(blobSource(file), options);
+  }
+
+  /**
+   * Upload any `FileSource` in acknowledged chunks. This is the shared path for
+   * the PWA's `File` and the mini program's `wx` temp files.
+   */
+  async uploadSource(source: FileSource, options: UploadOptions = {}): Promise<UploadResult> {
     if (!this.tx) throw new Error("not connected");
-    const id = randomId();
+    const id = options.id ?? randomId();
     const chunkSize = Math.min(
       Math.max(options.chunkSize ?? 512 * 1024, 1024),
       4 * 1024 * 1024,
     );
-    const total = file.size;
+    const total = source.size;
     const channel = new TransferChannel();
     this.transfers.set(id, channel);
 
     try {
-      const hash = await hashFile(file, chunkSize);
+      const hash = await hashSource(source, chunkSize);
       this.sendLane({
         type: "file_offer",
         id,
-        name: file.name,
+        name: source.name,
         size: total,
-        mime: file.type || null,
+        mime: source.type || null,
         hash,
       });
 
@@ -726,8 +774,10 @@ export class PalmpadClient {
 
       while (offset < total) {
         if (options.signal?.aborted) throw new Error("upload cancelled");
-        const end = Math.min(offset + chunkSize, total);
-        const data = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+        const data = await source.read(offset, chunkSize);
+        if (data.length === 0) {
+          throw new Error("file source returned no data before EOF");
+        }
         this.sendLane({ type: "file_chunk", id, offset, data });
 
         message = await channel.next(30_000);
@@ -1009,6 +1059,7 @@ export class PalmpadClient {
           frameMs: Number(message.frame_ms ?? 20),
           bitrate: Number(message.bitrate ?? 48_000),
           expiresMs: Number(message.expires_ms ?? 0),
+          codec: typeof message.codec === "string" ? message.codec : undefined,
         };
         if (this.audioTicket) {
           clearTimeout(this.audioTicket.timer);
@@ -1344,11 +1395,11 @@ class TransferChannel {
   }
 }
 
-async function hashFile(file: File, blockSize: number): Promise<string> {
+async function hashSource(source: FileSource, blockSize: number): Promise<string> {
   const hasher = blake3.create();
-  for (let offset = 0; offset < file.size; offset += blockSize) {
-    const end = Math.min(offset + blockSize, file.size);
-    const block = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+  for (let offset = 0; offset < source.size; offset += blockSize) {
+    const block = await source.read(offset, blockSize);
+    if (block.length === 0) break;
     hasher.update(block);
   }
   return Array.from(hasher.digest(), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -1360,6 +1411,16 @@ function fileResult(message: WireMessage): UploadResult {
     path: typeof message.path === "string" ? message.path : null,
     detail: typeof message.detail === "string" ? message.detail : null,
   };
+}
+
+/** Append a query parameter without relying on the browser `URL` class. */
+export function appendQuery(url: string, key: string, value: string): string {
+  const encoded = `${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+  const hashIndex = url.indexOf("#");
+  const beforeHash = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+  const hash = hashIndex >= 0 ? url.slice(hashIndex) : "";
+  const separator = beforeHash.includes("?") ? "&" : "?";
+  return `${beforeHash}${separator}${encoded}${hash}`;
 }
 
 function randomId(): string {

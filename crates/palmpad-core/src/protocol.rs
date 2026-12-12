@@ -634,6 +634,18 @@ pub struct FileFetch {
     pub path: Option<String>,
 }
 
+/// Encoding of the audio payload on the media lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    /// 20 ms Opus packets, media kind 0x10. The PWA uses this.
+    #[default]
+    Opus,
+    /// Raw signed 16-bit little-endian PCM, media kind 0x11. Used by the
+    /// WeChat mini program, which has no Opus decoder.
+    PcmS16Le,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct AudioTicket {
     pub ticket: String,
@@ -642,6 +654,8 @@ pub struct AudioTicket {
     pub frame_ms: u16,
     pub bitrate: u32,
     pub expires_ms: u64,
+    #[serde(default)]
+    pub codec: AudioCodec,
 }
 
 /// Start the PC's system-audio stream. There is no source choice: the host
@@ -652,6 +666,10 @@ pub struct AudioStart {
     pub channels: u8,
     pub frame_ms: u16,
     pub bitrate: u32,
+    /// Session audio encoding. Omitted or null by older clients, which means
+    /// Opus; the mini program sends `pcm_s16_le`.
+    #[serde(default)]
+    pub codec: Option<AudioCodec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
