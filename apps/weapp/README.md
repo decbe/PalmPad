@@ -8,6 +8,8 @@
 - 基础库：建议 3.10.0，最低 2.24.0（BigInt X25519）。
 - 界面与 PWA 一比一：同一套配色变量、顶栏胶囊、连接/配对页、全屏触控板、
   底部输入卡片、快捷按键、应用面板、发送记录和连接偏好抽屉。
+- 弹窗使用微信原生能力：`wx.showActionSheet`（+ 菜单、异常处理）、
+  `wx.showModal`（确认）、`wx.showToast`（提示）、`page-container`（偏好抽屉）。
 - `miniprogram/lib/palmpad.js` 是生成文件，已提交；改了 `web/src/**` 后重新构建。
 - `miniprogram/assets/icons/` 中的品牌图标直接复制自 web/iOS 官方 PNG；
   线性图标沿用 web/iOS 的 Lucide 几何，按 PWA 的明暗/强调色栅格化为 PNG。

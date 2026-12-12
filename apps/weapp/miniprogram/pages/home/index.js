@@ -75,7 +75,6 @@ Page({
     error: "",
     warning: "",
     leaseBlocked: false,
-    toast: "",
     canForget: false,
     connectingKey: "",
 
@@ -90,7 +89,6 @@ Page({
     sending: false,
     autoSend: true,
     composerPanel: null,
-    keyboardOpen: false,
     keyboard: { mods: [], edges: [], actions: [], combos: [] },
 
     padTouched: false,
@@ -101,7 +99,6 @@ Page({
     fingerY: 0,
     ripples: [],
     railActive: false,
-    keyFb: "",
     coach: false,
 
     hudMode: "off",
@@ -157,10 +154,10 @@ Page({
     this.padMoved = false;
     this.lastPadPoint = null;
     this.coachDismissed = false;
+    this.lastToast = null;
     this.manualInitialized = false;
     this.manualTouched = false;
     this.rippleId = 0;
-    this.keyfbTimer = null;
     this.copiedTimer = null;
     this.appBusyTimer = null;
     this.coachTimer = null;
@@ -198,7 +195,6 @@ Page({
     if (this.unsubscribe) this.unsubscribe();
     if (this.historyTimer) clearInterval(this.historyTimer);
     if (this.coachTimer) clearTimeout(this.coachTimer);
-    if (this.keyfbTimer) clearTimeout(this.keyfbTimer);
     if (this.copiedTimer) clearTimeout(this.copiedTimer);
     if (this.appBusyTimer) clearTimeout(this.appBusyTimer);
     if (wx.offThemeChange) wx.offThemeChange(this.onThemeChange);
@@ -312,7 +308,6 @@ Page({
       error: snapshot.error || "",
       warning: snapshot.warning || "",
       leaseBlocked: !!snapshot.leaseBlocked,
-      toast: snapshot.toast || "",
       canForget: !!snapshot.server || (snapshot.servers || []).length > 0,
       connectingKey:
         snapshot.phase === "connecting" && snapshot.server
@@ -365,14 +360,16 @@ Page({
       this.setData({ dragLocked: false, padTouched: false });
     }
 
-    if (!snapshot.error) {
-      // The error sheet is only meaningful while an error exists.
-      if (this.data.sheet === "error" && snapshot.phase === "connected") {
-        this.setData({ sheet: null });
-      }
-    }
-
     if (file) this.measureComposerSoon();
+
+    if (snapshot.toast) {
+      if (snapshot.toast !== this.lastToast && wx.showToast) {
+        this.lastToast = snapshot.toast;
+        wx.showToast({ title: snapshot.toast, icon: "none", duration: 2000 });
+      }
+    } else {
+      this.lastToast = null;
+    }
   },
 
   mapHistory(entries) {
@@ -413,8 +410,8 @@ Page({
 
   historyRows(fontPx) {
     const rowHeight = fontPx * 1.35 + 20;
-    const available = (this.windowHeight || 667) * 0.3;
-    return Math.max(1, Math.min(5, Math.floor(available / rowHeight)));
+    const available = (this.windowHeight || 700) * 0.32;
+    return Math.max(2, Math.min(6, Math.floor(available / rowHeight)));
   },
 
   refreshRelativeTimes() {
@@ -542,6 +539,23 @@ Page({
     if (this.session) this.session.takeControl();
   },
 
+  clearPairingConfirm() {
+    if (!this.data.canForget) return;
+    const forget = () => this.clearPairing();
+    if (!wx.showModal) {
+      forget();
+      return;
+    }
+    wx.showModal({
+      title: "清除配对信息？",
+      content: "下次使用需要重新扫码或在电脑上确认配对码。",
+      confirmText: "清除",
+      success: (result) => {
+        if (result.confirm) forget();
+      },
+    });
+  },
+
   clearPairing() {
     if (!this.session || !this.snapshot) return;
     const current = this.snapshot.server;
@@ -562,7 +576,25 @@ Page({
   },
 
   openError() {
-    this.setData({ sheet: "error", composerPanel: null });
+    if (!wx.showActionSheet) return;
+    const items = [];
+    if (this.data.leaseBlocked) items.push("接管控制权");
+    items.push("重新连接", "清除配对");
+    wx.showActionSheet({
+      itemList: items,
+      success: (result) => {
+        let index = result.tapIndex;
+        if (this.data.leaseBlocked) {
+          if (index === 0) {
+            this.takeControl();
+            return;
+          }
+          index -= 1;
+        }
+        if (index === 0) this.retryConnection();
+        else if (index === 1) this.clearPairingConfirm();
+      },
+    });
   },
 
   closeSheet() {
@@ -586,22 +618,25 @@ Page({
   },
 
   disconnectSession() {
-    if (this.session) this.session.disconnect();
-    this.setData({ sheet: null, error: "", warning: "", leaseBlocked: false });
+    const disconnect = () => {
+      if (this.session) this.session.disconnect();
+      this.setData({ sheet: null, error: "", warning: "", leaseBlocked: false });
+    };
+    if (!wx.showModal) {
+      disconnect();
+      return;
+    }
+    wx.showModal({
+      title: "断开连接？",
+      content: "将停止触控和音频，可以随时重新连接。",
+      success: (result) => {
+        if (result.confirm) disconnect();
+      },
+    });
   },
 
   retryConnection() {
     if (this.session) this.session.retry();
-    this.setData({ sheet: null });
-  },
-
-  takeControlFromSheet() {
-    this.setData({ sheet: null, error: "", warning: "", leaseBlocked: false });
-    if (this.session) this.session.takeControl();
-  },
-
-  clearPairingFromSheet() {
-    this.clearPairing();
     this.setData({ sheet: null });
   },
 
@@ -856,9 +891,7 @@ Page({
   },
 
   feedback(text) {
-    this.setData({ keyFb: text });
-    if (this.keyfbTimer) clearTimeout(this.keyfbTimer);
-    this.keyfbTimer = setTimeout(() => this.setData({ keyFb: "" }), 900);
+    if (wx.showToast) wx.showToast({ title: text, icon: "none", duration: 900 });
   },
 
   // ---------- composer ----------
@@ -896,8 +929,21 @@ Page({
     this.setData({ text: "", textTrim: false });
   },
 
-  toggleTools() {
-    this.openPanel(this.data.composerPanel === "tools" ? null : "tools");
+  openToolsMenu() {
+    if (!this.session || !wx.showActionSheet) return;
+    const items = [
+      "发送记录",
+      "发送文件",
+      this.data.autoSend ? "切换为手动发送" : "切换为自动发送",
+    ];
+    wx.showActionSheet({
+      itemList: items,
+      success: (result) => {
+        if (result.tapIndex === 0) this.openHistory();
+        else if (result.tapIndex === 1) this.pickFile();
+        else if (result.tapIndex === 2) this.toggleAutoSend();
+      },
+    });
   },
 
   toggleKeyboard() {
@@ -918,7 +964,7 @@ Page({
         // Some DevTools builds do not expose hideKeyboard.
       }
     }
-    this.setData({ composerPanel: panel, keyboardOpen: panel === "keyboard" });
+    this.setData({ composerPanel: panel });
     this.measureComposerSoon();
   },
 

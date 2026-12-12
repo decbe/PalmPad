@@ -49,9 +49,13 @@ rejects the pattern if it ever comes back.
 The UI is a one-to-one port of the PWA: same `app.css` tokens (orange light /
 amber dark accent, neutral surfaces, exact touchpad dot grid), same top pill,
 setup/pairing screens, full-screen pad, bottom composer, pad quick keys, app
-wall, history sheet and session preferences. The only additions are the
-WeChat-specific entry points (QR scan button, file upload tile) and the
-absence of browser-only controls (fullscreen, live text binding).
+wall, history and preferences. Native WeChat components handle the popups:
+`wx.showActionSheet` for the `+` menu and error actions, `wx.showModal` for
+confirmations, `wx.showToast` for feedback, and the native `page-container`
+for the preferences drawer. The app wall and history stay full-screen WXML
+views so the PWA grid/list layout is preserved. The only additions are the
+QR scan entry point; browser-only controls (fullscreen, live text binding)
+are omitted.
 
 Icons are PNGs because WeChat cannot recolor inline SVG. The brand mark is
 copied unchanged from the official web/iOS PNGs: `apps/weapp/assets/app-icon.png`
