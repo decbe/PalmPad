@@ -1105,19 +1105,8 @@ image {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
-.composer-circle.voice.on {
-  animation: voice-pulse 1.4s ease-out infinite;
-}
-.composer-circle.busy {
-  opacity: 0.55;
-}
 .composer-circle:disabled {
   opacity: 0.45;
-}
-@keyframes voice-pulse {
-  0% { box-shadow: 0 0 0 0 var(--accent-soft); }
-  70% { box-shadow: 0 0 0 10px transparent; }
-  100% { box-shadow: 0 0 0 0 transparent; }
 }
 
 .send-pill {

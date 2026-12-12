@@ -41,7 +41,6 @@ function iconSet(theme) {
     keyboard: icon(`keyboard-ink2-${t}`),
     keyboardActive: icon(`keyboard-accent-${t}`),
     mic: icon(`mic-ink2-${t}`),
-    micActive: icon(`mic-accent-${t}`),
     clock: icon(`clock-ink2-${t}`),
     field: icon(`field-ink2-${t}`),
     bolt: icon(`bolt-ink2-${t}`),
@@ -92,8 +91,6 @@ Page({
     autoSend: true,
     composerPanel: null,
     keyboard: { mods: [], edges: [], actions: [], combos: [] },
-    voiceOn: false,
-    voiceBusy: false,
 
     padTouched: false,
     dragLocked: false,
@@ -166,10 +163,6 @@ Page({
     this.copiedTimer = null;
     this.appBusyTimer = null;
     this.coachTimer = null;
-    this.voiceManager = null;
-    this.voiceBase = "";
-    this.voiceHadText = false;
-    this.pageUnloaded = false;
 
     this.setData({ theme: this.systemTheme, ic: iconSet(this.systemTheme) });
     this.applySystemChrome(this.systemTheme);
@@ -200,14 +193,7 @@ Page({
     });
   },
 
-  onHide() {
-    if (this.data.voiceOn) this.stopVoice();
-  },
-
   onUnload() {
-    if (this.data.voiceOn) this.stopVoice();
-    this.pageUnloaded = true;
-    this.voiceManager = null;
     if (this.unsubscribe) this.unsubscribe();
     if (this.historyTimer) clearInterval(this.historyTimer);
     if (this.coachTimer) clearTimeout(this.coachTimer);
@@ -598,7 +584,6 @@ Page({
   // ---------- session sheet ----------
 
   openSession() {
-    if (this.data.voiceOn) this.stopVoice();
     this.setData({ sheet: "session", sheetScrollTop: 0, composerPanel: null });
   },
 
@@ -677,7 +662,6 @@ Page({
   // ---------- apps ----------
 
   openApps() {
-    if (this.data.voiceOn) this.stopVoice();
     this.setData({ appsOpen: true, composerPanel: null });
   },
 
@@ -697,7 +681,6 @@ Page({
   // ---------- history ----------
 
   openHistory() {
-    if (this.data.voiceOn) this.stopVoice();
     this.selectedId = null;
     this.setData({ historyOpen: true, selectedHistory: null, composerPanel: null });
     if (this.session) this.session.requestHistory();
@@ -924,205 +907,6 @@ Page({
     if (wx.showToast) wx.showToast({ title: text, icon: "none", duration: 900 });
   },
 
-  // ---------- voice input (WechatSI plugin) ----------
-
-  setupVoice() {
-    if (this.voiceManager) return true;
-    if (typeof requirePlugin !== "function") {
-      this.voiceUnavailable("当前环境不支持语音识别，请在真机微信中使用。");
-      return false;
-    }
-    try {
-      const plugin = requirePlugin("WechatSI");
-      const manager = plugin.getRecordRecognitionManager();
-      manager.onStart = () => {
-        if (this.pageUnloaded) return;
-        if (wx.vibrateShort) wx.vibrateShort({ type: "light" });
-        this.setData({ voiceOn: true, voiceBusy: false });
-        this.measureComposerSoon();
-      };
-      manager.onRecognize = (res) => {
-        if (this.pageUnloaded) return;
-        const result = (res && res.result) || "";
-        if (!result || !this.data.voiceOn) return;
-        this.voiceHadText = true;
-        this.applyVoiceText(result);
-      };
-      manager.onStop = (res) => {
-        if (this.pageUnloaded) return;
-        const result = (res && res.result) || "";
-        if (result) this.applyVoiceText(result);
-        const heard = this.voiceHadText || !!result;
-        this.voiceBase = "";
-        this.voiceHadText = false;
-        this.setData({ voiceOn: false, voiceBusy: false });
-        this.measureComposerSoon();
-        if (wx.vibrateShort) wx.vibrateShort({ type: "light" });
-        if (!heard) this.feedback("没有识别到语音");
-      };
-      manager.onError = (res) => {
-        if (this.pageUnloaded) return;
-        const code = res && res.retcode;
-        // -30011/-30012 only mean start-while-running or stop-while-idle.
-        if (code !== -30011 && code !== -30012) {
-          this.feedback(this.voiceErrorText(code, res && res.msg));
-        }
-        this.voiceBase = "";
-        this.voiceHadText = false;
-        this.setData({ voiceOn: false, voiceBusy: false });
-        this.measureComposerSoon();
-      };
-      this.voiceManager = manager;
-      return true;
-    } catch (error) {
-      console.warn("WechatSI unavailable", error);
-      this.voiceUnavailable(
-        "语音输入未启用。请先在微信公众平台「设置 → 第三方设置 → 插件管理」添加“微信同声传译”插件，再重新编译。",
-      );
-      return false;
-    }
-  },
-
-  voiceErrorText(code, msg) {
-    switch (code) {
-      case -30001:
-        return "录音失败，请检查麦克风";
-      case -30002:
-        return "录音被中断";
-      case -30003:
-        return "录音数据发送失败";
-      case -30004:
-        return "网络异常，未取到识别结果";
-      case -30005:
-        return "语音识别服务异常";
-      case -30006:
-        return "识别超时，请重试";
-      case -30008:
-        return "网络异常，请检查网络";
-      case -30010:
-        return "语音服务鉴权失败";
-      case -40001:
-        return "操作太频繁，请稍后再试";
-      default:
-        return msg ? String(msg).slice(0, 40) : "语音识别失败";
-    }
-  },
-
-  voiceUnavailable(message) {
-    if (wx.showModal) {
-      wx.showModal({
-        title: "语音输入不可用",
-        content: message,
-        showCancel: false,
-        confirmText: "知道了",
-      });
-    } else {
-      this.feedback(message);
-    }
-  },
-
-  ensureMicPermission(callback) {
-    if (!wx.getSetting || !wx.authorize) {
-      callback();
-      return;
-    }
-    const requestScope = () => this.requestMicScope(callback);
-    // Proactively show the privacy agreement when the build enables it.
-    // If the API or the configured guide is missing, still try the scope.
-    if (wx.requirePrivacyAuthorize) {
-      wx.requirePrivacyAuthorize({ success: requestScope, fail: requestScope });
-    } else {
-      requestScope();
-    }
-  },
-
-  requestMicScope(callback) {
-    wx.getSetting({
-      success: (res) => {
-        const state = (res.authSetting || {})["scope.record"];
-        if (state === true) {
-          callback();
-          return;
-        }
-        if (state === false) {
-          this.openMicSettings();
-          return;
-        }
-        wx.authorize({
-          scope: "scope.record",
-          success: () => callback(),
-          fail: () => this.openMicSettings(),
-        });
-      },
-      fail: () => callback(),
-    });
-  },
-
-  openMicSettings() {
-    if (!wx.showModal) {
-      this.feedback("需要麦克风权限");
-      return;
-    }
-    wx.showModal({
-      title: "需要麦克风权限",
-      content: "语音输入需要使用麦克风。请在设置中允许“麦克风”后重试。",
-      confirmText: "去设置",
-      success: (res) => {
-        if (!res.confirm || !wx.openSetting) return;
-        wx.openSetting({
-          success: (state) => {
-            if (state.authSetting && state.authSetting["scope.record"]) {
-              this.startVoice();
-            }
-          },
-        });
-      },
-    });
-  },
-
-  toggleVoice() {
-    if (this.data.voiceBusy) return;
-    if (this.data.voiceOn) {
-      this.stopVoice();
-      return;
-    }
-    if (!this.setupVoice()) return;
-    this.ensureMicPermission(() => this.startVoice());
-  },
-
-  startVoice() {
-    if (!this.voiceManager) return;
-    this.voiceBase = this.data.text || "";
-    this.voiceHadText = false;
-    this.setData({ voiceBusy: true, composerPanel: null });
-    try {
-      this.voiceManager.start({ duration: 60000, lang: "zh_CN" });
-    } catch (error) {
-      this.voiceBase = "";
-      this.setData({ voiceOn: false, voiceBusy: false });
-      this.feedback("无法启动录音");
-    }
-  },
-
-  stopVoice() {
-    if (!this.voiceManager || !this.data.voiceOn) return;
-    this.setData({ voiceBusy: true });
-    try {
-      this.voiceManager.stop();
-    } catch (error) {
-      this.voiceBase = "";
-      this.voiceHadText = false;
-      this.setData({ voiceOn: false, voiceBusy: false });
-    }
-  },
-
-  applyVoiceText(result) {
-    let text = this.voiceBase || "";
-    if (text && !/\s$/.test(text)) text += " ";
-    text += result;
-    this.setData({ text, textTrim: text.trim().length > 0 });
-  },
-
   // ---------- composer ----------
 
   onInput(event) {
@@ -1140,10 +924,6 @@ Page({
   },
 
   async sendFromComposer() {
-    if (this.data.voiceOn) {
-      this.stopVoice();
-      return;
-    }
     if (this.data.sending || !this.session) return;
     const text = this.data.text.trim();
     if (!text) return;
@@ -1163,7 +943,6 @@ Page({
   },
 
   openToolsMenu() {
-    if (this.data.voiceOn) this.stopVoice();
     if (!this.session || !wx.showActionSheet) return;
     const items = [
       "发送记录",
@@ -1191,7 +970,6 @@ Page({
   },
 
   openPanel(panel) {
-    if (panel && this.data.voiceOn) this.stopVoice();
     if (panel && wx.hideKeyboard) {
       try {
         wx.hideKeyboard();
