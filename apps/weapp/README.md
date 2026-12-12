@@ -6,7 +6,13 @@
 - 项目目录：在微信开发者工具中打开本目录（`apps/weapp`）。
 - AppID：`wx6d8e33143b3e4b89`（已写入 `project.config.json`）。
 - 基础库：建议 3.10.0，最低 2.24.0（BigInt X25519）。
+- 界面与 PWA 一比一：同一套配色变量、顶栏胶囊、连接/配对页、全屏触控板、
+  底部输入卡片、快捷按键、应用面板、发送记录和连接偏好抽屉。
 - `miniprogram/lib/palmpad.js` 是生成文件，已提交；改了 `web/src/**` 后重新构建。
+- `miniprogram/assets/icons/` 中的品牌图标直接复制自 web/iOS 官方 PNG；
+  线性图标沿用 web/iOS 的 Lucide 几何，按 PWA 的明暗/强调色栅格化为 PNG。
+- `assets/app-icon.png`（1024×1024）就是 web/iOS 的官方图标，可直接上传到微信
+  公众平台的“小程序头像/图标”设置。
 
 ## 构建
 
@@ -17,6 +23,7 @@ cd web
 npm ci
 npm run build:weapp      # 生成 miniprogram/lib/palmpad.js
 npm run check:weapp      # 体积/导出/node 内建依赖检查
+npm run build:weapp:icons  # 修改图标时重新生成 PNG
 ```
 
 `npm test` 也会构建 bundle，并用真实 Rust CLI 跑小程序会话测试。

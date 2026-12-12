@@ -54,11 +54,13 @@ What the phone does today:
   PCM s16le (`kind 0x11`); the PWA/native path is unchanged.
 - **WeChat mini program**: a full companion client in `apps/weapp` with text,
   the complete touchpad gesture set, app shortcuts, history, HUD, file upload
-  from a WeChat chat and foreground PC audio. It reuses this repository's
-  TypeScript core through an esbuild bundle, connects over the WeChat LAN
-  `ws://` exception, and pairs via UDP discovery/QR/SAS. Audio is
-  foreground-only (WeChat suspends the JS thread after ~5 s); see
-  `docs/weapp.md`.
+  from a WeChat chat and foreground PC audio. Its single-screen UI is a
+  one-to-one port of the PWA (same palette, spacing, top pill, setup/pairing,
+  pad, composer, sheets and preferences); the brand mark is the official
+  web/iOS PNG. It reuses this repository's TypeScript core through an esbuild
+  bundle, connects over the WeChat LAN `ws://` exception, and pairs via UDP
+  discovery/QR/SAS. Audio is foreground-only (WeChat suspends the JS thread
+  after ~5 s); see `docs/weapp.md`.
 
 Removed from the phone (and from the protocol): speech recognition (ASR),
 window preview/video capture, the clipboard control plane, declarative panels,

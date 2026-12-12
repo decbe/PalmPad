@@ -10,6 +10,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
     "build:weapp": "node ../scripts/build-weapp.mjs",
+    "build:weapp:icons": "node ../scripts/build-weapp-icons.mjs",
     "check:weapp": "node ../scripts/check-weapp-bundle.mjs"
   },
   "dependencies": {

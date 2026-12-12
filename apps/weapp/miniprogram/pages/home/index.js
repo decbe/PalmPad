@@ -2,472 +2,967 @@ const core = require("../../lib/palmpad.js");
 
 const app = getApp();
 
-function statusOf(snapshot) {
-  if (!snapshot) return { text: "启动中", dot: "warn" };
-  switch (snapshot.phase) {
-    case "connected":
-      return { text: snapshot.server ? snapshot.server.name : "已连接", dot: "on" };
-    case "pairing":
-      return { text: "确认配对码", dot: "warn" };
-    case "connecting":
-      return { text: "连接中…", dot: "warn" };
-    case "discovering":
-      return { text: "发现中…", dot: "warn" };
-    default:
-      return { text: "未连接", dot: "bad" };
+const HISTORY_FONT_PX = { s: 12, m: 14, l: 17 };
+const FINGER_INTERVAL_MS = 33;
+const COACH_MS = 4000;
+
+function systemTheme() {
+  try {
+    const info = wx.getAppBaseInfo ? wx.getAppBaseInfo() : wx.getSystemInfoSync();
+    return info && info.theme === "dark" ? "dark" : "light";
+  } catch (error) {
+    return "light";
   }
+}
+
+/** Every icon is the PWA's Lucide geometry, pre-rasterized in the same tone. */
+function iconSet(theme) {
+  const t = theme === "dark" ? "dark" : "light";
+  const icon = (name) => `/assets/icons/${name}.png`;
+  return {
+    chevronDown: icon(`chevron-down-muted-${t}`),
+    chevronRight: icon(`chevron-right-muted-${t}`),
+    chevronLeft: icon(`chevron-left-ink2-${t}`),
+    volumeOnActive: icon(`volume-on-accent-${t}`),
+    volumeOff: icon(`volume-off-ink2-${t}`),
+    apps: icon(`apps-ink2-${t}`),
+    computer: icon(`computer-ink2-${t}`),
+    shield: icon(`shield-ink2-${t}`),
+    hand: icon(`hand-ink2-${t}`),
+    handOn: icon("hand-white"),
+    backspace: icon(`backspace-ink2-${t}`),
+    backspaceKey: icon(`backspace-ink-${t}`),
+    enter: icon(`enter-ink2-${t}`),
+    xMuted: icon(`x-muted-${t}`),
+    x: icon(`x-ink2-${t}`),
+    plus: icon(`plus-ink2-${t}`),
+    plusActive: icon(`plus-accent-${t}`),
+    send: icon("send-white"),
+    keyboard: icon(`keyboard-ink2-${t}`),
+    keyboardActive: icon(`keyboard-accent-${t}`),
+    mic: icon(`mic-ink2-${t}`),
+    clock: icon(`clock-ink2-${t}`),
+    field: icon(`field-ink2-${t}`),
+    bolt: icon(`bolt-ink2-${t}`),
+    boltActive: icon(`bolt-accent-${t}`),
+    refresh: icon(`refresh-ink2-${t}`),
+    logo: icon("brand-logo"),
+  };
+}
+
+function appLetter(app) {
+  const name = typeof app === "string" ? app.trim() : "";
+  return (name[0] || "A").toUpperCase();
 }
 
 Page({
   data: {
-    snapshot: null,
-    phase: "idle",
+    theme: "light",
+    ic: iconSet("light"),
+    safeTop: 20,
+    topbarTop: 26,
+    topbarRight: 10,
+    kbHeight: 0,
+    composerH: 198,
+
     connected: false,
-    pairing: false,
-    bootError: "",
-    statusText: "启动中",
-    statusDot: "warn",
-    text: "",
-    sending: false,
-    padUsed: false,
-    padRect: { left: 0, top: 0, width: 0, height: 0 },
-    statusBarHeight: 24,
-    capsuleRight: 16,
-    keyboardHeight: 0,
-    showManual: false,
+    phase: "idle",
+    statusText: "未连接",
+    serverName: "PalmPad",
+    serverHost: "",
+    sas: "",
+    formattedSas: "",
+    error: "",
+    warning: "",
+    leaseBlocked: false,
+    toast: "",
+    canForget: false,
+    connectingKey: "",
+
+    devices: [],
+    scanning: false,
+    manualOpen: false,
     manualHost: "",
-    manualPort: "12000",
     manualToken: "",
-    showApps: false,
-    showHistory: false,
-    showKeyboard: false,
-    showDiagnostics: false,
-    filePercent: 0,
-    keyboard: {
-      mods: [],
-      edge: [],
-      actions: [],
-      combos: [],
-      labels: {},
-      active: {},
+
+    text: "",
+    textTrim: false,
+    sending: false,
+    autoSend: true,
+    composerPanel: null,
+    keyboardOpen: false,
+    keyboard: { mods: [], edges: [], actions: [], combos: [] },
+
+    padTouched: false,
+    dragLocked: false,
+    fingerShow: false,
+    fingerTwo: false,
+    fingerX: 0,
+    fingerY: 0,
+    ripples: [],
+    railActive: false,
+    keyFb: "",
+    coach: false,
+
+    hudMode: "off",
+    showStripHud: false,
+    hudOpacity: 0.22,
+    hudOpacityStrip: 0.74,
+    hudFields: [],
+    hudMain: "",
+    hudVars: "",
+
+    history: [],
+    historyStrip: [],
+    historyFontPx: 14,
+    historyOpen: false,
+    selectedHistory: null,
+    copied: false,
+
+    apps: [],
+    appsOpen: false,
+    appBusy: "",
+
+    audioOn: false,
+    audioBusy: false,
+    file: null,
+
+    prefs: {
+      theme: "auto",
+      scrollRail: true,
+      haptics: true,
+      historyFont: "m",
+      volume: 0.8,
     },
+    latencyText: "—",
+    inputBackend: "",
+
+    sheet: null,
   },
 
   onLoad() {
+    this.session = null;
+    this.snapshot = null;
     this.unsubscribe = null;
+    this.rawDevices = [];
+    this.historyRaw = [];
+    this.selectedId = null;
     this.keyboardMods = { ctrl: false, alt: false, shift: false };
-    this.prepareKeyboard();
-    this.measureChrome();
-    wx.onWindowResize &&
-      wx.onWindowResize(() => {
-        this.measureChrome();
-        this.queryPad();
-      });
-    if (wx.onKeyboardHeightChange) {
-      wx.onKeyboardHeightChange((result) => {
-        this.setData({ keyboardHeight: result.height || 0 });
-        this.queryPad();
-      });
-    }
+    this.systemTheme = systemTheme();
+    this.dragLocked = false;
+    this.railLastY = 0;
+    this.railFraction = 0;
+    this.lastFingerAt = 0;
+    this.padStartAt = 0;
+    this.padMoved = false;
+    this.lastPadPoint = null;
+    this.coachDismissed = false;
+    this.manualInitialized = false;
+    this.manualTouched = false;
+    this.rippleId = 0;
+    this.keyfbTimer = null;
+    this.copiedTimer = null;
+    this.appBusyTimer = null;
+    this.coachTimer = null;
+
+    this.setData({ theme: this.systemTheme, ic: iconSet(this.systemTheme) });
+    this.applySystemChrome(this.systemTheme);
+    this.initLayout();
+    this.initKeyboard();
+
+    this.onThemeChange = ({ theme }) => {
+      this.systemTheme = theme === "dark" ? "dark" : "light";
+      this.applyTheme();
+    };
+    this.onKeyboardHeight = (event) => {
+      this.setData({ kbHeight: event.height || 0 });
+      setTimeout(() => this.measureComposer(), 60);
+    };
+    if (wx.onThemeChange) wx.onThemeChange(this.onThemeChange);
+    if (wx.onKeyboardHeightChange) wx.onKeyboardHeightChange(this.onKeyboardHeight);
+
+    this.historyTimer = setInterval(() => this.refreshRelativeTimes(), 30000);
+
     app.onSession((session, error) => {
       if (error) {
-        this.setData({ bootError: error });
+        this.setData({ error, statusText: "启动失败" });
         return;
       }
       this.session = session;
       this.unsubscribe = session.subscribe((snapshot) => this.onSnapshot(snapshot));
-      session.startDiscovery();
+      session.startDiscovery().catch(() => {});
     });
-  },
-
-  onShow() {
-    this.queryPad();
   },
 
   onUnload() {
     if (this.unsubscribe) this.unsubscribe();
-    wx.offWindowResize && wx.offWindowResize();
-    wx.offKeyboardHeightChange && wx.offKeyboardHeightChange();
-    wx.setKeepScreenOn && wx.setKeepScreenOn({ keepScreenOn: false });
+    if (this.historyTimer) clearInterval(this.historyTimer);
+    if (this.coachTimer) clearTimeout(this.coachTimer);
+    if (this.keyfbTimer) clearTimeout(this.keyfbTimer);
+    if (this.copiedTimer) clearTimeout(this.copiedTimer);
+    if (this.appBusyTimer) clearTimeout(this.appBusyTimer);
+    if (wx.offThemeChange) wx.offThemeChange(this.onThemeChange);
+    if (wx.offKeyboardHeightChange) wx.offKeyboardHeightChange(this.onKeyboardHeight);
+    if (this.session) this.session.keepScreenOn(false);
   },
 
   onShareAppMessage() {
-    return {
-      title: "PalmPad：手机即触控板",
-      path: "/pages/home/index",
-    };
+    return { title: "PalmPad：手机即触控板", path: "/pages/home/index" };
   },
 
-  prepareKeyboard() {
-    const labels = {};
-    for (const key of core.EDGE_KEYS.concat(core.ACTION_KEYS)) {
-      labels[key] = core.keyLabel(key);
-    }
-    this.setData({
-      keyboard: {
-        mods: core.MOD_KEYS,
-        edge: core.EDGE_KEYS,
-        actions: core.ACTION_KEYS,
-        combos: core.COMBOS,
-        labels,
-        active: {},
-      },
-    });
-  },
-
-  measureChrome() {
+  initLayout() {
     let info = {};
     try {
       info = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
     } catch (error) {
-      info = {};
+      // Keep defaults.
     }
-    let capsuleRight = 16;
+    let right = 10;
     try {
       const menu = wx.getMenuButtonBoundingClientRect
         ? wx.getMenuButtonBoundingClientRect()
         : null;
-      if (menu && info.windowWidth) {
-        capsuleRight = Math.max(16, info.windowWidth - menu.left + 8);
+      if (menu && menu.left > 0 && info.windowWidth) {
+        right = info.windowWidth - menu.left + 8;
       }
     } catch (error) {
-      capsuleRight = 16;
+      // No capsule (some DevTools configurations).
     }
+    const safeTop = info.statusBarHeight || 20;
+    this.windowHeight = info.windowHeight || 667;
     this.setData({
-      statusBarHeight: info.statusBarHeight || 24,
-      capsuleRight,
+      safeTop,
+      topbarTop: safeTop + 6,
+      topbarRight: right,
     });
   },
 
-  queryPad() {
-    if (!this.data.connected) return;
-    wx.createSelectorQuery()
-      .in(this)
-      .select("#pad")
-      .boundingClientRect((rect) => {
-        if (!rect) return;
-        this.setData({
-          padRect: {
-            left: rect.left,
-            top: rect.top,
-            width: rect.width,
-            height: rect.height,
-          },
-        });
-      })
-      .exec();
+  initKeyboard() {
+    const mods = core.MOD_KEYS.map((item) => ({
+      key: item.key,
+      label: item.label,
+      active: false,
+    }));
+    const edges = core.EDGE_KEYS.map((key) => ({ key, label: core.keyLabel(key) }));
+    const actions = core.ACTION_KEYS.map((key) => ({ key, label: core.keyLabel(key) }));
+    const combos = core.COMBOS.map((combo) => ({
+      key: combo.key,
+      modLabel: combo.modLabel,
+      keyLabel: combo.keyLabel,
+      ctrl: !!combo.ctrl,
+      alt: !!combo.alt,
+      shift: !!combo.shift,
+    }));
+    this.setData({ keyboard: { mods, edges, actions, combos } });
   },
+
+  // ---------- snapshot ----------
 
   onSnapshot(snapshot) {
-    const phase = snapshot.phase;
-    const connected = phase === "connected";
-    const pairing = phase === "pairing";
-    const status = statusOf(snapshot);
-    const apps = (snapshot.apps || []).map((item) => ({
-      ...item,
-      initial: (item.name || "?").slice(0, 1),
+    this.snapshot = snapshot;
+    this.applyTheme();
+
+    const connected = snapshot.phase === "connected";
+    const wasConnected = this.data.connected;
+    const prefs = snapshot.prefs;
+    const historyFontPx = HISTORY_FONT_PX[prefs.historyFont] || 14;
+    this.rawDevices = snapshot.discovered;
+    this.historyRaw = snapshot.history || [];
+
+    const devices = (snapshot.discovered || []).map((device) => ({
+      key: device.key,
+      name: device.name || "PalmPad",
+      paired: !!device.paired,
+      reachable: !!device.reachable,
+      addrText:
+        core.formatAddress(device.host, device.port) +
+        (device.fp ? ` · ${device.fp}` : ""),
     }));
-    const history = (snapshot.history || []).map((item) => ({
-      ...item,
-      when: core.relativeTime(item.at),
-      appLabel: core.displayApp(item.app || ""),
-    }));
-    const filePercent =
-      snapshot.file && snapshot.file.size > 0
-        ? Math.min(100, Math.round((snapshot.file.sent / snapshot.file.size) * 100))
-        : 0;
+
+    const history = this.mapHistory(this.historyRaw);
+    const rows = this.historyRows(historyFontPx);
+    const telemetry = snapshot.telemetry;
+    const file = this.mapFile(snapshot.file);
+
+    if (!this.manualInitialized && snapshot.servers && snapshot.servers.length) {
+      this.manualInitialized = true;
+      if (!this.data.manualHost) {
+        this.setData({
+          manualHost: core.formatAddress(
+            snapshot.servers[0].host,
+            snapshot.servers[0].port,
+          ),
+        });
+      }
+    }
+
     this.setData({
-      snapshot: { ...snapshot, apps, history },
-      phase,
       connected,
-      pairing,
-      statusText: status.text,
-      statusDot: status.dot,
-      filePercent,
+      phase: snapshot.phase,
+      statusText: this.statusText(snapshot.phase),
+      serverName: snapshot.server ? snapshot.server.name : "PalmPad",
+      serverHost: snapshot.server
+        ? core.formatAddress(snapshot.server.host, snapshot.server.port)
+        : "",
+      sas: snapshot.sas || "",
+      formattedSas:
+        snapshot.sas && snapshot.sas.length === 6
+          ? `${snapshot.sas.slice(0, 3)} ${snapshot.sas.slice(3)}`
+          : snapshot.sas || "",
+      error: snapshot.error || "",
+      warning: snapshot.warning || "",
+      leaseBlocked: !!snapshot.leaseBlocked,
+      toast: snapshot.toast || "",
+      canForget: !!snapshot.server || (snapshot.servers || []).length > 0,
+      connectingKey:
+        snapshot.phase === "connecting" && snapshot.server
+          ? snapshot.server.pk
+          : "",
+      devices,
+      manualOpen: this.manualTouched
+        ? this.data.manualOpen
+        : !devices.length && snapshot.phase !== "connecting",
+      scanning:
+        snapshot.phase === "discovering" ? this.data.scanning : false,
+      autoSend: snapshot.autoSend,
+      prefs,
+      apps: (snapshot.apps || []).map((item) => ({
+        id: item.id,
+        name: item.name,
+        icon: item.icon || "",
+        letter: appLetter(item.name),
+      })),
+      history,
+      historyStrip: history.slice(0, rows),
+      historyFontPx,
+      selectedHistory: this.selectedId
+        ? history.find((item) => item.id === this.selectedId) || null
+        : null,
+      hudMode: snapshot.hud.mode,
+      showStripHud: connected && snapshot.hud.mode === "strip",
+      hudOpacity: snapshot.hud.opacity,
+      hudOpacityStrip: Math.min(1, snapshot.hud.opacity + 0.52),
+      hudFields: snapshot.hudFields || [],
+      hudMain: core.formatMain(telemetry),
+      hudVars: core.formatVars(telemetry),
+      audioOn: snapshot.audio.on,
+      audioBusy: snapshot.audio.state === "starting",
+      file,
+      latencyText:
+        telemetry && telemetry.latencyMs !== null
+          ? `${Math.round(telemetry.latencyMs)}ms`
+          : "—",
+      inputBackend: (telemetry && telemetry.inputBackend) || "",
     });
-    if (connected && this.lastConnected !== true) {
-      this.lastConnected = true;
-      wx.setKeepScreenOn && wx.setKeepScreenOn({ keepScreenOn: true });
-      setTimeout(() => this.queryPad(), 50);
-    } else if (!connected && this.lastConnected === true) {
-      this.lastConnected = false;
-      wx.setKeepScreenOn && wx.setKeepScreenOn({ keepScreenOn: false });
+
+    if (connected && !wasConnected) {
+      this.session.keepScreenOn(true);
+      this.showCoach();
+      setTimeout(() => this.measureComposer(), 80);
+    } else if (!connected && wasConnected) {
+      this.dragLocked = false;
+      this.session.keepScreenOn(false);
+      this.setData({ dragLocked: false, padTouched: false });
+    }
+
+    if (!snapshot.error) {
+      // The error sheet is only meaningful while an error exists.
+      if (this.data.sheet === "error" && snapshot.phase === "connected") {
+        this.setData({ sheet: null });
+      }
+    }
+
+    if (file) this.measureComposerSoon();
+  },
+
+  mapHistory(entries) {
+    return (entries || []).map((entry) => {
+      const appLabel = core.displayApp(entry.app);
+      return {
+        id: String(entry.id),
+        app: entry.app,
+        title: entry.title || "",
+        text: entry.text,
+        device: entry.device || "",
+        appLabel,
+        avatar: appLabel.slice(0, 1),
+        relative: core.relativeTime(entry.at),
+        timeFull: core.fullTime(entry.at),
+        statusLabel: core.statusLabel(entry.status),
+        failed: entry.status === "failed",
+      };
+    });
+  },
+
+  mapFile(file) {
+    if (!file) return null;
+    const percent =
+      file.size > 0 ? Math.min(100, Math.round((file.sent / file.size) * 100)) : 0;
+    let label = "";
+    if (file.state === "uploading") label = `发送中 ${percent}%`;
+    else if (file.state === "done") label = "已发送到电脑";
+    else if (file.state === "cancelled") label = "已取消";
+    else label = file.detail || "发送失败";
+    return {
+      name: file.name,
+      state: file.state,
+      percent,
+      label,
+    };
+  },
+
+  historyRows(fontPx) {
+    const rowHeight = fontPx * 1.35 + 20;
+    const available = (this.windowHeight || 667) * 0.3;
+    return Math.max(1, Math.min(5, Math.floor(available / rowHeight)));
+  },
+
+  refreshRelativeTimes() {
+    if (!this.historyRaw.length) return;
+    const history = this.mapHistory(this.historyRaw);
+    const rows = this.historyRows(this.data.historyFontPx);
+    this.setData({
+      history,
+      historyStrip: history.slice(0, rows),
+      selectedHistory: this.selectedId
+        ? history.find((item) => item.id === this.selectedId) || null
+        : null,
+    });
+  },
+
+  statusText(phase) {
+    if (phase === "discovering") return "发现中…";
+    if (phase === "connecting") return "连接中…";
+    if (phase === "pairing") return "确认配对码";
+    if (phase === "connected") return "已连接";
+    if (phase === "closed") return "已断开";
+    return "未连接";
+  },
+
+  applyTheme() {
+    const mode = (this.snapshot && this.snapshot.prefs.theme) || "auto";
+    const theme = mode === "auto" ? this.systemTheme : mode;
+    if (theme !== this.data.theme) {
+      this.setData({ theme, ic: iconSet(theme) });
+      this.applySystemChrome(theme);
     }
   },
 
-  /* ---------- setup ---------- */
+  applySystemChrome(theme) {
+    if (!wx.setNavigationBarColor) return;
+    try {
+      wx.setNavigationBarColor({
+        frontColor: theme === "dark" ? "#ffffff" : "#000000",
+        backgroundColor: theme === "dark" ? "#0b0b0c" : "#f5f5f7",
+        animation: { duration: 0 },
+      });
+    } catch (error) {
+      // Custom navigation still works without the status-bar tint.
+    }
+  },
 
-  onScan() {
-    if (!this.session) return;
+  showCoach() {
+    if (this.coachDismissed) return;
+    this.setData({ coach: true });
+    if (this.coachTimer) clearTimeout(this.coachTimer);
+    this.coachTimer = setTimeout(() => this.setData({ coach: false }), COACH_MS);
+  },
+
+  dismissCoach() {
+    this.coachDismissed = true;
+    if (this.coachTimer) clearTimeout(this.coachTimer);
+    if (this.data.coach) this.setData({ coach: false });
+  },
+
+  // ---------- setup ----------
+
+  chooseDevice(event) {
+    const device = this.rawDevices[Number(event.currentTarget.dataset.index)];
+    if (device && this.session) this.session.connectDevice(device);
+  },
+
+  scanQr() {
+    if (!wx.scanCode) {
+      this.setData({ error: "当前微信版本不支持扫码" });
+      return;
+    }
     wx.scanCode({
-      onlyFromCamera: false,
+      onlyFromCamera: true,
       success: (result) => {
-        this.session.pairText(result.result);
+        if (this.session) this.session.pairText(result.result);
       },
-      fail: (error) => {
-        const message = error && error.errMsg ? error.errMsg : "";
-        if (message.indexOf("cancel") >= 0) return;
-        wx.showToast({ title: "扫码失败", icon: "none" });
-      },
+      fail: () => {},
     });
   },
 
-  onDiscover() {
-    if (this.session) this.session.startDiscovery();
+  async scanLan() {
+    if (!this.session) return;
+    this.setData({ scanning: true });
+    try {
+      await this.session.startDiscovery();
+    } finally {
+      this.setData({ scanning: false });
+    }
   },
 
-  onConnectDevice(event) {
-    if (!this.session || !this.data.snapshot) return;
-    const key = event.currentTarget.dataset.key;
-    const device = this.data.snapshot.discovered.find((item) => item.key === key);
-    if (device) this.session.connectDevice(device);
+  toggleManual() {
+    this.manualTouched = true;
+    this.setData({ manualOpen: !this.data.manualOpen });
   },
 
-  onToggleManual() {
-    this.setData({ showManual: !this.data.showManual });
-  },
-
-  onManualHost(event) {
+  onHostInput(event) {
     this.setData({ manualHost: event.detail.value });
   },
 
-  onManualPort(event) {
-    this.setData({ manualPort: event.detail.value });
-  },
-
-  onManualToken(event) {
+  onTokenInput(event) {
     this.setData({ manualToken: event.detail.value });
   },
 
-  onManualConnect() {
+  connectManual() {
     if (!this.session) return;
-    const host = (this.data.manualHost || "").trim();
-    const port = Number(this.data.manualPort || 12000);
-    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
-      wx.showToast({ title: "请输入正确的 IP 和端口", icon: "none" });
+    const raw = (this.data.manualHost || "").trim();
+    const parsed = raw ? core.splitHostPort(raw) : { host: "", port: core.DEFAULT_PORT };
+    if (!parsed.host) {
+      this.setData({ error: "请先填写电脑地址，例如 192.168.1.20:12000" });
       return;
     }
     this.session.pair({
-      host,
-      port,
+      host: parsed.host,
+      port: parsed.port,
       token: (this.data.manualToken || "").trim() || undefined,
     });
   },
 
-  onCancelPairing() {
+  cancelPairing() {
     if (this.session) this.session.disconnect();
   },
 
-  onForget(event) {
-    const pk = event.currentTarget.dataset.pk;
-    wx.showModal({
-      title: "忘记这台电脑？",
-      content: "下次使用需要重新扫码或确认配对码。",
-      success: (result) => {
-        if (result.confirm && this.session) this.session.forgetServer(pk);
+  takeControl() {
+    if (this.session) this.session.takeControl();
+  },
+
+  clearPairing() {
+    if (!this.session || !this.snapshot) return;
+    const current = this.snapshot.server;
+    if (current) {
+      this.session.forgetServer(current.pk);
+    } else {
+      for (const server of this.snapshot.servers || []) {
+        this.session.forgetServer(server.pk);
+      }
+    }
+  },
+
+  // ---------- session sheet ----------
+
+  openSession() {
+    this.setData({ sheet: "session", composerPanel: null });
+  },
+
+  openError() {
+    this.setData({ sheet: "error", composerPanel: null });
+  },
+
+  closeSheet() {
+    this.setData({ sheet: null });
+  },
+
+  setTheme(event) {
+    if (this.session) this.session.setTheme(event.currentTarget.dataset.theme);
+  },
+
+  setHistoryFont(event) {
+    if (this.session) this.session.setHistoryFont(event.currentTarget.dataset.font);
+  },
+
+  toggleScrollRail() {
+    if (this.session) this.session.setScrollRail(!this.data.prefs.scrollRail);
+  },
+
+  toggleHaptics() {
+    if (this.session) this.session.setHaptics(!this.data.prefs.haptics);
+  },
+
+  disconnectSession() {
+    if (this.session) this.session.disconnect();
+    this.setData({ sheet: null });
+  },
+
+  retryConnection() {
+    if (this.session) this.session.retry();
+    this.setData({ sheet: null });
+  },
+
+  takeControlFromSheet() {
+    if (this.session) this.session.takeControl();
+    this.setData({ sheet: null });
+  },
+
+  clearPairingFromSheet() {
+    this.clearPairing();
+    this.setData({ sheet: null });
+  },
+
+  openHistoryFromSheet() {
+    this.selectedId = null;
+    this.setData({ sheet: null, historyOpen: true, selectedHistory: null });
+    if (this.session) this.session.requestHistory();
+  },
+
+  // ---------- apps ----------
+
+  openApps() {
+    this.setData({ appsOpen: true, composerPanel: null });
+  },
+
+  closeApps() {
+    this.setData({ appsOpen: false });
+  },
+
+  activateApp(event) {
+    if (!this.session || this.data.appBusy) return;
+    const id = event.currentTarget.dataset.id;
+    this.setData({ appBusy: id, appsOpen: false });
+    this.session.activateApp(id);
+    if (this.appBusyTimer) clearTimeout(this.appBusyTimer);
+    this.appBusyTimer = setTimeout(() => this.setData({ appBusy: "" }), 1800);
+  },
+
+  // ---------- history ----------
+
+  openHistory() {
+    this.selectedId = null;
+    this.setData({ historyOpen: true, selectedHistory: null, composerPanel: null });
+    if (this.session) this.session.requestHistory();
+    this.measureComposerSoon();
+  },
+
+  closeHistory() {
+    this.selectedId = null;
+    this.setData({ historyOpen: false, selectedHistory: null });
+  },
+
+  refreshHistory() {
+    if (this.session) this.session.requestHistory();
+  },
+
+  selectHistory(event) {
+    const id = String(event.currentTarget.dataset.id);
+    const selected = this.data.history.find((item) => item.id === id) || null;
+    this.selectedId = id;
+    this.setData({ selectedHistory: selected });
+  },
+
+  backHistory() {
+    this.selectedId = null;
+    this.setData({ selectedHistory: null });
+  },
+
+  copyHistory() {
+    const item = this.data.selectedHistory;
+    if (!item || !wx.setClipboardData) return;
+    wx.setClipboardData({
+      data: item.text,
+      success: () => {
+        this.setData({ copied: true });
+        if (this.copiedTimer) clearTimeout(this.copiedTimer);
+        this.copiedTimer = setTimeout(() => this.setData({ copied: false }), 1400);
       },
     });
   },
 
-  onDisconnect() {
-    wx.showModal({
-      title: "断开连接？",
-      success: (result) => {
-        if (result.confirm && this.session) this.session.disconnect();
-      },
-    });
+  // ---------- audio / file ----------
+
+  toggleAudio() {
+    if (this.session) this.session.toggleAudio();
   },
 
-  /* ---------- touchpad ---------- */
+  async pickFile() {
+    if (!this.session) return;
+    this.setData({ composerPanel: null });
+    await this.session.chooseFile();
+    this.measureComposerSoon();
+  },
+
+  cancelFile() {
+    if (this.session) this.session.cancelUpload();
+  },
+
+  clearFile() {
+    if (this.session) this.session.clearFile();
+  },
+
+  toggleAutoSend() {
+    if (this.session) this.session.setAutoSend(!this.data.autoSend);
+  },
+
+  // ---------- touchpad ----------
 
   padPoint(touch) {
-    const rect = this.data.padRect;
-    return {
-      x: touch.clientX - rect.left,
-      y: touch.clientY - rect.top,
-    };
+    return { x: touch.clientX, y: touch.clientY };
   },
 
   onPadStart(event) {
     if (!this.session) return;
-    if (!this.data.padUsed) this.setData({ padUsed: true });
-    for (const touch of event.changedTouches) {
+    this.dismissCoach();
+    this.padStartAt = Date.now();
+    this.padMoved = false;
+    const touches = event.touches || [];
+    this.setData({
+      padTouched: true,
+      fingerTwo: touches.length > 1,
+      fingerShow: touches.length > 0,
+    });
+    let first = null;
+    for (const touch of event.changedTouches || []) {
       const point = this.padPoint(touch);
+      if (!first) first = point;
+      this.lastPadPoint = point;
       this.session.padDown(touch.identifier, point.x, point.y);
+    }
+    if (first) {
+      this.lastFingerAt = Date.now();
+      this.setData({
+        fingerShow: true,
+        fingerX: first.x,
+        fingerY: first.y,
+        fingerTwo: touches.length > 1,
+      });
     }
   },
 
   onPadMove(event) {
     if (!this.session) return;
-    for (const touch of event.changedTouches) {
+    for (const touch of event.changedTouches || []) {
       const point = this.padPoint(touch);
+      if (this.lastPadPoint) {
+        const distance = Math.hypot(
+          point.x - this.lastPadPoint.x,
+          point.y - this.lastPadPoint.y,
+        );
+        if (distance > 8) this.padMoved = true;
+      }
+      this.lastPadPoint = point;
       this.session.padMove(touch.identifier, point.x, point.y);
     }
+    this.updateFinger(event);
   },
 
   onPadEnd(event) {
     if (!this.session) return;
-    for (const touch of event.changedTouches) {
+    const remaining = event.touches || [];
+    for (const touch of event.changedTouches || []) {
       this.session.padUp(touch.identifier);
     }
+    if (
+      !this.padMoved &&
+      this.lastPadPoint &&
+      Date.now() - this.padStartAt < 320 &&
+      remaining.length === 0
+    ) {
+      this.addRipple(this.lastPadPoint.x, this.lastPadPoint.y, "left");
+    }
+    this.setData({
+      fingerShow: remaining.length > 0,
+      fingerTwo: remaining.length > 1,
+    });
+    if (remaining.length === 0) this.lastPadPoint = null;
   },
 
   onPadCancel() {
     if (this.session) this.session.padCancel();
+    this.setData({ fingerShow: false, fingerTwo: false });
+    this.lastPadPoint = null;
   },
 
-  /* ---------- composer ---------- */
-
-  onInput(event) {
-    this.setData({ text: event.detail.value });
-  },
-
-  onSend() {
-    if (!this.session || this.data.sending) return;
-    const body = (this.data.text || "").trim();
-    if (!body) return;
-    this.setData({ sending: true });
-    this.session
-      .sendText(body)
-      .then((result) => {
-        this.setData({ sending: false });
-        if (result && result.status !== "failed") {
-          this.setData({ text: "" });
-        } else if (result && result.detail) {
-          wx.showToast({ title: result.detail, icon: "none" });
-        }
-      })
-      .catch(() => this.setData({ sending: false }));
-  },
-
-  onPaste() {
-    wx.getClipboardData({
-      success: (result) => {
-        if (result.data) this.setData({ text: result.data });
-      },
-      fail: () => wx.showToast({ title: "无法读取剪贴板", icon: "none" }),
-    });
-  },
-
-  onToggleAutoSend() {
-    if (!this.session || !this.data.snapshot) return;
-    this.session.setAutoSend(!this.data.snapshot.autoSend);
-  },
-
-  /* ---------- apps / history / keyboard ---------- */
-
-  onOpenApps() {
-    this.setData({ showApps: true });
-  },
-
-  onCloseApps() {
-    this.setData({ showApps: false });
-  },
-
-  onActivateApp(event) {
-    if (!this.session) return;
-    this.session.activateApp(event.currentTarget.dataset.id);
-    this.setData({ showApps: false });
-  },
-
-  onOpenHistory() {
-    if (this.session) this.session.requestHistory();
-    this.setData({ showHistory: true });
-  },
-
-  onCloseHistory() {
-    this.setData({ showHistory: false });
-  },
-
-  onCopyHistory(event) {
-    wx.setClipboardData({ data: event.currentTarget.dataset.text || "" });
-  },
-
-  onResendHistory(event) {
+  updateFinger(event) {
+    const touches = event.touches || [];
+    if (!touches.length) return;
+    const now = Date.now();
+    if (now - this.lastFingerAt < FINGER_INTERVAL_MS) return;
+    this.lastFingerAt = now;
+    const point = this.padPoint(touches[0]);
     this.setData({
-      text: event.currentTarget.dataset.text || "",
-      showHistory: false,
+      fingerShow: true,
+      fingerX: point.x,
+      fingerY: point.y,
+      fingerTwo: touches.length > 1,
     });
   },
 
-  onToggleKeyboard() {
-    this.setData({ showKeyboard: !this.data.showKeyboard });
+  addRipple(x, y, kind) {
+    this.rippleId += 1;
+    const ripple = { id: this.rippleId, x, y, kind };
+    const next = this.data.ripples.concat(ripple).slice(-4);
+    this.setData({ ripples: next });
+    setTimeout(() => {
+      this.setData({
+        ripples: this.data.ripples.filter((item) => item.id !== ripple.id),
+      });
+    }, 480);
   },
 
-  onCloseKeyboard() {
-    this.setData({ showKeyboard: false });
+  onRailStart(event) {
+    const touch = (event.touches || [])[0];
+    if (!touch) return;
+    this.railLastY = touch.clientY;
+    this.railFraction = 0;
+    this.setData({ railActive: true });
   },
 
-  activeMods() {
+  onRailMove(event) {
+    const touch = (event.touches || [])[0];
+    if (!touch || !this.session) return;
+    const delta = (this.railLastY - touch.clientY) * 4 + this.railFraction;
+    const step = Math.trunc(delta);
+    this.railFraction = delta - step;
+    this.railLastY = touch.clientY;
+    if (step !== 0) this.session.scrollBy(step);
+  },
+
+  onRailEnd() {
+    this.setData({ railActive: false });
+    this.railFraction = 0;
+  },
+
+  toggleDrag() {
+    if (!this.session) return;
+    this.dragLocked = !this.dragLocked;
+    this.session.setDragLock(this.dragLocked);
+    this.setData({ dragLocked: this.dragLocked });
+    this.feedback(this.dragLocked ? "拖拽中 · 再点结束" : "拖拽结束");
+  },
+
+  pressBackspace() {
+    if (!this.session) return;
+    this.session.key("backspace", this.modifiers());
+    this.feedback("⌫");
+  },
+
+  pressEnter() {
+    if (!this.session) return;
+    this.session.key("enter", this.modifiers());
+    this.feedback("Enter");
+  },
+
+  modifiers() {
     return {
-      ctrl: Boolean(this.keyboardMods.ctrl),
-      alt: Boolean(this.keyboardMods.alt),
-      shift: Boolean(this.keyboardMods.shift),
+      ctrl: this.keyboardMods.ctrl,
+      alt: this.keyboardMods.alt,
+      shift: this.keyboardMods.shift,
     };
   },
 
-  onModDown(event) {
-    const key = event.currentTarget.dataset.key;
-    if (!this.session || !this.keyboardMods.hasOwnProperty(key)) return;
-    if (this.keyboardMods[key]) return;
-    this.keyboardMods[key] = true;
-    this.session.key(key, {}, "down");
-    this.setData({ "keyboard.active": { ...this.keyboardMods } });
+  feedback(text) {
+    this.setData({ keyFb: text });
+    if (this.keyfbTimer) clearTimeout(this.keyfbTimer);
+    this.keyfbTimer = setTimeout(() => this.setData({ keyFb: "" }), 900);
   },
 
-  onModUp(event) {
-    const key = event.currentTarget.dataset.key;
-    if (!this.session || !this.keyboardMods.hasOwnProperty(key)) return;
-    if (!this.keyboardMods[key]) return;
-    this.keyboardMods[key] = false;
-    this.session.key(key, {}, "up");
-    this.setData({ "keyboard.active": { ...this.keyboardMods } });
+  // ---------- composer ----------
+
+  onInput(event) {
+    const text = event.detail.value;
+    this.setData({ text, textTrim: text.trim().length > 0 });
   },
 
-  onKey(event) {
+  onComposerFocus() {
+    if (this.data.composerPanel !== null) this.setData({ composerPanel: null });
+    this.measureComposerSoon();
+  },
+
+  onSendConfirm() {
+    this.sendFromComposer();
+  },
+
+  async sendFromComposer() {
+    if (this.data.sending || !this.session) return;
+    const text = this.data.text.trim();
+    if (!text) return;
+    this.setData({ sending: true });
+    try {
+      const result = await this.session.sendText(text, this.data.autoSend);
+      if (result && result.status !== "failed") {
+        this.setData({ text: "", textTrim: false });
+      }
+    } finally {
+      this.setData({ sending: false });
+    }
+  },
+
+  clearDraft() {
+    this.setData({ text: "", textTrim: false });
+  },
+
+  toggleTools() {
+    this.openPanel(this.data.composerPanel === "tools" ? null : "tools");
+  },
+
+  toggleKeyboard() {
+    this.openPanel(
+      this.data.composerPanel === "keyboard" ? null : "keyboard",
+    );
+  },
+
+  closeKeyboard() {
+    this.openPanel(null);
+  },
+
+  openPanel(panel) {
+    if (panel && wx.hideKeyboard) {
+      try {
+        wx.hideKeyboard();
+      } catch (error) {
+        // Some DevTools builds do not expose hideKeyboard.
+      }
+    }
+    this.setData({ composerPanel: panel, keyboardOpen: panel === "keyboard" });
+    this.measureComposerSoon();
+  },
+
+  toggleMod(event) {
+    const key = event.currentTarget.dataset.key;
+    if (key === "ctrl" || key === "alt" || key === "shift") {
+      this.keyboardMods[key] = !this.keyboardMods[key];
+      const mods = this.data.keyboard.mods.map((item) => ({
+        ...item,
+        active: this.keyboardMods[item.key],
+      }));
+      this.setData({ keyboard: { ...this.data.keyboard, mods } });
+    }
+  },
+
+  pressKey(event) {
     if (!this.session) return;
-    this.session.key(event.currentTarget.dataset.key, this.activeMods());
+    const key = event.currentTarget.dataset.key;
+    this.session.key(key, this.modifiers());
+    this.feedback(core.keyLabel(key));
   },
 
-  onCombo(event) {
+  pressCombo(event) {
     if (!this.session) return;
-    const key = event.currentTarget.dataset.key;
-    const combo = this.data.keyboard.combos.find((item) => item.key === key);
+    const combo = this.data.keyboard.combos[Number(event.currentTarget.dataset.index)];
     if (!combo) return;
     this.session.key(combo.key, {
-      ctrl: Boolean(combo.ctrl),
-      alt: Boolean(combo.alt),
-      shift: Boolean(combo.shift),
+      ctrl: !!combo.ctrl,
+      alt: !!combo.alt,
+      shift: !!combo.shift,
     });
+    this.feedback(`${combo.modLabel} + ${combo.keyLabel}`);
   },
 
-  /* ---------- audio / files / settings ---------- */
-
-  onToggleAudio() {
-    if (this.session) this.session.toggleAudio();
+  measureComposerSoon() {
+    setTimeout(() => this.measureComposer(), 60);
   },
 
-  onChooseFile() {
-    if (this.session) this.session.chooseFile();
-  },
-
-  onClearFile() {
-    if (this.session) this.session.clearFile();
-  },
-
-  onCancelFile() {
-    if (this.session) this.session.cancelUpload();
-  },
-
-  onOpenSettings() {
-    wx.navigateTo({ url: "/pages/settings/index" });
-  },
-
-  onOpenDiagnostics() {
-    this.setData({ showDiagnostics: true });
-  },
-
-  onCloseDiagnostics() {
-    this.setData({ showDiagnostics: false });
+  measureComposer() {
+    wx.createSelectorQuery()
+      .select("#composerShell")
+      .boundingClientRect((rect) => {
+        if (rect && rect.height) {
+          this.setData({ composerH: Math.round(rect.height) });
+        }
+      })
+      .exec();
   },
 });
