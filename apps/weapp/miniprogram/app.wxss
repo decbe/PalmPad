@@ -787,6 +787,7 @@ image {
   padding: 0;
   color: var(--ink);
   font-family: var(--mono);
+  font-size: 40px;
   font-size: clamp(40px, 10vw, 46px);
   font-weight: 600;
   letter-spacing: 0.08em;
