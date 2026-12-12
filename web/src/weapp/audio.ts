@@ -170,7 +170,8 @@ export class MiniAudio {
   async start(client: PalmpadClient, controlUrl: string, ticket: AudioTicket): Promise<void> {
     this.stop();
     this.ticket = ticket;
-    if (ticket.codec && ticket.codec !== PCM_CODEC) {
+    if (ticket.codec !== PCM_CODEC) {
+      // Older servers omit `codec` and stream Opus; only PCM can be played here.
       this.fail("电脑端返回的音频编码不是 PCM，请升级电脑端");
       return;
     }

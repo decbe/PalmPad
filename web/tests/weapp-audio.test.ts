@@ -213,6 +213,25 @@ describe("mini PCM player", () => {
     expect(statuses.find((status) => status.state === "error")?.detail).toContain("PCM");
   });
 
+  it("rejects a legacy ticket that omits the codec", async () => {
+    const { wx, current } = fakeWx();
+    const statuses: AudioStatus[] = [];
+    const audio = new MiniAudio(wx, (status) => statuses.push(status));
+    const client = { handshakeHash: () => new Uint8Array(32) } as unknown as PalmpadClient;
+
+    await audio.start(client, "ws://127.0.0.1:12000/ws/control", {
+      ticket: "test-ticket",
+      sampleRate: 48_000,
+      channels: 1,
+      frameMs: 20,
+      bitrate: 48_000,
+      expiresMs: 60_000,
+    });
+
+    expect(current()).toBeNull();
+    expect(statuses.find((status) => status.state === "error")?.detail).toContain("PCM");
+  });
+
   it("decrypts kind 0x11 frames and schedules audio buffers", async () => {
     const { wx, current } = fakeWx();
     const statuses: AudioStatus[] = [];

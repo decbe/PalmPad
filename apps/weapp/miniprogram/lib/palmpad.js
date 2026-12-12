@@ -8258,7 +8258,7 @@ var MiniAudio = class {
   async start(client, controlUrl, ticket) {
     this.stop();
     this.ticket = ticket;
-    if (ticket.codec && ticket.codec !== PCM_CODEC) {
+    if (ticket.codec !== PCM_CODEC) {
       this.fail("电脑端返回的音频编码不是 PCM，请升级电脑端");
       return;
     }
