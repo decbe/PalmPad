@@ -23,6 +23,13 @@ for (const forbidden of ['require("node:', "require('node:", "Buffer.from(", "pr
   }
 }
 
+// DevTools transpiles `**` to Math.pow, which throws for BigInt operands.
+// build-weapp.mjs replaces @noble/curves' X25519 range constants; catch any
+// new BigInt exponentiation before it reaches a phone.
+if (/\*\*\s*(?:BigInt\(|_[0-9]+n\b)/.test(source)) {
+  throw new Error("bundle contains BigInt exponentiation (DevTools rewrites `**` to Math.pow)");
+}
+
 const require = createRequire(join(repo, "web", "package.json"));
 const bundle = require(file);
 for (const name of ["MiniSession", "parsePairing", "discover", "TouchpadTracker", "PCM_CODEC"]) {

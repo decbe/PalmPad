@@ -5771,8 +5771,8 @@ function montgomery(curveDef) {
   const fieldLen = is25519 ? 32 : 56;
   const Gu = is25519 ? BigInt(9) : BigInt(5);
   const a24 = is25519 ? BigInt(121665) : BigInt(39081);
-  const minScalar = is25519 ? _2n3 ** BigInt(254) : _2n3 ** BigInt(447);
-  const maxAdded = is25519 ? BigInt(8) * _2n3 ** BigInt(251) - _1n5 : BigInt(4) * _2n3 ** BigInt(445) - _1n5;
+  const minScalar = is25519 ? BigInt("0x4000000000000000000000000000000000000000000000000000000000000000") : BigInt("0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+  const maxAdded = is25519 ? BigInt("0x3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") : BigInt("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
   const maxScalar = minScalar + maxAdded + _1n5;
   const modP = (n) => mod(n, P);
   const GuBytes = encodeU(Gu);

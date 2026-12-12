@@ -8,8 +8,7 @@
     "navigationBarTextStyle": "white",
     "navigationBarBackgroundColor": "#0b0d10",
     "backgroundColor": "#0b0d10",
-    "backgroundTextStyle": "dark",
-    "darkmode": true
+    "backgroundTextStyle": "dark"
   },
   "style": "v2",
   "sitemapLocation": "sitemap.json",

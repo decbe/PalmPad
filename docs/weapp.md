@@ -39,7 +39,10 @@ npm run check:weapp          # size, exports, no node built-ins
 ```
 
 The bundle is ~300 KiB. The check fails above 2 MiB or if the core starts
-referencing Node built-ins.
+referencing Node built-ins. The build script also replaces @noble/curves'
+BigInt exponentiation with precomputed X25519 range constants: DevTools' ES6
+transform rewrites `**` to `Math.pow`, which throws for BigInt, and the check
+rejects the pattern if it ever comes back.
 
 `npm test` also builds the bundle for `web/tests/weapp-session.test.ts`, which
 loads the real generated file and talks to the real Rust CLI.
@@ -247,6 +250,7 @@ Do not `require("./lib/palmpad.js")` before `runtime.install()` and
 | Audio silent | PC audio feature enabled? `PALMPAD_AUDIO=off`? System is playing to the default sink? Volume/audio focus? |
 | File picker empty in simulator | `chooseMessageFile` needs a real WeChat chat; test on a phone |
 | Bundle errors about `TextEncoder` / `crypto` | `app.js` must install/seed the runtime before requiring `lib/palmpad.js` |
+| `Cannot convert a BigInt value to a number` at `montgomery` | DevTools transpiles `**` to `Math.pow`, which rejects BigInt. Rebuild with `npm run build:weapp` (it precomputes @noble/curves' X25519 range constants); `npm run check:weapp` rejects any BigInt `**` regression |
 
 Diagnostics are available from the home page and Settings: SDK version, local
 IP, capabilities, RTT, audio frame/underrun counters, last error.
