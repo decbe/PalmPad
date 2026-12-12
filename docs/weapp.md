@@ -15,12 +15,14 @@ history, HUD, file upload from a WeChat chat, and PC system audio.
 | Piece | Path | Notes |
 |---|---|---|
 | Mini-program project | `apps/weapp/` | Open this folder in DevTools |
-| Pages / WXSS | `apps/weapp/miniprogram/` | `pages/home`, `pages/settings` |
+| Pages / WXSS | `apps/weapp/miniprogram/` | single `pages/home`; sheets for session/apps/history |
+| Icon PNGs | `apps/weapp/miniprogram/assets/icons/` | PWA tones × light/dark, official brand PNG |
 | Runtime polyfills | `apps/weapp/miniprogram/lib/runtime.js` | UTF-8, base64, synchronous random pool |
 | Generated core bundle | `apps/weapp/miniprogram/lib/palmpad.js` | esbuild CJS, committed |
 | Bundle entry | `web/src/weapp/index.ts` | exports the session/audio/transport API |
 | Session controller | `web/src/weapp/session.ts` | connection, pairing, touchpad, text, files, audio intent |
 | Build script | `scripts/build-weapp.mjs` | `npm run build:weapp` |
+| Icon script | `scripts/build-weapp-icons.mjs` | copies the brand PNG, rasterizes the PWA vectors |
 | Bundle check | `scripts/check-weapp-bundle.mjs` | `npm run check:weapp` |
 
 The bundle is committed so the Win10 virtual machine can open the shared
@@ -38,11 +40,29 @@ npm run build:weapp          # writes apps/weapp/miniprogram/lib/palmpad.js
 npm run check:weapp          # size, exports, no node built-ins
 ```
 
-The bundle is ~300 KiB. The check fails above 2 MiB or if the core starts
+The bundle is ~303 KiB. The check fails above 2 MiB or if the core starts
 referencing Node built-ins. The build script also replaces @noble/curves'
 BigInt exponentiation with precomputed X25519 range constants: DevTools' ES6
 transform rewrites `**` to `Math.pow`, which throws for BigInt, and the check
 rejects the pattern if it ever comes back.
+
+The UI is a one-to-one port of the PWA: same `app.css` tokens (orange light /
+amber dark accent, neutral surfaces, exact touchpad dot grid), same top pill,
+setup/pairing screens, full-screen pad, bottom composer, pad quick keys, app
+wall, history sheet and session preferences. The only additions are the
+WeChat-specific entry points (QR scan button, file upload tile) and the
+absence of browser-only controls (fullscreen, live text binding).
+
+Icons are PNGs because WeChat cannot recolor inline SVG. The brand mark is
+copied unchanged from the official web/iOS PNGs: `apps/weapp/assets/app-icon.png`
+is the 1024px launcher icon for the WeChat console, and
+`miniprogram/assets/icons/brand-logo.png` is the web PWA's
+`apple-touch-icon.png`. The line icons keep the exact Lucide geometry used by
+the web/iOS UI. Lucide officially publishes SVG only, so
+`scripts/build-weapp-icons.mjs` rasterizes those same vectors in the five PWA
+tones for light and dark. Run `npm run build:weapp:icons` after changing an
+icon; it needs Python 3 with PyGObject (`gi`), librsvg and pycairo on the
+Linux dev host. The generated PNGs are committed, so normal builds do not.
 
 `npm test` also builds the bundle for `web/tests/weapp-session.test.ts`, which
 loads the real generated file and talks to the real Rust CLI.
@@ -145,8 +165,9 @@ is auto-sent after a reconnect.
   screen stays on while connected.
 
 The touch events cross WeChat's render→logic bridge. On mid-range phones this
-is usable, but it is not as tight as the native/PWA touchpad. Use the
-"diagnostics" sheet to watch RTT and the pointer/key event counters.
+is usable, but it is not as tight as the native/PWA touchpad. The session sheet
+shows RTT and the input backend; the HUD/telemetry panel shows pointer/key
+counters.
 
 ### Text
 
@@ -164,9 +185,10 @@ are not implemented in the mini program.
 `wx.chooseMessageFile` picks a file from a WeChat chat. The client reads it in
 64 KiB chunks with `FileSystemManager.readFile(position, length)`, hashes with
 BLAKE3 and uploads with the normal `file_offer/chunk/ack/complete` messages.
-Progress and cancel are in the file sheet; the PC verifies the hash and shows
-the saved path in the result. The simulator has limited `chooseMessageFile`
-support; verify file transfer on a real phone.
+The progress pill floats above the composer and can cancel the upload; the PC
+verifies the hash and returns the saved path. Open it from the composer's `+`
+panel (`发送文件`). The simulator has limited `chooseMessageFile` support;
+verify file transfer on a real phone.
 
 ### Audio
 
@@ -196,6 +218,7 @@ npm run check                # svelte-check / TypeScript
 npm test                     # 112 tests; includes weapp-*.test.ts
 npm run build                # PWA production build
 npm run build:weapp && npm run check:weapp
+npm run build:weapp:icons    # only after changing an icon
 ```
 
 Mini-program-specific tests:

@@ -1,276 +1,557 @@
-<view class="page">
-  <view class="topbar" style="padding-top: {{statusBarHeight}}px; padding-right: {{capsuleRight}}px;">
-    <view class="brand">PalmPad</view>
-    <view class="pill status-pill">
-      <view class="dot {{statusDot}}"></view>
-      <text class="truncate">{{statusText}}</text>
-    </view>
-    <view class="grow"></view>
-    <button wx:if="{{connected}}" class="icon-btn {{snapshot.audio.on ? 'on' : ''}}" bindtap="onToggleAudio" aria-label="电脑音频">♪</button>
-    <button wx:if="{{connected}}" class="icon-btn" bindtap="onOpenApps" aria-label="应用">▦</button>
-    <button class="icon-btn" bindtap="onOpenSettings" aria-label="设置">⚙</button>
+<view
+  class="app theme-{{theme}}"
+  style="--safe-top:{{safeTop}}px;--safe-right:{{topbarRight}}px;--composer-h:{{composerH}}px;--kb-inset:{{kbHeight}}px;"
+>
+  <view
+    wx:if="{{showStripHud}}"
+    class="hud strip"
+    style="--hud-opacity:{{hudOpacityStrip}}"
+  >
+    <text class="hud-main">{{hudMain}}</text>
+    <text class="hud-vars">{{hudVars}}</text>
   </view>
 
-  <view wx:if="{{bootError}}" class="boot-error card">
-    <text class="boot-title">初始化失败</text>
-    <text class="muted">{{bootError}}</text>
-    <text class="hint">请确认微信为最新版本，然后重新打开小程序。</text>
-  </view>
-
-  <view wx:if="{{!snapshot && !bootError}}" class="boot card">
-    <view class="logo">P</view>
-    <text class="boot-title">正在启动 PalmPad…</text>
-    <text class="muted">准备安全随机数与本地身份</text>
-  </view>
-
-  <block wx:if="{{snapshot}}">
-    <!-- Setup: discovery / scan / manual -->
-    <scroll-view wx:if="{{!connected && !pairing}}" scroll-y class="setup" style="padding-top: {{statusBarHeight + 64}}px;">
-      <view class="hero">
-        <view class="logo">P</view>
-        <view class="hero-copy">
-          <text class="hero-title">手机即触控板</text>
-          <text class="hero-sub">文本、手势、应用与电脑音频，扫码或发现即用</text>
-        </view>
-      </view>
-
-      <view class="card setup-card">
-        <view class="row section-head">
-          <text class="section-title">发现电脑</text>
-          <view class="grow"></view>
-          <button class="btn small ghost" bindtap="onDiscover">重新发现</button>
-        </view>
-        <view wx:if="{{snapshot.discovered.length === 0}}" class="empty">
-          正在寻找同一 Wi-Fi 下的电脑…也可以扫码或手动输入地址。
-        </view>
-        <view
-          wx:for="{{snapshot.discovered}}"
-          wx:key="key"
-          class="device-row"
-          data-key="{{item.key}}"
-          bindtap="onConnectDevice"
-        >
-          <view class="device-main">
-            <text class="device-name">{{item.name}}</text>
-            <text class="device-sub">{{item.fp}} · {{item.host}}:{{item.port}}</text>
-          </view>
-          <view class="pill {{item.reachable ? 'reachable' : ''}}">{{item.paired ? '已配对' : '未配对'}}</view>
-        </view>
-
-        <view class="divider"></view>
-        <button class="btn primary" bindtap="onScan">扫码连接电脑</button>
-        <button class="btn ghost" bindtap="onToggleManual">手动输入地址</button>
-
-        <view wx:if="{{showManual}}" class="manual">
-          <input class="input" placeholder="电脑 IP，例如 192.168.1.20" value="{{manualHost}}" bindinput="onManualHost" />
-          <input class="input" type="number" placeholder="端口 12000" value="{{manualPort}}" bindinput="onManualPort" />
-          <input class="input" placeholder="配对令牌（可选，扫二维码时自动带上）" value="{{manualToken}}" bindinput="onManualToken" />
-          <button class="btn" bindtap="onManualConnect">连接</button>
-        </view>
-
-        <view wx:if="{{snapshot.servers.length}}" class="saved">
-          <view class="divider"></view>
-          <text class="section-title">已配对</text>
-          <view wx:for="{{snapshot.servers}}" wx:key="pk" class="device-row static">
-            <view class="device-main">
-              <text class="device-name">{{item.name}}</text>
-              <text class="device-sub">{{item.fp}} · {{item.host}}:{{item.port}}</text>
-            </view>
-            <button class="btn small ghost" data-pk="{{item.pk}}" bindtap="onForget">忘记</button>
-          </view>
-        </view>
-
-        <view class="hint">
-          手机与电脑需在同一 Wi-Fi；电脑需运行 PalmPad，并允许局域网访问。首次配对时电脑会显示 6 位确认码。
-        </view>
-        <button class="btn ghost small" bindtap="onOpenDiagnostics">连接诊断</button>
-      </view>
-    </scroll-view>
-
-    <!-- Pairing: SAS -->
-    <view wx:if="{{pairing}}" class="pairing-wrap">
-      <view class="card pairing">
-        <text class="pairing-kicker">配对码</text>
-        <text class="sas">{{snapshot.sas}}</text>
-        <text class="pairing-text">请在电脑上的 PalmPad 窗口确认同样的 6 位数字。</text>
-        <view class="pairing-dots">
-          <view class="dot warn"></view>
-          <text class="muted">等待电脑确认…</text>
-        </view>
-        <button class="btn ghost" bindtap="onCancelPairing">取消</button>
-      </view>
-    </view>
-
-    <!-- Connected: full-screen pad + composer -->
+  <view class="topbar" style="top:{{topbarTop}}px;right:{{topbarRight}}px;">
     <block wx:if="{{connected}}">
-      <view
-        id="pad"
-        class="pad"
-        bindtouchstart="onPadStart"
-        catchtouchmove="onPadMove"
-        bindtouchend="onPadEnd"
-        bindtouchcancel="onPadCancel"
-      >
-        <view class="pad-glow"></view>
-        <view class="pad-hint" wx:if="{{!padUsed}}">轻点左键 · 长按右键 · 双指滚动 · 三指滑动</view>
+      <button hover-class="press" class="top-pill" bindtap="openSession">
+        <view class="dot"></view>
+        <text class="conn-name">{{serverName}}</text>
+        <image class="conn-chev" src="{{ic.chevronDown}}"></image>
+      </button>
+      <view class="top-actions">
+        <button hover-class="press"
+          class="icon-btn {{audioOn ? 'on' : ''}} {{audioBusy ? 'busy' : ''}}"
+          bindtap="toggleAudio"
+          aria-label="{{audioOn ? '关闭电脑声音' : '打开电脑声音'}}"
+        >
+          <image class="icon-18" src="{{audioOn ? ic.volumeOnActive : ic.volumeOff}}"></image>
+        </button>
+        <button hover-class="press" class="icon-btn" bindtap="openApps" aria-label="电脑上的应用">
+          <image class="icon-18" src="{{ic.apps}}"></image>
+        </button>
+      </view>
+    </block>
+    <view wx:else class="top-pill idle">
+      <view class="dot idle"></view>
+      <text class="conn-name">PalmPad</text>
+      <text class="history-sub">{{statusText}}</text>
+    </view>
+  </view>
 
-        <view wx:if="{{snapshot.hud.mode === 'watermark'}}" class="hud" style="opacity: {{snapshot.hud.opacity}}; top: {{statusBarHeight + 72}}px;">
-          <view wx:for="{{snapshot.hudFields}}" wx:key="label" class="hud-row">
+  <!-- Pairing: large SAS, confirmed on the PC. Setup: discovery, QR, address. -->
+  <view wx:if="{{phase === 'pairing'}}" class="setup">
+    <view class="setup-card pairing-card">
+      <view class="sas-shield">
+        <image class="icon-26" src="{{ic.shield}}"></image>
+      </view>
+      <text class="sas-label">核对电脑端配对安全码</text>
+      <text class="sas-code">{{formattedSas}}</text>
+      <text class="sas-hint">请确认电脑屏幕上显示的数字与上方完全一致后再点允许；若数字不符请立即取消。</text>
+      <button hover-class="press" class="ghost-btn full" bindtap="cancelPairing">取消本次配对</button>
+    </view>
+  </view>
+
+  <scroll-view wx:elif="{{!connected}}" class="setup-scroll" scroll-y enhanced show-scrollbar="{{false}}">
+    <view class="setup">
+      <view class="setup-card">
+        <view class="setup-head">
+          <image class="setup-logo" src="{{ic.logo}}" mode="aspectFill"></image>
+          <view class="setup-title-block">
+            <text class="setup-h1">连接电脑</text>
+            <text class="setup-sub">触控板 · 语音上屏 · 系统音频</text>
+          </view>
+        </view>
+
+        <view wx:if="{{phase === 'connecting'}}" class="connecting-box">
+          <view class="radar-dot"></view>
+          <text class="lead">正在建立加密通道…</text>
+        </view>
+        <text wx:elif="{{phase === 'discovering'}}" class="lead">正在搜寻同一局域网中运行 PalmPad 的电脑…</text>
+        <text wx:elif="{{!devices.length}}" class="lead">首次使用请用手机相机扫描电脑端二维码；或展开下方手动填写地址。</text>
+        <text wx:else class="lead">选择下方电脑一键直连。首次连接需在电脑上确认 6 位验证码。</text>
+
+        <view wx:if="{{devices.length}}" class="server-list">
+          <button hover-class="press"
+            wx:for="{{devices}}"
+            wx:key="key"
+            class="server-row {{connectingKey === item.key ? 'active' : ''}}"
+            data-index="{{index}}"
+            bindtap="chooseDevice"
+            disabled="{{phase === 'connecting'}}"
+          >
+            <view class="server-ico">
+              <image class="icon-17" src="{{ic.computer}}"></image>
+            </view>
+            <view class="server-info">
+              <view class="server-main">
+                <text class="server-name">{{item.name}}</text>
+                <text wx:if="{{item.paired}}" class="badge">已配对</text>
+                <text wx:if="{{item.reachable}}" class="badge online">在线</text>
+              </view>
+              <text class="server-addr">{{item.addrText}}</text>
+            </view>
+            <image class="server-go" src="{{ic.chevronRight}}"></image>
+          </button>
+        </view>
+
+        <view class="scan-actions">
+          <button hover-class="press" class="ghost" bindtap="scanQr">扫描二维码</button>
+          <button hover-class="press" class="ghost" bindtap="scanLan" disabled="{{scanning}}">
+            {{scanning ? '扫描中…' : '扫描局域网'}}
+          </button>
+        </view>
+
+        <view wx:if="{{error}}" class="setup-error">
+          <text>{{error}}</text>
+          <view class="error-actions">
+            <button hover-class="press" wx:if="{{leaseBlocked}}" class="primary" bindtap="takeControl">接管控制权</button>
+            <button hover-class="press" wx:if="{{canForget}}" class="ghost-btn" bindtap="clearPairing">清除已存配对</button>
+          </view>
+        </view>
+
+        <view class="manual">
+          <view class="manual-summary" bindtap="toggleManual">
+            <text>手动输入电脑地址</text>
+          </view>
+          <block wx:if="{{manualOpen}}">
+            <view class="field-row">
+              <text class="field-label">电脑 IP 与端口</text>
+              <input
+                value="{{manualHost}}"
+                bindinput="onHostInput"
+                placeholder="192.168.1.20:12000"
+                placeholder-class="composer-placeholder"
+                confirm-type="go"
+                bindconfirm="connectManual"
+              />
+            </view>
+            <view class="field-row">
+              <text class="field-label">配对令牌（可选）</text>
+              <input
+                value="{{manualToken}}"
+                bindinput="onTokenInput"
+                placeholder="扫码自动填入，手动可留空"
+                placeholder-class="composer-placeholder"
+              />
+            </view>
+            <button hover-class="press" class="primary" bindtap="connectManual">连接</button>
+          </block>
+        </view>
+      </view>
+    </view>
+  </scroll-view>
+
+  <view wx:if="{{!connected}}" class="hud setup-hud" style="--hud-opacity:{{hudOpacity}}">
+    <text class="hud-main">{{hudMain}}</text>
+    <text class="hud-vars">{{hudVars}}</text>
+  </view>
+
+  <block wx:else>
+    <!-- Connected: full-screen touchpad + floating composer. -->
+    <view
+      class="pad {{padTouched ? 'touched' : ''}} {{dragLocked ? 'drag-locked' : ''}} {{prefs.scrollRail ? 'has-rail' : ''}}"
+      bindtouchstart="onPadStart"
+      catchtouchmove="onPadMove"
+      bindtouchend="onPadEnd"
+      bindtouchcancel="onPadCancel"
+    >
+      <view
+        wx:if="{{historyStrip.length}}"
+        class="history-strip"
+        style="--history-font:{{historyFontPx}}px"
+      >
+        <view wx:for="{{historyStrip}}" wx:key="id" class="history-row">
+          <text class="history-avatar">{{item.avatar}}</text>
+          <view class="history-main">
+            <text class="history-app">{{item.appLabel}}{{item.failed ? ' · 未送达' : ''}}</text>
+            <text class="history-text">{{item.text}}</text>
+          </view>
+          <text class="history-time">{{item.relative}}</text>
+        </view>
+      </view>
+
+      <view
+        wx:if="{{hudMode === 'watermark'}}"
+        class="hud-panel"
+        style="--hud-opacity:{{hudOpacity}}"
+      >
+        <view class="hud-fields">
+          <view wx:for="{{hudFields}}" wx:key="label" class="hud-field">
             <text class="hud-value">{{item.value}}</text>
             <text class="hud-label">{{item.label}}</text>
           </view>
         </view>
+      </view>
 
-        <view wx:if="{{snapshot.hud.mode === 'strip'}}" class="hud-strip" style="top: {{statusBarHeight + 72}}px;">
-          <text>{{snapshot.telemetry.connected ? '已连接' : '未连接'}} · {{snapshot.telemetry.latencyMs === null ? '—' : snapshot.telemetry.latencyMs + 'ms'}} · 指针 {{snapshot.telemetry.pointerEvents}}</text>
+      <view wx:if="{{coach}}" class="pad-coach">
+        <text>单指移动 · 轻点左键 · 长按右键</text>
+        <text>双指滚屏/缩放 · 三指横扫切窗</text>
+      </view>
+
+      <view
+        wx:for="{{ripples}}"
+        wx:key="id"
+        class="ripple {{item.kind}}"
+        style="left:{{item.x}}px;top:{{item.y}}px"
+      ></view>
+
+      <view
+        wx:if="{{fingerShow}}"
+        class="finger {{fingerTwo ? 'two' : ''}}"
+        style="left:{{fingerX}}px;top:{{fingerY}}px"
+      ></view>
+
+      <view wx:if="{{keyFb}}" class="keyfb show">{{keyFb}}</view>
+      <view wx:if="{{toast}}" class="toast show">{{toast}}</view>
+
+      <view
+        wx:if="{{prefs.scrollRail}}"
+        class="pad-scroll-rail {{railActive ? 'active' : ''}}"
+        catchtouchstart="onRailStart"
+        catchtouchmove="onRailMove"
+        catchtouchend="onRailEnd"
+        catchtouchcancel="onRailEnd"
+      >
+        <view class="rail-grip"></view>
+      </view>
+    </view>
+
+    <view wx:if="{{warning || error}}" class="notice-stack">
+      <view wx:if="{{warning}}" class="notice-bar warn">
+        <text>{{warning}}</text>
+      </view>
+      <view wx:if="{{error}}" class="notice-bar error">
+        <text>{{error}}</text>
+        <button hover-class="press" bindtap="openError">处理</button>
+      </view>
+    </view>
+
+    <view class="composer-shell {{kbHeight > 0 ? 'kb-open' : ''}}" id="composerShell">
+      <view wx:if="{{file}}" class="composer-status active">
+        <text class="target-name">{{file.name}}</text>
+        <text class="target-state">{{file.label}}</text>
+        <button hover-class="press" wx:if="{{file.state === 'uploading'}}" class="target-end" bindtap="cancelFile">取消</button>
+        <button hover-class="press" wx:else class="target-end" bindtap="clearFile">关闭</button>
+      </view>
+
+      <view class="pad-actions">
+        <view class="pad-action-group">
+          <button hover-class="press"
+            class="pad-action drag {{dragLocked ? 'on' : ''}}"
+            bindtap="toggleDrag"
+            aria-label="{{dragLocked ? '结束拖拽' : '开启拖拽'}}"
+          >
+            <image class="icon-18" src="{{dragLocked ? ic.handOn : ic.hand}}"></image>
+          </button>
+        </view>
+        <view class="pad-action-group">
+          <button hover-class="press" class="pad-action" bindtap="pressBackspace" aria-label="退格">
+            <image class="icon-17" src="{{ic.backspace}}"></image>
+          </button>
+          <button hover-class="press" class="pad-action" bindtap="pressEnter" aria-label="回车">
+            <image class="icon-17" src="{{ic.enter}}"></image>
+          </button>
         </view>
       </view>
 
-      <view wx:if="{{snapshot.file}}" class="file-card card" style="bottom: calc(230rpx + env(safe-area-inset-bottom) + {{keyboardHeight}}px);">
-        <view class="row">
-          <text class="grow truncate">{{snapshot.file.name}}</text>
-          <text class="muted">{{snapshot.file.state}}</text>
-        </view>
-        <progress class="file-progress" percent="{{filePercent}}" activeColor="#6f9bff" backgroundColor="rgba(255,255,255,0.12)" border-radius="4" />
-        <view class="row file-actions">
-          <text class="muted">{{filePercent}}%</text>
-          <view class="grow"></view>
-          <button wx:if="{{snapshot.file.state === 'uploading'}}" class="btn small ghost" bindtap="onCancelFile">取消</button>
-          <button wx:else class="btn small ghost" bindtap="onClearFile">关闭</button>
-        </view>
-      </view>
-
-      <view class="composer card" style="bottom: calc(20rpx + env(safe-area-inset-bottom) + {{keyboardHeight}}px);">
-        <view class="composer-row">
+      <view class="composer-card">
+        <view class="composer-input">
           <textarea
-            class="composer-input"
+            class="composer-textarea"
             value="{{text}}"
-            placeholder="发送到电脑…"
+            bindinput="onInput"
+            bindfocus="onComposerFocus"
+            bindconfirm="onSendConfirm"
+            placeholder="随心输入"
+            placeholder-class="composer-placeholder"
             maxlength="-1"
-            auto-height
+            adjust-position="{{false}}"
+            cursor-spacing="18"
             show-confirm-bar="{{false}}"
             confirm-type="send"
-            adjust-position="{{false}}"
-            cursor-spacing="24"
-            bindinput="onInput"
-            bindconfirm="onSend"
-          />
-          <button class="send-btn" bindtap="onSend" loading="{{sending}}">发送</button>
+            aria-label="输入内容"
+          ></textarea>
+          <button hover-class="press" wx:if="{{text.length > 0}}" class="clear-btn" bindtap="clearDraft" aria-label="清空草稿">
+            <image class="icon-12" src="{{ic.xMuted}}"></image>
+          </button>
         </view>
-        <view class="composer-tools">
-          <button class="tool" bindtap="onPaste">粘贴</button>
-          <button class="tool" bindtap="onChooseFile">文件</button>
-          <button class="tool" bindtap="onOpenHistory">历史</button>
-          <button class="tool" bindtap="onToggleKeyboard">键盘</button>
-          <view class="grow"></view>
-          <button class="tool {{snapshot.autoSend ? 'on' : ''}}" bindtap="onToggleAutoSend">回车 {{snapshot.autoSend ? '开' : '关'}}</button>
-        </view>
-      </view>
-    </block>
 
-    <view wx:if="{{snapshot.error}}" class="banner error">{{snapshot.error}}</view>
-    <view wx:if="{{snapshot.warning}}" class="banner warn">{{snapshot.warning}}</view>
-    <view wx:if="{{snapshot.toast}}" class="toast">{{snapshot.toast}}</view>
-
-    <!-- Apps sheet -->
-    <view wx:if="{{showApps}}" class="sheet-mask" bindtap="onCloseApps"></view>
-    <view wx:if="{{showApps}}" class="sheet">
-      <view class="sheet-title">
-        <text>应用</text>
-        <button class="icon-btn" bindtap="onCloseApps">×</button>
-      </view>
-      <scroll-view scroll-y class="app-scroll">
-        <view wx:if="{{snapshot.apps.length === 0}}" class="empty">
-          电脑还没有暴露应用快捷方式。在电脑端 PalmPad 里勾选要显示的应用。
-        </view>
-        <view class="app-grid">
-          <view
-            wx:for="{{snapshot.apps}}"
-            wx:key="id"
-            class="app-item"
-            data-id="{{item.id}}"
-            bindtap="onActivateApp"
+        <view class="composer-row">
+          <button hover-class="press"
+            class="composer-circle plus {{composerPanel === 'tools' ? 'on' : ''}}"
+            bindtap="toggleTools"
+            aria-label="更多工具"
           >
-            <image wx:if="{{item.icon}}" class="app-icon" src="{{item.icon}}" mode="aspectFit" />
-            <view wx:else class="app-icon app-icon-fallback">{{item.initial}}</view>
-            <text class="app-name truncate">{{item.name}}</text>
+            <image class="icon-20" src="{{composerPanel === 'tools' ? ic.plusActive : ic.plus}}"></image>
+          </button>
+
+          <view class="composer-actions">
+            <button hover-class="press"
+              wx:if="{{textTrim}}"
+              class="send-pill"
+              disabled="{{sending}}"
+              bindtap="sendFromComposer"
+              aria-label="发送"
+            >
+              <text>发送</text>
+              <image class="icon-15" src="{{ic.send}}"></image>
+            </button>
+            <button hover-class="press"
+              class="composer-circle kbd {{composerPanel === 'keyboard' ? 'on' : ''}}"
+              bindtap="toggleKeyboard"
+              aria-label="屏幕键盘"
+            >
+              <image class="icon-18" src="{{composerPanel === 'keyboard' ? ic.keyboardActive : ic.keyboard}}"></image>
+            </button>
+            <button hover-class="press" class="composer-circle voice" disabled aria-label="语音输入（即将开放）">
+              <image class="icon-18" src="{{ic.mic}}"></image>
+            </button>
           </view>
         </view>
-      </scroll-view>
+      </view>
+
+      <view wx:if="{{composerPanel === 'tools'}}" class="composer-panel tools">
+        <button hover-class="press" class="tool-tile" bindtap="openHistory">
+          <image class="icon-20" src="{{ic.clock}}"></image>
+          <text>发送记录</text>
+        </button>
+        <button hover-class="press" class="tool-tile" bindtap="pickFile">
+          <image class="icon-20" src="{{ic.field}}"></image>
+          <text>发送文件</text>
+        </button>
+        <button hover-class="press" class="tool-tile {{autoSend ? 'on' : ''}}" bindtap="toggleAutoSend">
+          <image class="icon-20" src="{{autoSend ? ic.boltActive : ic.bolt}}"></image>
+          <text>{{autoSend ? '自动发送' : '手动发送'}}</text>
+        </button>
+      </view>
+
+      <view wx:elif="{{composerPanel === 'keyboard'}}" class="composer-panel keyboard">
+        <view class="drawer">
+          <view class="drawer-head">
+            <text class="drawer-title">键盘</text>
+            <button hover-class="press" class="drawer-close" bindtap="closeKeyboard" aria-label="收起键盘">
+              <image class="icon-15" src="{{ic.chevronDown}}"></image>
+            </button>
+          </view>
+          <view class="drawer-body">
+            <view class="kb-row">
+              <button hover-class="press"
+                wx:for="{{keyboard.mods}}"
+                wx:key="key"
+                class="kb-key {{item.active ? 'active' : ''}}"
+                data-key="{{item.key}}"
+                bindtap="toggleMod"
+              >{{item.label}}</button>
+              <button hover-class="press"
+                wx:for="{{keyboard.edges}}"
+                wx:key="key"
+                class="kb-key"
+                data-key="{{item.key}}"
+                bindtap="pressKey"
+              >{{item.label}}</button>
+            </view>
+            <view class="kb-row">
+              <button hover-class="press"
+                wx:for="{{keyboard.actions}}"
+                wx:key="key"
+                class="kb-key"
+                data-key="{{item.key}}"
+                bindtap="pressKey"
+                aria-label="{{item.label}}"
+              >
+                <image wx:if="{{item.key === 'backspace'}}" class="icon-18" src="{{ic.backspaceKey}}"></image>
+                <text wx:else>{{item.label}}</text>
+              </button>
+            </view>
+            <view class="kb-row combos">
+              <button hover-class="press"
+                wx:for="{{keyboard.combos}}"
+                wx:key="key"
+                class="kb-key combo"
+                data-index="{{index}}"
+                bindtap="pressCombo"
+              >
+                <text class="combo-mod">{{item.modLabel}}</text>
+                <text class="combo-key">{{item.keyLabel}}</text>
+              </button>
+            </view>
+          </view>
+        </view>
+      </view>
     </view>
 
-    <!-- History sheet -->
-    <view wx:if="{{showHistory}}" class="sheet-mask" bindtap="onCloseHistory"></view>
-    <view wx:if="{{showHistory}}" class="sheet">
-      <view class="sheet-title">
-        <text>发送历史</text>
-        <button class="icon-btn" bindtap="onCloseHistory">×</button>
+    <!-- Apps wall -->
+    <view wx:if="{{appsOpen}}" class="apps-panel">
+      <view class="apps-scrim" bindtap="closeApps"></view>
+      <view class="apps-card">
+        <view class="apps-head">
+          <text class="apps-title">电脑上的应用</text>
+          <button hover-class="press" class="icon-btn" bindtap="closeApps" aria-label="关闭">
+            <image class="icon-17" src="{{ic.x}}"></image>
+          </button>
+        </view>
+        <text wx:if="{{error}}" class="apps-empty">{{error}}</text>
+        <text wx:elif="{{!apps.length}}" class="apps-empty">电脑端还没有勾选应用。在电脑控制台的「应用快捷方式」里选好后再连接。</text>
+        <scroll-view wx:else class="apps-scroll" scroll-y enhanced show-scrollbar="{{false}}">
+          <view class="apps-grid">
+            <button hover-class="press"
+              wx:for="{{apps}}"
+              wx:key="id"
+              class="app-item {{appBusy ? 'busy' : ''}}"
+              data-id="{{item.id}}"
+              bindtap="activateApp"
+              disabled="{{appBusy ? true : false}}"
+            >
+              <view class="app-tile">
+                <image wx:if="{{item.icon}}" class="app-icon" src="{{item.icon}}" mode="aspectFill"></image>
+                <text wx:else>{{item.letter}}</text>
+              </view>
+              <text class="app-name">{{appBusy === item.id ? '启动中…' : item.name}}</text>
+            </button>
+          </view>
+        </scroll-view>
       </view>
-      <scroll-view scroll-y class="history-scroll">
-        <view wx:if="{{snapshot.history.length === 0}}" class="empty">还没有发送记录。</view>
-        <view wx:for="{{snapshot.history}}" wx:key="id" class="history-row">
-          <view class="grow">
+    </view>
+
+    <!-- History -->
+    <view wx:if="{{historyOpen}}" class="history-sheet">
+      <view class="history-head">
+        <button hover-class="press" wx:if="{{selectedHistory}}" class="icon-btn" bindtap="backHistory" aria-label="返回列表">
+          <image class="icon-17" src="{{ic.chevronLeft}}"></image>
+        </button>
+        <view class="history-head-main">
+          <block wx:if="{{selectedHistory}}">
+            <text class="history-title">记录详情</text>
+            <text class="history-sub">{{selectedHistory.appLabel}} · {{selectedHistory.timeFull}}</text>
+          </block>
+          <block wx:else>
+            <text class="history-title">发送记录</text>
+            <text class="history-sub">只读 · 原文保存在电脑上</text>
+          </block>
+        </view>
+        <view class="history-head-actions">
+          <button hover-class="press" wx:if="{{!selectedHistory}}" class="icon-btn" bindtap="refreshHistory" aria-label="刷新">
+            <image class="icon-16" src="{{ic.refresh}}"></image>
+          </button>
+          <button hover-class="press" class="icon-btn" bindtap="closeHistory" aria-label="关闭">
+            <image class="icon-17" src="{{ic.x}}"></image>
+          </button>
+        </view>
+      </view>
+
+      <view wx:if="{{selectedHistory}}" class="history-detail">
+        <text class="history-detail-text" user-select>{{selectedHistory.text}}</text>
+        <view class="history-meta">
+          <view class="history-meta-row"><text>应用</text><text class="meta-value">{{selectedHistory.appLabel}}</text></view>
+          <view wx:if="{{selectedHistory.title}}" class="history-meta-row"><text>窗口</text><text class="meta-value">{{selectedHistory.title}}</text></view>
+          <view class="history-meta-row"><text>时间</text><text class="meta-value">{{selectedHistory.timeFull}}</text></view>
+          <view wx:if="{{selectedHistory.device}}" class="history-meta-row"><text>来自</text><text class="meta-value">{{selectedHistory.device}}</text></view>
+          <view class="history-meta-row"><text>状态</text><text class="meta-value">{{selectedHistory.statusLabel}}</text></view>
+        </view>
+        <view class="history-actions">
+          <button hover-class="press" class="ghost-btn full" bindtap="copyHistory">{{copied ? '已复制' : '复制全文'}}</button>
+        </view>
+      </view>
+
+      <scroll-view wx:else class="history-list" scroll-y enhanced show-scrollbar="{{false}}">
+        <text wx:if="{{!history.length}}" class="history-empty">还没有发送记录。从手机发出的文字会按应用记在这台电脑上。</text>
+        <button hover-class="press"
+          wx:for="{{history}}"
+          wx:key="id"
+          class="history-item"
+          data-id="{{item.id}}"
+          bindtap="selectHistory"
+        >
+          <text class="history-avatar">{{item.avatar}}</text>
+          <view class="history-main">
+            <text class="history-app">{{item.appLabel}} · {{item.relative}}</text>
             <text class="history-text">{{item.text}}</text>
-            <text class="history-sub">{{item.appLabel}} · {{item.when}}</text>
           </view>
-          <button class="btn small ghost" data-text="{{item.text}}" bindtap="onResendHistory">再次发送</button>
-          <button class="btn small ghost" data-text="{{item.text}}" bindtap="onCopyHistory">复制</button>
-        </view>
+        </button>
       </scroll-view>
     </view>
 
-    <!-- Keyboard sheet -->
-    <view wx:if="{{showKeyboard}}" class="sheet-mask" bindtap="onCloseKeyboard"></view>
-    <view wx:if="{{showKeyboard}}" class="sheet keyboard-sheet">
-      <view class="sheet-title">
-        <text>键盘</text>
-        <button class="icon-btn" bindtap="onCloseKeyboard">×</button>
+    <!-- Session preferences / error sheet -->
+    <view wx:if="{{sheet}}" class="scrim" bindtap="closeSheet"></view>
+    <view wx:if="{{sheet}}" class="sheet">
+      <view class="grab"></view>
+      <view class="sheet-head">
+        <text class="sheet-title">{{sheet === 'session' ? '连接与偏好' : '连接异常'}}</text>
+        <button hover-class="press" class="icon-btn" bindtap="closeSheet" aria-label="关闭">
+          <image class="icon-17" src="{{ic.x}}"></image>
+        </button>
       </view>
-      <view class="key-row">
-        <button
-          wx:for="{{keyboard.mods}}"
-          wx:key="key"
-          class="key mod {{keyboard.active[item.key] ? 'on' : ''}}"
-          data-key="{{item.key}}"
-          bindtouchstart="onModDown"
-          bindtouchend="onModUp"
-          bindtouchcancel="onModUp"
-        >{{item.label}}</button>
-        <button wx:for="{{keyboard.edge}}" wx:key="*this" class="key" data-key="{{item}}" bindtap="onKey">{{keyboard.labels[item]}}</button>
-      </view>
-      <view class="key-row">
-        <button wx:for="{{keyboard.actions}}" wx:key="*this" class="key" data-key="{{item}}" bindtap="onKey">{{keyboard.labels[item]}}</button>
-      </view>
-      <view class="key-row">
-        <button
-          wx:for="{{keyboard.combos}}"
-          wx:key="key"
-          class="key combo"
-          data-key="{{item.key}}"
-          bindtap="onCombo"
-        >{{item.modLabel}} {{item.keyLabel}}</button>
-      </view>
-      <view class="hint">按住 Ctrl/Alt/Shift 再点其他键可组合；松开修饰键后恢复。</view>
-    </view>
+      <scroll-view class="sheet-body" scroll-y enhanced show-scrollbar="{{false}}">
+        <view class="sheet-content">
+          <block wx:if="{{sheet === 'session'}}">
+            <view class="session-card">
+              <view class="session-row">
+                <text class="session-label">当前电脑</text>
+                <text class="session-value">{{serverName}}</text>
+              </view>
+              <view class="session-row">
+                <text class="session-label">网络地址</text>
+                <text class="session-value mono">{{serverHost || '未知'}}</text>
+              </view>
+              <view class="session-row">
+                <text class="session-label">延迟 / 输入后端</text>
+                <text class="session-value mono">{{latencyText}} · {{inputBackend || '未知'}}</text>
+              </view>
+            </view>
 
-    <!-- Diagnostics sheet -->
-    <view wx:if="{{showDiagnostics}}" class="sheet-mask" bindtap="onCloseDiagnostics"></view>
-    <view wx:if="{{showDiagnostics}}" class="sheet">
-      <view class="sheet-title">
-        <text>连接诊断</text>
-        <button class="icon-btn" bindtap="onCloseDiagnostics">×</button>
-      </view>
-      <view class="diag-row"><text class="muted">基础库</text><text>{{snapshot.sdkVersion}}</text></view>
-      <view class="diag-row"><text class="muted">本机 IP</text><text>{{snapshot.localIp || '未知'}}</text></view>
-      <view class="diag-row"><text class="muted">电脑</text><text>{{snapshot.server ? snapshot.server.host + ':' + snapshot.server.port : '未连接'}}</text></view>
-      <view class="diag-row"><text class="muted">实时音频</text><text>{{snapshot.capabilities.webAudio ? '支持' : '不支持'}}</text></view>
-      <view class="diag-row"><text class="muted">UDP 发现</text><text>{{snapshot.capabilities.udp ? '支持' : '不支持'}}</text></view>
-      <view class="diag-row"><text class="muted">安全随机数</text><text>{{snapshot.capabilities.bigint ? '就绪' : '异常'}}</text></view>
-      <view class="diag-row"><text class="muted">最近错误</text><text class="diag-error">{{snapshot.error || '无'}}</text></view>
-      <view class="hint">
-        连接失败时检查：手机和电脑同一 Wi-Fi、电脑防火墙放行 12000–12099/TCP 与 12001/UDP、iOS 允许微信访问「本地网络」。
-      </view>
-      <button wx:if="{{connected}}" class="btn ghost" bindtap="onDisconnect">断开连接</button>
+            <view class="pref-group">
+              <view class="pref-row">
+                <text>主题外观</text>
+                <view class="pref-seg">
+                  <button hover-class="press" class="{{prefs.theme === 'auto' ? 'active' : ''}}" data-theme="auto" bindtap="setTheme">自动</button>
+                  <button hover-class="press" class="{{prefs.theme === 'dark' ? 'active' : ''}}" data-theme="dark" bindtap="setTheme">深色</button>
+                  <button hover-class="press" class="{{prefs.theme === 'light' ? 'active' : ''}}" data-theme="light" bindtap="setTheme">浅色</button>
+                </view>
+              </view>
+              <view class="pref-row">
+                <text>记录字号</text>
+                <view class="pref-seg">
+                  <button hover-class="press" class="{{prefs.historyFont === 's' ? 'active' : ''}}" data-font="s" bindtap="setHistoryFont">小</button>
+                  <button hover-class="press" class="{{prefs.historyFont === 'm' ? 'active' : ''}}" data-font="m" bindtap="setHistoryFont">标准</button>
+                  <button hover-class="press" class="{{prefs.historyFont === 'l' ? 'active' : ''}}" data-font="l" bindtap="setHistoryFont">大</button>
+                </view>
+              </view>
+              <view class="pref-row">
+                <text>发送记录</text>
+                <button hover-class="press" class="ghost-btn" bindtap="openHistoryFromSheet">查看全部</button>
+              </view>
+              <view class="pref-switch" bindtap="toggleScrollRail">
+                <view class="pref-copy">
+                  <text class="pref-title">单手边缘滚动条</text>
+                  <text class="pref-sub">在触控板右侧显示单指滚屏滑轨</text>
+                </view>
+                <view class="toggle {{prefs.scrollRail ? 'on' : ''}}"><view class="knob"></view></view>
+              </view>
+              <view class="pref-switch" bindtap="toggleHaptics">
+                <view class="pref-copy">
+                  <text class="pref-title">触觉震动反馈</text>
+                  <text class="pref-sub">轻点、右键和快捷键时触发轻微震动</text>
+                </view>
+                <view class="toggle {{prefs.haptics ? 'on' : ''}}"><view class="knob"></view></view>
+              </view>
+            </view>
+
+            <view class="error-actions">
+              <button hover-class="press" class="ghost-btn" bindtap="disconnectSession">断开并切换其他电脑</button>
+              <button hover-class="press" class="danger-btn" bindtap="clearPairing">清除本机配对信息</button>
+            </view>
+          </block>
+
+          <block wx:else>
+            <text class="error-copy">{{error || '连接异常，可以重试或清除配对。'}}</text>
+            <view class="error-actions">
+              <button hover-class="press" wx:if="{{leaseBlocked}}" class="primary" bindtap="takeControlFromSheet">接管控制权</button>
+              <button hover-class="press" class="{{leaseBlocked ? 'ghost-btn' : 'primary'}}" bindtap="retryConnection">重新连接</button>
+              <button hover-class="press" class="danger-btn" bindtap="clearPairingFromSheet">清除配对</button>
+            </view>
+          </block>
+        </view>
+      </scroll-view>
     </view>
   </block>
 </view>

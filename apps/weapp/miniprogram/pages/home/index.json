@@ -1,5 +1,6 @@
 {
   "navigationStyle": "custom",
   "disableScroll": true,
-  "usingComponents": {}
+  "backgroundColor": "#0b0b0c",
+  "backgroundTextStyle": "dark"
 }

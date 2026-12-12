@@ -89,9 +89,15 @@ export interface MiniFileState {
   detail: string | null;
 }
 
+export type MiniTheme = "auto" | "dark" | "light";
+export type MiniHistoryFont = "s" | "m" | "l";
+
 export interface MiniPrefs {
   haptics: boolean;
   volume: number;
+  theme: MiniTheme;
+  scrollRail: boolean;
+  historyFont: MiniHistoryFont;
 }
 
 export interface MiniSnapshot {
@@ -100,6 +106,7 @@ export interface MiniSnapshot {
   error: string | null;
   warning: string | null;
   toast: string | null;
+  leaseBlocked: boolean;
   server: KnownServer | null;
   servers: KnownServer[];
   discovered: MiniDevice[];
@@ -137,6 +144,9 @@ interface ConnectTarget {
 interface StoredPrefs {
   haptics?: boolean;
   volume?: number;
+  theme?: MiniTheme;
+  scrollRail?: boolean;
+  historyFont?: MiniHistoryFont;
 }
 
 export class MiniSession {
@@ -153,6 +163,7 @@ export class MiniSession {
   private error: string | null = null;
   private warning: string | null = null;
   private toast: string | null = null;
+  private leaseBlocked = false;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private discovered: FoundServer[] = [];
@@ -179,6 +190,7 @@ export class MiniSession {
   private lastY = 0;
   private pressedKeys = new Map<string, Modifiers>();
   private pressedButtons = new Set<"left" | "right" | "middle">();
+  private dragLocked = false;
 
   private audioOn = false;
   private audioInterrupted = false;
@@ -234,6 +246,7 @@ export class MiniSession {
       error: this.error,
       warning: this.warning,
       toast: this.toast,
+      leaseBlocked: this.leaseBlocked,
       server: this.server,
       servers: this.servers,
       discovered: this.devices(),
@@ -360,6 +373,7 @@ export class MiniSession {
   disconnect(): void {
     this.deliberateClose = true;
     this.clearReconnect();
+    this.releaseInputs();
     this.audio.stop();
     this.audioOn = false;
     this.audioInterrupted = false;
@@ -431,6 +445,24 @@ export class MiniSession {
 
   setHaptics(value: boolean): void {
     this.prefs = { ...this.prefs, haptics: value };
+    this.savePrefs();
+    this.emit();
+  }
+
+  setTheme(value: MiniTheme): void {
+    this.prefs = { ...this.prefs, theme: value };
+    this.savePrefs();
+    this.emit();
+  }
+
+  setHistoryFont(value: MiniHistoryFont): void {
+    this.prefs = { ...this.prefs, historyFont: value };
+    this.savePrefs();
+    this.emit();
+  }
+
+  setScrollRail(value: boolean): void {
+    this.prefs = { ...this.prefs, scrollRail: value };
     this.savePrefs();
     this.emit();
   }
@@ -534,11 +566,43 @@ export class MiniSession {
   }
 
   takeControl(): void {
+    this.leaseBlocked = false;
+    this.warning = null;
     this.client?.takeControl();
+    this.emit();
   }
 
   releaseControl(): void {
     this.client?.releaseControl();
+  }
+
+  /** User-initiated reconnect from the error sheet. */
+  retry(): void {
+    if (this.phase !== "closed" && this.phase !== "idle") return;
+    void this.reconnectNow();
+  }
+
+  /** One-handed edge rail: positive dy scrolls up, like two-finger scroll. */
+  scrollBy(dy: number): void {
+    if (!this.client || this.phase !== "connected" || dy === 0) return;
+    this.client.scroll(dy, 0);
+    this.pointerEvents += 1;
+  }
+
+  /** Drag latch: holds the left button until toggled off. */
+  setDragLock(locked: boolean): void {
+    if (!this.client || this.phase !== "connected") return;
+    if (this.dragLocked === locked) return;
+    this.dragLocked = locked;
+    this.client.mouseButton("left", locked);
+    if (locked) this.pressedButtons.add("left");
+    else this.pressedButtons.delete("left");
+    this.vibrate(locked ? "medium" : "light");
+    this.pointerEvents += 1;
+  }
+
+  dragLockState(): boolean {
+    return this.dragLocked;
   }
 
   // ---------- files ----------
@@ -694,6 +758,7 @@ export class MiniSession {
     this.sas = null;
     this.error = null;
     this.warning = null;
+    this.leaseBlocked = false;
     this.emit();
 
     const client = new PalmpadClient();
@@ -712,6 +777,7 @@ export class MiniSession {
         else if (state === "connected") {
           this.phase = "connected";
           this.reconnectAttempt = 0;
+          this.leaseBlocked = false;
         } else if (state === "closed") {
           this.phase = "closed";
           this.audio.stop();
@@ -771,6 +837,7 @@ export class MiniSession {
       },
       onLease: (message) => {
         if (this.client !== client) return;
+        this.leaseBlocked = true;
         this.warning = message || "另一台设备正在控制电脑";
         this.emit();
       },
@@ -903,6 +970,8 @@ export class MiniSession {
     const client = this.client;
     if (!client || this.phase !== "connected") return;
     for (const event of events) {
+      // The drag latch owns the left button; taps must not click or release it.
+      if (this.dragLocked && (event.kind === "click" || event.kind === "button")) continue;
       switch (event.kind) {
         case "move": {
           const step = this.motion.step(event.dx, event.dy, speed);
@@ -955,6 +1024,7 @@ export class MiniSession {
   private releaseInputs(): void {
     const client = this.client;
     if (!client) return;
+    this.dragLocked = false;
     for (const button of this.pressedButtons) client.mouseButton(button, false);
     this.pressedButtons.clear();
     for (const [key, mods] of this.pressedKeys) client.key(key, mods, "up");
@@ -1058,7 +1128,15 @@ export class MiniSession {
   private loadPrefs(): MiniPrefs {
     try {
       const raw = this.storage.getItem(PREF_KEY);
-      if (!raw) return { haptics: true, volume: 0.8 };
+      if (!raw) {
+        return {
+          haptics: true,
+          volume: 0.8,
+          theme: "auto",
+          scrollRail: true,
+          historyFont: "m",
+        };
+      }
       const value = JSON.parse(raw) as StoredPrefs;
       return {
         haptics: typeof value.haptics === "boolean" ? value.haptics : true,
@@ -1066,9 +1144,18 @@ export class MiniSession {
           typeof value.volume === "number" && Number.isFinite(value.volume)
             ? Math.min(1, Math.max(0, value.volume))
             : 0.8,
+        theme:
+          value.theme === "dark" || value.theme === "light" || value.theme === "auto"
+            ? value.theme
+            : "auto",
+        scrollRail: typeof value.scrollRail === "boolean" ? value.scrollRail : true,
+        historyFont:
+          value.historyFont === "s" || value.historyFont === "l" || value.historyFont === "m"
+            ? value.historyFont
+            : "m",
       };
     } catch {
-      return { haptics: true, volume: 0.8 };
+      return { haptics: true, volume: 0.8, theme: "auto", scrollRail: true, historyFont: "m" };
     }
   }
 

@@ -1,13 +1,12 @@
 {
   "pages": [
-    "pages/home/index",
-    "pages/settings/index"
+    "pages/home/index"
   ],
   "window": {
     "navigationStyle": "custom",
     "navigationBarTextStyle": "white",
-    "navigationBarBackgroundColor": "#0b0d10",
-    "backgroundColor": "#0b0d10",
+    "navigationBarBackgroundColor": "#0b0b0c",
+    "backgroundColor": "#0b0b0c",
     "backgroundTextStyle": "dark"
   },
   "style": "v2",
