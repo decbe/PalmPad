@@ -14,8 +14,10 @@ single system-audio on/off button in the top bar; the touchpad is the whole
 screen, with laptop-like gestures and a small F-key/navigation keyboard drawer.
 Telemetry (latency, audio frames
 and bytes, underruns, input backend, event counters) is **never hidden**: it is
-an always-on, read-only, semi-transparent HUD whose position and opacity the PC
-chooses (`settings.json` → `hud`).
+an always-on, read-only, semi-transparent field panel in the touchpad's top-right
+corner (one right-aligned row per fact), or a top strip when the PC wants the
+full `PALMPAD_*` line; the PC chooses the form and the tint
+(`settings.json` → `hud`).
 
 What the phone does today:
 

@@ -26,6 +26,10 @@
   --pad-dot: #cbd3e0;
   --pad-glow: rgba(255, 255, 255, 0.72);
   --pad-inset: rgba(15, 23, 42, 0.045);
+  --hud-panel: rgba(255, 255, 255, 0.68);
+  --hud-panel-line: rgba(15, 23, 42, 0.09);
+  --hud-key: #6b7484;
+  --hud-val: #161b26;
   --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC",
     "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Mono", monospace;
@@ -60,6 +64,10 @@
     --pad-dot: #293245;
     --pad-glow: rgba(34, 211, 238, 0.055);
     --pad-inset: rgba(0, 0, 0, 0.28);
+    --hud-panel: rgba(18, 23, 33, 0.62);
+    --hud-panel-line: rgba(255, 255, 255, 0.09);
+    --hud-key: #94a0b3;
+    --hud-val: #eef2f8;
   }
 }
 
@@ -91,6 +99,10 @@
   --pad-dot: #293245;
   --pad-glow: rgba(34, 211, 238, 0.055);
   --pad-inset: rgba(0, 0, 0, 0.28);
+  --hud-panel: rgba(18, 23, 33, 0.62);
+  --hud-panel-line: rgba(255, 255, 255, 0.09);
+  --hud-key: #94a0b3;
+  --hud-val: #eef2f8;
 }
 
 :root[data-theme="light"] {
@@ -141,7 +153,7 @@ button {
   padding-top: calc(env(safe-area-inset-top, 0px) + 34px);
 }
 
-/* ---------- HUD（由 PC 控制 watermark / strip 与透明度） ---------- */
+/* ---------- HUD（由 PC 控制 右上角面板 / 顶部细条 与底色浓度） ---------- */
 
 .hud {
   position: absolute;
@@ -157,26 +169,6 @@ button {
 }
 
 .hud p { margin: 0; }
-
-.hud.watermark {
-  top: 0;
-  bottom: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 0 26px;
-}
-
-.hud.watermark .hud-main {
-  font-family: var(--mono);
-  font-size: clamp(15px, 4vw, 20px);
-  font-weight: 600;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-
-.hud.watermark .hud-vars { display: none; }
 
 .hud.strip {
   top: 0;
@@ -429,7 +421,6 @@ button {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
 
 .dock {
@@ -465,9 +456,9 @@ button {
 
 .pad-tip {
   position: absolute;
-  top: 14px;
+  bottom: 12px;
   left: 16px;
-  right: 84px;
+  right: 124px;
   z-index: 2;
   color: var(--muted);
   font-size: 12px;
@@ -483,24 +474,69 @@ button {
 }
 .pad.touched .pad-tip { opacity: 0; }
 
-.pad-hud {
+/* 画布右上角常驻状态面板：每行一个字段，数值右对齐（玻璃底色浓度由 PC 控制） */
+
+.hud-panel {
   position: absolute;
-  top: 14px;
-  right: 26px;
+  top: 12px;
+  right: 12px;
   z-index: 2;
-  display: flex;
+  padding: 8px 10px 9px;
+  border-radius: 11px;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  color: var(--hud-val);
+}
+.pad.has-rail .hud-panel { right: 32px; }
+
+.hud-panel::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: -1;
+  border-radius: inherit;
+  border: 1px solid var(--hud-panel-line);
+  background: var(--hud-panel);
+  /* A floor keeps the glass card visible at the PC's lowest setting (10%). */
+  opacity: calc(var(--hud-opacity, 0.22) + 0.3);
+}
+
+.hud-panel dl {
+  margin: 0;
+  display: grid;
+  row-gap: 2px;
+}
+
+.hud-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: baseline;
-  gap: 4px;
-  color: var(--muted);
+  column-gap: 10px;
+}
+
+.hud-field dt {
+  color: var(--hud-key);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.hud-field dd {
+  margin: 0;
   font-family: var(--mono);
   font-size: 11px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  visibility: hidden;
-  opacity: 0;
-  transition: opacity 0.16s;
-  pointer-events: none;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.pad-hud.live { visibility: visible; opacity: 1; }
 
 .finger {
   position: absolute;
@@ -615,31 +651,6 @@ button {
 }
 .pad-key svg { display: block; }
 .pad-key:active { transform: scale(0.93); background: var(--surface-2); }
-
-/* 实体左/中/右键栏 */
-.mouse-bar {
-  flex: 0 0 auto;
-  display: grid;
-  grid-template-columns: 1fr 64px 1fr;
-  gap: 6px;
-}
-.mouse-btn {
-  height: 34px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink-2);
-  font-size: 12px;
-  font-weight: 600;
-  transition: background-color 0.1s, transform 0.06s, border-color 0.1s;
-}
-.mouse-btn:active,
-.mouse-btn.held {
-  transform: scale(0.98);
-  background: var(--accent-soft);
-  border-color: var(--accent-strong);
-  color: var(--accent-strong);
-}
 
 /* ---------- 文字输入条 ---------- */
 
@@ -1267,7 +1278,6 @@ button {
 .no-flex-gap .apps > .app-chip + .app-chip { margin-left: 7px; }
 .no-flex-gap .app-chip > * + * { margin-left: 6px; }
 .no-flex-gap .notice-bar > * + * { margin-left: 8px; }
-.no-flex-gap .pad-area > * + * { margin-top: 6px; }
 .no-flex-gap .dock > * + * { margin-top: 7px; }
 .no-flex-gap .pad-keys > * + * { margin-left: 6px; }
 .no-flex-gap .composer > * + * { margin-left: 7px; }
@@ -1293,6 +1303,17 @@ button {
 
   .pad { min-height: 0; }
   .pad-tip { display: none; }
+
+  /* 横屏画布更矮：面板压成两列，保持右上角常驻而不挡手势。 */
+  .hud-panel { top: 8px; right: 8px; padding: 6px 9px 7px; }
+  .pad.has-rail .hud-panel { right: 26px; }
+  .hud-panel dl {
+    grid-template-columns: auto auto;
+    column-gap: 16px;
+    row-gap: 1px;
+  }
+  .hud-field dt { font-size: 9.5px; }
+  .hud-field dd { font-size: 10px; }
 
   .setup { padding: 8px 16px 12px; }
   .setup-card { max-width: 520px; padding: 14px 16px; }

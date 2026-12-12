@@ -51,10 +51,12 @@
   } from "./lib/connection";
   import {
     DEFAULT_HUD,
+    formatFields,
     formatMain,
     formatVars,
     sanitizeHud,
     type HudConfig,
+    type TelemetrySnapshot,
   } from "./lib/telemetry";
 
   type Phase = "idle" | "connecting" | "pairing" | "connected" | "closed";
@@ -63,7 +65,6 @@
   interface LocalPrefs {
     theme: ThemeMode;
     scrollRail: boolean;
-    mouseButtons: boolean;
     haptics: boolean;
   }
 
@@ -77,7 +78,6 @@
   const DEFAULT_PREFS: LocalPrefs = {
     theme: "auto",
     scrollRail: true,
-    mouseButtons: false,
     haptics: true,
   };
 
@@ -134,10 +134,6 @@
   let railLastY = 0;
   let railCarry = 0;
   let railActive = $state(false);
-
-  // Physical mouse button bar hold state
-  let heldLeft = $state(false);
-  let heldRight = $state(false);
 
   let keyboardOpen = $state(true);
   let keyboardPage = $state<KeyboardPage>("nav");
@@ -229,9 +225,11 @@
     return rankTargets([...live, ...history], knownServers, pageHost);
   });
 
-  const hudMain = $derived.by(() => {
+  // One snapshot feeds both HUD forms. `hudTick` nudges it while the audio
+  // counters mutate inside the non-reactive AudioStream instance.
+  const telemetry = $derived.by((): TelemetrySnapshot => {
     hudTick;
-    return formatMain({
+    return {
       connected,
       latencyMs: latency,
       audioFrames: audioStream?.frameCount ?? 0,
@@ -247,29 +245,13 @@
       commits: counters.commits,
       host: serverHost,
       paired,
-    });
+      pointerSpeed: padSpeed,
+    };
   });
 
-  const hudVars = $derived.by(() => {
-    hudTick;
-    return formatVars({
-      connected,
-      latencyMs: latency,
-      audioFrames: audioStream?.frameCount ?? 0,
-      audioBytes: audioStream?.byteCount ?? 0,
-      audioUnderruns: audioStream?.underrunCount ?? 0,
-      audioCoverage: audioStream?.coverage ?? null,
-      autoSend,
-      inputBackend,
-      inputDetail,
-      audioBackend,
-      pointerEvents: counters.pointer,
-      keyEvents: counters.key,
-      commits: counters.commits,
-      host: serverHost,
-      paired,
-    });
-  });
+  const hudMain = $derived(formatMain(telemetry));
+  const hudVars = $derived(formatVars(telemetry));
+  const hudFields = $derived(formatFields(telemetry));
 
   function loadPrefs(): LocalPrefs {
     try {
@@ -282,7 +264,6 @@
             ? parsed.theme
             : "auto",
         scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
-        mouseButtons: typeof parsed.mouseButtons === "boolean" ? parsed.mouseButtons : false,
         haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
       };
     } catch {
@@ -1152,29 +1133,6 @@
     railActive = false;
   }
 
-  /* ---------- 实体左右键 ---------- */
-
-  function mouseBtnDown(button: "left" | "right", event: PointerEvent): void {
-    if (!connected) return;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    if (button === "left") heldLeft = true;
-    else heldRight = true;
-    haptic(8);
-    counters.pointer += 1;
-    client?.mouseButton(button, true);
-  }
-
-  function mouseBtnUp(button: "left" | "right", event: PointerEvent): void {
-    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
-    if (button === "left" && heldLeft) {
-      heldLeft = false;
-      client?.mouseButton("left", false);
-    } else if (button === "right" && heldRight) {
-      heldRight = false;
-      client?.mouseButton("right", false);
-    }
-  }
-
   function press(key: string): void {
     haptic(6);
     counters.key += 1;
@@ -1500,15 +1458,17 @@
             </div>
 
             {#if hud.mode === "watermark"}
-              <div class="hud watermark" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
-                <p class="hud-main">{hudMain}</p>
-                <p class="hud-vars">{hudVars}</p>
+              <div class="hud-panel" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+                <dl>
+                  {#each hudFields as field (field.label)}
+                    <div class="hud-field">
+                      <dt>{field.label}</dt>
+                      <dd>{field.value}</dd>
+                    </div>
+                  {/each}
+                </dl>
               </div>
             {/if}
-
-            <div class="pad-hud" class:live={padSpeed > 0}>
-              {Math.round(padSpeed)}<em> px/s</em>
-            </div>
 
             {#each ripples as ripple (ripple.id)}
               <div
@@ -1564,43 +1524,6 @@
               </button>
             </div>
           </div>
-
-          {#if prefs.mouseButtons}
-            <div class="mouse-bar" role="group" aria-label="鼠标实体按键">
-              <button
-                type="button"
-                class="mouse-btn"
-                class:held={heldLeft}
-                onpointerdown={(e) => mouseBtnDown("left", e)}
-                onpointerup={(e) => mouseBtnUp("left", e)}
-                onpointercancel={(e) => mouseBtnUp("left", e)}
-              >
-                左键（可按住拖拽）
-              </button>
-              <button
-                type="button"
-                class="mouse-btn mid"
-                onclick={() => {
-                  haptic(8);
-                  counters.pointer += 1;
-                  client?.click("middle");
-                  feedback("中键");
-                }}
-              >
-                中键
-              </button>
-              <button
-                type="button"
-                class="mouse-btn"
-                class:held={heldRight}
-                onpointerdown={(e) => mouseBtnDown("right", e)}
-                onpointerup={(e) => mouseBtnUp("right", e)}
-                onpointercancel={(e) => mouseBtnUp("right", e)}
-              >
-                右键
-              </button>
-            </div>
-          {/if}
         </div>
 
         <div class="dock">
@@ -1794,18 +1717,6 @@
                 type="checkbox"
                 checked={prefs.scrollRail}
                 onchange={(e) => savePrefs({ ...prefs, scrollRail: e.currentTarget.checked })}
-              />
-            </label>
-
-            <label class="pref-switch">
-              <div>
-                <strong>实体鼠标左/右键栏</strong>
-                <span>在触控板下方显示独立左右中键（方便拖拽）</span>
-              </div>
-              <input
-                type="checkbox"
-                checked={prefs.mouseButtons}
-                onchange={(e) => savePrefs({ ...prefs, mouseButtons: e.currentTarget.checked })}
               />
             </label>
 

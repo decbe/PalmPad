@@ -789,7 +789,7 @@ input[type="range"] {
 }
 .mini-vars { color: var(--muted); font-size: 7.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-phone.is-strip .mini-strip { display: flex; }
-.mini-phone.is-strip .mini-watermark { display: none; }
+.mini-phone.is-strip .mini-board { display: none; }
 
 .mini-bar { display: flex; align-items: center; gap: 5px; font-size: 10px; padding: 0 2px; }
 .mini-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
@@ -803,13 +803,35 @@ input[type="range"] {
   place-items: center;
   padding: 8px;
 }
-.mini-watermark {
+.mini-board {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+  padding: 4px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
   font-family: var(--mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  text-align: center;
-  color: var(--text);
+  font-size: 7px;
+  line-height: 1.2;
   opacity: var(--preview-opacity, 0.22);
+}
+.mini-board span {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+}
+.mini-board i {
+  font-style: normal;
+  color: var(--muted);
+}
+.mini-board b {
+  font-weight: 600;
+  color: var(--text);
 }
 .mini-composer {
   height: 18px;

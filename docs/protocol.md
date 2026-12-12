@@ -127,7 +127,9 @@ Scope edits on the PC take effect on the next frame, without a reconnect.
 The phone then subscribes to the read-only HUD facts with
 `config {key: "telemetry", value: "on"}`. The PC answers with three configs:
 `input {backend, detail?}`, `audio` (capture backend name, when configured) and
-`hud {mode: "watermark"|"strip", opacity: 0.1–0.6}`. The same keys are pushed
+`hud {mode: "watermark"|"strip", opacity: 0.1–0.6}`. `watermark` draws the
+field panel in the touchpad's top-right corner; `strip` is the top bar with the
+full `PALMPAD_*` line, and `opacity` is the panel tint. The same keys are pushed
 again when the PC user changes them. A `config {key: "pointer"}` carries
 `{sensitivity, acceleration, inertia, gestures}` so the phone can apply the
 touchpad feel without a settings screen of its own.

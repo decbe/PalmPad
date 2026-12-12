@@ -340,16 +340,16 @@
                       <label class="setting">
                         <span class="setting-label">HUD 显示形态</span>
                         <select id="hud-mode">
-                          <option value="watermark">全屏淡字水印（触控区居中）</option>
+                          <option value="watermark">右上角状态面板（触控区常驻）</option>
                           <option value="strip">顶部细条（含完整遥测变量）</option>
                         </select>
                         <span class="setting-hint">常驻在手机触控板上，完全只读且不拦截手指触控。</span>
                       </label>
 
                       <label class="setting">
-                        <span class="setting-label">HUD 透明度 <output id="hud-opacity-value">22%</output></span>
+                        <span class="setting-label">面板底色浓度 <output id="hud-opacity-value">22%</output></span>
                         <input id="hud-opacity" type="range" min="10" max="60" step="1" value="22" />
-                        <span class="setting-hint">范围 10% – 60%，水印模式建议 18%–28% 兼顾可读与清透。</span>
+                        <span class="setting-hint">范围 10% – 60%；只影响半透明底色，文字始终保持清晰。</span>
                       </label>
                     </div>
 
@@ -364,7 +364,12 @@
                           <b>PalmPad</b>
                         </div>
                         <div class="mini-pad">
-                          <div class="mini-watermark" id="hud-preview-watermark">已连接 · 12ms · 指针 320</div>
+                          <div class="mini-board" id="hud-preview-watermark">
+                            <span><i>连接</i><b>已连接</b></span>
+                            <span><i>延迟</i><b>12 ms</b></span>
+                            <span><i>输入</i><b>uinput</b></span>
+                            <span><i>指针</i><b>320</b></span>
+                          </div>
                         </div>
                         <div class="mini-composer"></div>
                       </div>
