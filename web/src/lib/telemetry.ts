@@ -9,7 +9,7 @@
  * rules are unit-testable.
  */
 
-export type HudMode = "watermark" | "strip";
+export type HudMode = "off" | "watermark" | "strip";
 
 export interface HudConfig {
   mode: HudMode;
@@ -17,12 +17,17 @@ export interface HudConfig {
   opacity: number;
 }
 
+// The panel is the default: it sits in the pad's top-right corner, out of the
+// way of the gestures. The PC can still switch to the strip or turn it off.
 export const DEFAULT_HUD: HudConfig = { mode: "watermark", opacity: 0.22 };
 
 export function sanitizeHud(value: unknown): HudConfig {
   const record =
     value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const mode: HudMode = record.mode === "strip" ? "strip" : "watermark";
+  const mode: HudMode =
+    record.mode === "off" || record.mode === "strip" || record.mode === "watermark"
+      ? record.mode
+      : DEFAULT_HUD.mode;
   const raw = Number(record.opacity);
   const opacity = Number.isFinite(raw)
     ? Math.min(0.6, Math.max(0.1, raw))
@@ -128,7 +133,6 @@ export function formatFields(s: TelemetrySnapshot): HudField[] {
       value: `${Math.max(0, Math.round(s.latencyMs))} ms`,
     });
   }
-  if (s.inputBackend) fields.push({ label: "输入", value: s.inputBackend });
   if (s.audioFrames > 0) {
     fields.push({
       label: "音频",
@@ -145,9 +149,7 @@ export function formatFields(s: TelemetrySnapshot): HudField[] {
     }
   }
   fields.push({ label: "发送", value: s.autoSend ? "自动" : "手动" });
-  fields.push({ label: "上屏", value: String(s.commits) });
   fields.push({ label: "指针", value: String(s.pointerEvents) });
-  fields.push({ label: "按键", value: String(s.keyEvents) });
   fields.push({
     label: "速度",
     value: `${Math.max(0, Math.round(s.pointerSpeed))} px/s`,

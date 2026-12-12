@@ -3,6 +3,7 @@ const listen = window.__TAURI__.event.listen;
 
 const SCOPES = [
   ["text", "文本"],
+  ["fields", "输入框识别"],
   ["pointer", "指针/键盘"],
   ["files", "文件"],
   ["audio", "音频"],
@@ -423,6 +424,7 @@ function renderHudPreview() {
   $("hud-opacity-value").textContent = `${$("hud-opacity").value}%`;
   const phone = $("hud-preview-phone");
   phone.classList.toggle("is-strip", mode === "strip");
+  phone.classList.toggle("is-off", mode === "off");
   phone.style.setProperty("--preview-opacity", String(opacity));
   $("hud-preview-strip").style.opacity = String(Math.min(1, opacity + 0.55));
 }
@@ -786,6 +788,77 @@ async function rotateAudit() {
   }
 }
 
+/* ---------- 发送历史 ---------- */
+
+function historyTime(ms) {
+  const date = new Date(ms);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+async function refreshHistory() {
+  try {
+    const state = await invoke("history_state", { limit: 20 });
+    $("history-limit").value = String(state.limit);
+    const box = $("history-entries");
+    box.replaceChildren();
+    if (!state.enabled) {
+      const note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = "发送历史已关闭：手机发出的文字不会保存在电脑上。";
+      box.append(note);
+      return;
+    }
+    if (!state.entries.length) {
+      const note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = "还没有记录。";
+      box.append(note);
+      return;
+    }
+    for (const entry of state.entries) {
+      const row = document.createElement("div");
+      row.className = "history-entry";
+      const meta = document.createElement("p");
+      meta.className = "history-entry-meta";
+      meta.textContent = `${entry.app || "未知应用"} · ${entry.device || "手机"} · ${historyTime(entry.at)}`;
+      const body = document.createElement("p");
+      body.className = "history-entry-text";
+      body.textContent = entry.text;
+      row.append(meta, body);
+      box.append(row);
+    }
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function clearHistory() {
+  const confirmed = window.confirm("清空电脑上保存的全部发送历史？此操作不可撤销。");
+  if (!confirmed) return;
+  try {
+    await invoke("clear_history");
+    $("history-note").textContent = "已清空全部发送历史。";
+    showError("");
+    await refreshHistory();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function setHistoryLimit() {
+  const limit = Number($("history-limit").value);
+  try {
+    await invoke("set_history_limit", { limit });
+    $("history-note").textContent =
+      limit === 0 ? "已关闭发送历史，现有记录已清空。" : `保留最近 ${limit} 条发送记录。`;
+    showError("");
+    await refreshHistory();
+  } catch (error) {
+    showError(error);
+  }
+}
+
 /* ---------- 模态弹窗 ---------- */
 
 function showPending(request) {
@@ -881,6 +954,9 @@ $("apps-filter").addEventListener("input", renderApps);
 $("refresh-audit").addEventListener("click", refreshAudit);
 $("export-audit").addEventListener("click", exportAudit);
 $("rotate-audit").addEventListener("click", rotateAudit);
+$("refresh-history").addEventListener("click", refreshHistory);
+$("clear-history").addEventListener("click", clearHistory);
+$("history-limit").addEventListener("change", setHistoryLimit);
 
 listen("pairing-request", (event) => showPending(event.payload));
 
@@ -889,6 +965,7 @@ refreshDevices();
 void initSettings();
 refreshApps();
 refreshAudit();
+refreshHistory();
 refreshInputStats();
 setInterval(refreshDevices, 4000);
 setInterval(refreshInputStats, 4000);

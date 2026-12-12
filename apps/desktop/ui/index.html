@@ -11,18 +11,12 @@
       <aside class="sidebar" aria-label="主导航">
         <div class="brand">
           <svg class="brand-logo" viewBox="0 0 1024 1024" aria-hidden="true">
-            <defs>
-              <linearGradient id="pp-brand-grad" x1="160" y1="112" x2="864" y2="832" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#22D3EE" />
-                <stop offset="1" stop-color="#5B6CFF" />
-              </linearGradient>
-            </defs>
-            <rect width="1024" height="1024" rx="224" fill="#0B1220" />
-            <rect x="192" y="144" width="640" height="480" rx="112" fill="none" stroke="url(#pp-brand-grad)" stroke-width="64" />
-            <circle cx="512" cy="384" r="92" fill="#E6FFFA" />
-            <rect x="352" y="728" width="64" height="104" rx="32" fill="#22D3EE" />
-            <rect x="480" y="664" width="64" height="168" rx="32" fill="url(#pp-brand-grad)" />
-            <rect x="608" y="728" width="64" height="104" rx="32" fill="#5B6CFF" />
+            <rect class="tile" width="1024" height="1024" rx="224" />
+            <rect class="outline" x="192" y="144" width="640" height="480" rx="112" fill="none" stroke-width="64" />
+            <circle class="eye" cx="512" cy="384" r="92" />
+            <rect class="bar" x="352" y="728" width="64" height="104" rx="32" />
+            <rect class="bar-accent" x="480" y="664" width="64" height="168" rx="32" />
+            <rect class="bar" x="608" y="728" width="64" height="104" rx="32" />
           </svg>
           <div class="brand-copy">
             <strong>PalmPad</strong>
@@ -340,16 +334,17 @@
                       <label class="setting">
                         <span class="setting-label">HUD 显示形态</span>
                         <select id="hud-mode">
+                          <option value="off">不显示（隐藏全部遥测）</option>
                           <option value="watermark">右上角状态面板（触控区常驻）</option>
                           <option value="strip">顶部细条（含完整遥测变量）</option>
                         </select>
-                        <span class="setting-hint">常驻在手机触控板上，完全只读且不拦截手指触控。</span>
+                        <span class="setting-hint">面板与细条完全只读，不拦截手指触控。</span>
                       </label>
 
                       <label class="setting">
-                        <span class="setting-label">面板底色浓度 <output id="hud-opacity-value">22%</output></span>
+                        <span class="setting-label">HUD 透明度 <output id="hud-opacity-value">22%</output></span>
                         <input id="hud-opacity" type="range" min="10" max="60" step="1" value="22" />
-                        <span class="setting-hint">范围 10% – 60%；只影响半透明底色，文字始终保持清晰。</span>
+                        <span class="setting-hint">范围 10% – 60%，只影响文字透明度；面板建议 40%–60%。</span>
                       </label>
                     </div>
 
@@ -367,8 +362,8 @@
                           <div class="mini-board" id="hud-preview-watermark">
                             <span><i>连接</i><b>已连接</b></span>
                             <span><i>延迟</i><b>12 ms</b></span>
-                            <span><i>输入</i><b>uinput</b></span>
-                            <span><i>指针</i><b>320</b></span>
+                            <span><i>音频</i><b>1200 帧</b></span>
+                            <span><i>速度</i><b>0 px/s</b></span>
                           </div>
                         </div>
                         <div class="mini-composer"></div>
@@ -442,6 +437,37 @@
                     <span class="diag-val mono" id="paths">正在读取…</span>
                   </div>
                 </div>
+              </div>
+
+              <div class="card history-card">
+                <div class="card-head">
+                  <div>
+                    <h2>发送历史</h2>
+                    <p class="card-sub">
+                      手机上屏的原文按当时的前台应用记录在这里；只有拥有文本权限的手机能读取，审计日志仍不含原文
+                    </p>
+                  </div>
+                  <button type="button" id="refresh-history" class="ghost">刷新</button>
+                </div>
+                <div class="actions history-actions">
+                  <label class="history-limit">
+                    <span>保留条数</span>
+                    <select id="history-limit">
+                      <option value="0">关闭（不记录）</option>
+                      <option value="20">20</option>
+                      <option value="50">50</option>
+                      <option value="100">100</option>
+                      <option value="200">200</option>
+                      <option value="500">500</option>
+                      <option value="1000">1000</option>
+                    </select>
+                  </label>
+                  <button type="button" id="clear-history" class="ghost">清空全部</button>
+                </div>
+                <div class="history-entries" id="history-entries">
+                  <p class="muted">正在读取…</p>
+                </div>
+                <p class="muted audit-note" id="history-note"></p>
               </div>
 
               <div class="card audit-card">

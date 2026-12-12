@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { TouchpadTracker, type TouchpadEvent } from "../src/lib/touchpad";
 import {
-  FUNCTION_ROWS,
-  NAV_ROWS,
+  ACTION_KEYS,
+  COMBOS,
+  EDGE_KEYS,
+  MOD_KEYS,
   PROTOCOL_KEYS,
   isModifier,
   keyLabel,
-  nextPage,
-  pageLabel,
-  rowsFor,
 } from "../src/lib/keyboard";
 
 describe("touchpad gestures", () => {
@@ -143,22 +142,32 @@ describe("touchpad gestures", () => {
 });
 
 describe("on-screen keyboard", () => {
-  const allKeys = [...FUNCTION_ROWS, ...NAV_ROWS].flat();
+  const allKeys = [
+    ...MOD_KEYS.map((mod) => mod.key),
+    ...EDGE_KEYS,
+    ...ACTION_KEYS,
+    ...COMBOS.map((combo) => combo.key),
+  ];
 
   it("only uses protocol key names and never repeats a key", () => {
     expect(new Set(allKeys).size).toBe(allKeys.length);
-    for (const key of allKeys) {
+    // Modifiers are latches carried in `mods`, not injectable key names.
+    for (const key of [...EDGE_KEYS, ...ACTION_KEYS, ...COMBOS.map((combo) => combo.key)]) {
       expect(PROTOCOL_KEYS.has(key), `${key} is not a protocol key`).toBe(true);
     }
   });
 
-  it("toggles between the function and navigation pages", () => {
-    expect(rowsFor("fn")).toBe(FUNCTION_ROWS);
-    expect(rowsFor("nav")).toBe(NAV_ROWS);
-    expect(nextPage("fn")).toBe("nav");
-    expect(nextPage("nav")).toBe("fn");
-    expect(pageLabel("fn")).toBe("F1–F12");
-    expect(pageLabel("nav")).toBe("导航键");
+  it("fits the whole keyboard in 17 keys", () => {
+    expect(allKeys).toHaveLength(17);
+    // Function keys and the navigation cluster are gone on purpose: the PC's
+    // own keyboard still has them.
+    expect(allKeys).not.toContain("f1");
+    expect(allKeys).not.toContain("pagedown");
+  });
+
+  it("offers only the five shortcuts a phone IME cannot produce", () => {
+    expect(COMBOS.map((combo) => combo.key)).toEqual(["c", "v", "x", "z", "a"]);
+    expect(COMBOS.every((combo) => combo.ctrl === true)).toBe(true);
   });
 
   it("labels shifted digits and letters", () => {

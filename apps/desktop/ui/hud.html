@@ -13,8 +13,9 @@
         padding: 0;
         overflow: hidden;
         background: transparent;
-        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC",
-          "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+          "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", system-ui,
+          sans-serif;
         color: #f4f6fa;
         -webkit-font-smoothing: antialiased;
         user-select: none;
@@ -33,30 +34,18 @@
         min-width: 180px;
         max-width: 88vw;
         margin: 0 0 18px;
-        padding: 11px 18px 13px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 16px;
-        background: rgba(12, 16, 26, 0.86);
-        box-shadow: 0 14px 38px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.1);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
+        padding: 12px 20px 14px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 18px;
+        background: rgba(20, 20, 22, 0.8);
+        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+        backdrop-filter: blur(20px);
+        -webkit-backdrop-filter: blur(20px);
         opacity: 0;
         transform: translateY(10px) scale(0.98);
-        transition: opacity 0.15s ease, transform 0.15s cubic-bezier(0.2, 0.8, 0.2, 1);
+        transition: opacity 0.15s ease, transform 0.15s cubic-bezier(0.32, 0.72, 0, 1);
         pointer-events: none;
         overflow: hidden;
-      }
-
-      #hud::before {
-        content: "";
-        position: absolute;
-        left: 16px;
-        right: 16px;
-        top: 0;
-        height: 2px;
-        border-radius: 999px;
-        background: linear-gradient(90deg, #22d3ee, #5b6cff);
-        opacity: 0.9;
       }
 
       #hud.show {
@@ -71,7 +60,7 @@
         transform: none;
         pointer-events: auto;
         cursor: grab;
-        outline: 2px dashed rgba(34, 211, 238, 0.6);
+        outline: 2px dashed rgba(255, 159, 10, 0.65);
         outline-offset: 4px;
       }
 
@@ -84,10 +73,10 @@
         align-items: center;
         justify-content: center;
         gap: 6px;
-        margin-bottom: 4px;
-        color: #9ba6b8;
+        margin-bottom: 5px;
+        color: #9a9aa0;
         font-size: 11px;
-        font-weight: 600;
+        font-weight: 500;
         letter-spacing: 0.04em;
       }
 
@@ -95,16 +84,17 @@
         width: 6px;
         height: 6px;
         border-radius: 50%;
-        background: #22d3ee;
-        box-shadow: 0 0 8px rgba(34, 211, 238, 0.7);
+        background: #ff9f0a;
+        box-shadow: 0 0 0 3px rgba(255, 159, 10, 0.18);
       }
 
       #text {
         max-height: 5.6em;
         overflow: hidden;
         font-size: 19px;
-        font-weight: 500;
+        font-weight: 400;
         line-height: 1.45;
+        color: #f5f5f7;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
         word-break: normal;
@@ -129,6 +119,11 @@
       let hideTimer = null;
       let moving = false;
       let current = "";
+      let meta = "";
+
+      function renderLabel() {
+        label.textContent = moving ? MOVE_LABEL : (meta || LABEL);
+      }
 
       function render(startTimer) {
         const body = String(current ?? "");
@@ -151,10 +146,15 @@
         render(true);
       };
 
+      window.__setHudMeta = (value) => {
+        meta = String(value ?? "");
+        renderLabel();
+      };
+
       window.__setHudMoving = (on) => {
         moving = Boolean(on);
         document.body.classList.toggle("moving", moving);
-        label.textContent = moving ? MOVE_LABEL : LABEL;
+        renderLabel();
         hud.setAttribute("aria-hidden", moving ? "false" : "true");
         render(false);
       };

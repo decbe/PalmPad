@@ -91,6 +91,15 @@ pub struct TextPreview {
     pub id: String,
     pub text: String,
     pub seq: u32,
+    /// Server-issued live session this preview belongs to. Absent for clients
+    /// that only update the HUD.
+    #[serde(default)]
+    #[ts(optional)]
+    pub live_id: Option<String>,
+    /// True while the phone IME is composing. The host keeps the text but
+    /// must not write it into the target field yet.
+    #[serde(default)]
+    pub composing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -98,11 +107,154 @@ pub struct TextCommit {
     pub id: String,
     pub text: String,
     pub auto_send: bool,
+    /// Live session being finalized, when the phone bound a field.
+    #[serde(default)]
+    #[ts(optional)]
+    pub live_id: Option<String>,
+    /// Explicit user choice to overwrite a paused target with the phone text.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct TextCancel {
     pub id: String,
+    /// Live session to end.
+    #[serde(default)]
+    #[ts(optional)]
+    pub live_id: Option<String>,
+    /// Restore the field to its bind-time value instead of keeping it.
+    #[serde(default)]
+    pub restore: bool,
+}
+
+/// Phone asks to bind a live text target. `field` comes from a recent
+/// `text_field_list_result`; `None` means "whatever has focus now".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextBind {
+    pub request: String,
+    pub draft: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub field: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTargetStatus {
+    Bound,
+    NeedsFocus,
+    Unsupported,
+    Busy,
+    Failed,
+}
+
+/// Everything the phone needs to describe and seed a bound field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextTargetInfo {
+    pub app: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub role: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub label: Option<String>,
+    /// Current field value, capped by the host. Password fields omit it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub value: Option<String>,
+    pub secure: bool,
+    /// Live mirroring is safe (readable, caret at end, no selection).
+    pub live: bool,
+    pub readable: bool,
+    pub caret_at_end: bool,
+    pub has_selection: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextTarget {
+    pub request: String,
+    pub draft: String,
+    pub status: TextTargetStatus,
+    #[serde(default)]
+    #[ts(optional)]
+    pub live_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub target: Option<TextTargetInfo>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextFieldListRequest {
+    pub request: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextFieldInfo {
+    /// Opaque server-issued handle; valid for a short time.
+    pub id: String,
+    pub role: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub label: Option<String>,
+    /// Short value snippet for identification. Password fields omit it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub value: Option<String>,
+    pub focused: bool,
+    pub secure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextFieldListResult {
+    pub request: String,
+    pub app: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    pub fields: Vec<TextFieldInfo>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSyncState {
+    Syncing,
+    PausedFocus,
+    PausedCaret,
+    PausedConflict,
+    PausedUnsupported,
+    TargetLost,
+    Ended,
+}
+
+/// Pushed by the host when a live session's health changes. Sent only on
+/// transitions, not for every preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextSync {
+    pub live_id: String,
+    pub state: TextSyncState,
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<String>,
+}
+
+/// The computer edited the bound field and the phone is idle; the phone may
+/// adopt this value into its draft.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TextTargetValue {
+    pub live_id: String,
+    pub text: String,
+    /// Unix milliseconds.
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -118,6 +270,50 @@ pub struct TextResult {
     pub id: String,
     pub status: TextStatus,
     pub detail: Option<String>,
+    /// Foreground app the host saw when the text was inserted, when it could
+    /// name one. Empty or absent means "unknown".
+    #[serde(default)]
+    #[ts(optional)]
+    pub app: Option<String>,
+    /// Row id of the history entry this commit created, if history is on.
+    #[serde(default)]
+    #[ts(optional)]
+    pub entry_id: Option<i64>,
+    /// Unix milliseconds of that history entry.
+    #[serde(default)]
+    #[ts(optional)]
+    pub at: Option<u64>,
+}
+
+/// One sent-text entry from the host's `history.db`.
+///
+/// This carries the committed text itself: the host stores it so the phone can
+/// read it back, which is the one place where content is persisted on purpose.
+/// Access is gated by the `text` scope and the list is bounded by
+/// `settings.history_limit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HistoryEntry {
+    pub id: i64,
+    /// Foreground app name at commit time; empty when unknown (Wayland, a
+    /// headless host, or a platform that refused to answer).
+    pub app: String,
+    /// Focused window title, when the platform exposes it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    pub text: String,
+    pub status: TextStatus,
+    /// Unix milliseconds.
+    pub at: u64,
+    /// Phone that sent it (paired device name), for the desktop console.
+    #[serde(default)]
+    #[ts(optional)]
+    pub device: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct HistoryList {
+    pub entries: Vec<HistoryEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -501,6 +697,13 @@ pub enum ControlMessage {
     TextCommit(TextCommit),
     TextCancel(TextCancel),
     TextResult(TextResult),
+    TextBind(TextBind),
+    TextTarget(TextTarget),
+    TextFieldList(TextFieldListRequest),
+    TextFieldListResult(TextFieldListResult),
+    TextSync(TextSync),
+    TextTargetValue(TextTargetValue),
+    HistoryList(HistoryList),
     Key(KeyEvent),
     Mouse(MouseEvent),
     FileOffer(FileOffer),

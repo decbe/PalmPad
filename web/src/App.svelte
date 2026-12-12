@@ -1,19 +1,39 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { AudioStream } from "./lib/audio";
-  import { PalmpadClient, type AppShortcut, type ConnectOptions } from "./lib/client";
-  import { mediaUrl } from "./lib/media";
   import {
-    ARROW_KEYS,
-    COMBOS,
-    NAV_KEYS,
-    keyLabel,
-    nextPage,
-    pageLabel,
-    rowsFor,
-    type ComboKey,
-    type KeyboardPage,
-  } from "./lib/keyboard";
+    PalmpadClient,
+    type AppShortcut,
+    type ConnectOptions,
+    type TextFieldList,
+    type TextSyncEvent,
+    type TextSyncState,
+    type TextTargetInfo,
+    type TextTargetResult,
+    type TextTargetValue,
+  } from "./lib/client";
+  import {
+    canAdoptRemote,
+    canOverwrite,
+    seedChoice,
+    targetLabel,
+    targetPhase,
+    targetStatus,
+  } from "./lib/textTarget";
+  import { mediaUrl } from "./lib/media";
+  import type { ComboKey } from "./lib/keyboard";
+  import {
+    HISTORY_FONT_PX,
+    isHistoryFont,
+    mergeEntries,
+    type HistoryFont,
+    type HistoryItem,
+  } from "./lib/history";
+  import AppsPanel from "./components/AppsPanel.svelte";
+  import KeyboardDrawer from "./components/KeyboardDrawer.svelte";
+  import HistoryStrip from "./components/HistoryStrip.svelte";
+  import HistorySheet from "./components/HistorySheet.svelte";
+  import TextTargetSheet from "./components/TextTargetSheet.svelte";
   import {
     DEFAULT_POINTER,
     PointerMotion,
@@ -66,6 +86,8 @@
     theme: ThemeMode;
     scrollRail: boolean;
     haptics: boolean;
+    /** Row font size of the ambient history list. */
+    historyFont: HistoryFont;
   }
 
   interface RippleItem {
@@ -79,6 +101,7 @@
     theme: "auto",
     scrollRail: true,
     haptics: true,
+    historyFont: "m",
   };
 
   let stored = $state<StoredState | null>(null);
@@ -121,9 +144,10 @@
   let lastPadAt = 0;
   let lastPadX = 0;
   let lastPadY = 0;
-  let padSpeed = $state(0);
+  // Smoothed finger speed, only feeding pointer acceleration; not rendered.
+  let padSpeed = 0;
   let padTouched = $state(false);
-  let padEl = $state<HTMLDivElement | undefined>(undefined);
+  let padEl = $state<HTMLElement | undefined>(undefined);
   const activePointers = new Set<number>();
   let finger = $state({ x: 0, y: 0, show: false, two: false });
   let ripples = $state<RippleItem[]>([]);
@@ -135,12 +159,31 @@
   let railCarry = 0;
   let railActive = $state(false);
 
-  let keyboardOpen = $state(true);
-  let keyboardPage = $state<KeyboardPage>("nav");
+  // Touchpad drag latch: keeps the left button down until the button is
+  // tapped again, so one hand can drag without holding a second control.
+  let dragLocked = $state(false);
+
   let padLongPressTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempts = 0;
   let manualClose = false;
+
+  // Overlay surfaces. Everything the phone shows besides the pad is a layer,
+  // so opening or closing it never changes the pad's size.
+  let appsOpen = $state(false);
+  let historyOpen = $state(false);
+
+  // The composer is a persistent bottom card. `composerPanel` opens a tools
+  // grid or the on-screen keyboard below it; `composerH` feeds the bottom
+  // offsets of the ambient history/mouse rail; `kbInset` is the iOS fallback
+  // for browsers that overlay the layout viewport with the system keyboard.
+  let composerPanel = $state<"tools" | "keyboard" | null>(null);
+  let composerH = $state(198);
+  let kbInset = $state(0);
+  let submitBusy = $state(false);
+  let coach = $state(false);
+  let viewportH = $state(0);
+  let historyEntries = $state<HistoryItem[]>([]);
 
   let leaseBlocked = $state(false);
   let inputWarning = $state("");
@@ -164,6 +207,23 @@
   let draftId = newId();
   let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
 
+  // Live text target: the host binds one concrete OS input field. `lastSentText`
+  // is the text the host already knows, so remote edits may replace the
+  // textarea only while the draft is idle.
+  let liveId = $state<string | null>(null);
+  let liveTarget = $state<TextTargetInfo | null>(null);
+  let liveSync = $state<TextSyncState | null>(null);
+  let liveDetail = $state<string | null>(null);
+  let bindBusy = $state(false);
+  let bindSeq = 0;
+  let targetSheetOpen = $state(false);
+  let fieldList = $state<TextFieldList | null>(null);
+  let fieldsBusy = $state(false);
+  let seedValue = $state<string | null>(null);
+  let remoteValue = $state<string | null>(null);
+  let composing = $state(false);
+  let lastSentText = "";
+
   let sheet = $state<"error" | "session" | null>(null);
   let toastText = $state("");
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -174,8 +234,18 @@
   let isFullscreen = $state(false);
 
   const connected = $derived(phase === "connected");
+  function liveTextSupported(): boolean {
+    return connected && client !== null && client.supportsTextLive;
+  }
+  const supportsLive = $derived(liveTextSupported());
   const paired = $derived(knownServers.length > 0);
   const formattedSas = $derived(sas.length === 6 ? `${sas.slice(0, 3)} ${sas.slice(3)}` : sas);
+  const historyFontPx = $derived(HISTORY_FONT_PX[prefs.historyFont]);
+  /** Ambient history rows that fit roughly a third of the screen. */
+  const historyRows = $derived.by(() => {
+    const rowHeight = historyFontPx * 1.35 + 20;
+    return Math.max(2, Math.min(6, Math.floor(((viewportH || 700) * 0.32) / rowHeight)));
+  });
 
   const candidates = $derived.by(() => {
     const latest = [...knownServers].sort((left, right) => right.lastOk - left.lastOk)[0];
@@ -265,6 +335,7 @@
             : "auto",
         scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
         haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
+        historyFont: isHistoryFont(parsed.historyFont) ? parsed.historyFont : "m",
       };
     } catch {
       return { ...DEFAULT_PREFS };
@@ -321,12 +392,53 @@
       hudTick += 1;
     }, 250);
 
-    const orientation = window.matchMedia("(orientation: landscape)");
-    const applyOrientation = () => {
-      keyboardOpen = !orientation.matches;
+    // Chrome honours `interactive-widget=resizes-content` and shrinks the
+    // layout viewport for the IME; iOS and older WebViews overlay it instead.
+    // Track the visual viewport so the composer card never hides under the
+    // keyboard on those browsers.
+    let viewportRaf = 0;
+    const updateViewport = () => {
+      viewportH = window.innerHeight;
+      const vv = window.visualViewport;
+      const inset = vv
+        ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
+        : 0;
+      kbInset = inset > 40 ? inset : 0;
+      // A rotation or IME resize changes the available height; re-clamp the
+      // inline textarea height so the card never keeps a stale tall size.
+      syncTextareaHeight();
     };
-    applyOrientation();
-    orientation.addEventListener("change", applyOrientation);
+    const scheduleViewport = () => {
+      if (viewportRaf) return;
+      viewportRaf = requestAnimationFrame(() => {
+        viewportRaf = 0;
+        updateViewport();
+      });
+    };
+    updateViewport();
+    window.addEventListener("resize", scheduleViewport);
+    window.visualViewport?.addEventListener("resize", scheduleViewport);
+    window.visualViewport?.addEventListener("scroll", scheduleViewport);
+
+    // The three-line hint used to sit on the pad forever. Show it once for a
+    // few seconds, then never again.
+    let coached = false;
+    try {
+      coached = localStorage.getItem("palmpad.coach") === "1";
+    } catch {
+      // Storage unavailable: show it this session.
+    }
+    if (!coached) {
+      coach = true;
+      setTimeout(() => {
+        coach = false;
+        try {
+          localStorage.setItem("palmpad.coach", "1");
+        } catch {
+          // Nothing to persist.
+        }
+      }, 3200);
+    }
 
     fullscreenSupported = Boolean(
       document.fullscreenEnabled &&
@@ -345,10 +457,14 @@
       if (toastTimer) clearTimeout(toastTimer);
       if (fbTimer) clearTimeout(fbTimer);
       clearReconnect();
-      orientation.removeEventListener("change", applyOrientation);
+      if (viewportRaf) cancelAnimationFrame(viewportRaf);
+      window.removeEventListener("resize", scheduleViewport);
+      window.visualViewport?.removeEventListener("resize", scheduleViewport);
+      window.visualViewport?.removeEventListener("scroll", scheduleViewport);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibility);
       discoveryHandle?.stop();
+      releaseDrag(true);
       client?.close();
     };
   });
@@ -433,7 +549,12 @@
   }
 
   function onVisibility(): void {
-    if (document.visibilityState !== "visible" || manualClose) return;
+    if (document.visibilityState !== "visible") {
+      // Leaving the page must not leave the PC's left button held down.
+      releaseDrag(true);
+      return;
+    }
+    if (manualClose) return;
     if (phase === "closed") scheduleReconnect(true);
     void probeSaved();
   }
@@ -554,6 +675,7 @@
     manualClose = false;
     lastAttemptAt = Date.now();
     clearReconnect();
+    releaseDrag(true);
     currentPk = candidate.pk || null;
     connectMs = null;
     error = "";
@@ -602,7 +724,15 @@
               } else if (state === "closed" && established) {
                 phase = "closed";
                 status = "已断开";
+                releaseDrag(true);
                 padCancel();
+                clearLiveLocal();
+                composerPanel = null;
+                submitBusy = false;
+                if (previewTimer) {
+                  clearTimeout(previewTimer);
+                  previewTimer = null;
+                }
                 scheduleReconnect();
               }
             },
@@ -629,6 +759,15 @@
             },
             onApps: (list) => {
               apps = list;
+            },
+            onHistory: (list) => {
+              historyEntries = mergeEntries(historyEntries, list);
+            },
+            onTextSync: (event) => {
+              handleTextSync(event);
+            },
+            onTextTargetValue: (value) => {
+              handleRemoteValue(value);
             },
             onAppResult: (result) => {
               appBusy = "";
@@ -793,6 +932,7 @@
   function cancelPairing(): void {
     manualClose = true;
     clearReconnect();
+    releaseDrag(true);
     client?.close();
     client = null;
     connecting = false;
@@ -806,9 +946,17 @@
     manualClose = true;
     clearReconnect();
     stopAudio();
+    releaseDrag(true);
     padCancel();
     client?.close();
     client = null;
+    clearLiveLocal();
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    composerPanel = null;
+    submitBusy = false;
     phase = "idle";
     status = "未连接";
     latency = null;
@@ -885,46 +1033,351 @@
 
   function syncTextareaHeight(): void {
     if (!textareaEl) return;
+    const visual = window.visualViewport?.height ?? viewportH ?? 700;
+    const max = Math.min(200, Math.round(visual * 0.32));
     textareaEl.style.height = "auto";
-    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 96)}px`;
+    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, max)}px`;
   }
 
   function onInput(): void {
     syncTextareaHeight();
     if (!connected) return;
     previewActive = text.trim().length > 0;
+    // While the IME is composing, tell the host not to write yet; the timer is
+    // still used so a burst of composition updates collapses into one message.
+    schedulePreview(composing ? 0 : 150);
+  }
+
+  /** Previews may write only after the bind-time seed choice is resolved. */
+  function previewLiveId(): string | null {
+    return seedValue === null ? liveId : null;
+  }
+
+  function schedulePreview(delay: number): void {
     if (previewTimer) clearTimeout(previewTimer);
     previewTimer = setTimeout(() => {
-      client?.preview(draftId, text);
-    }, 150);
+      previewTimer = null;
+      if (!client || !connected) return;
+      lastSentText = text;
+      client.preview(draftId, text, { liveId: previewLiveId(), composing });
+    }, delay);
+  }
+
+  function sendPreviewNow(): void {
+    if (!client || !connected) return;
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    lastSentText = text;
+    client.preview(draftId, text, { liveId: previewLiveId(), composing });
+  }
+
+  function onCompositionStart(): void {
+    composing = true;
+  }
+
+  function onCompositionEnd(): void {
+    composing = false;
+    // The final `input` event may land just after compositionend; flush once
+    // the textarea value has settled so the host writes the committed text.
+    setTimeout(() => {
+      if (connected) sendPreviewNow();
+    }, 0);
   }
 
   function clearDraft(): void {
     text = "";
     previewActive = false;
-    if (previewTimer) clearTimeout(previewTimer);
-    client?.preview(draftId, "");
+    remoteValue = null;
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    lastSentText = "";
+    client?.preview(draftId, "", { liveId: previewLiveId() });
     syncTextareaHeight();
     textareaEl?.focus();
   }
 
-  async function send(): Promise<void> {
+  /** The tools grid and the shortcut keyboard share one slot below the card. */
+  function toggleComposerPanel(panel: "tools" | "keyboard"): void {
+    haptic(5);
+    if (composerPanel === panel) {
+      composerPanel = null;
+      return;
+    }
+    // The system IME and a custom panel must never be open together.
+    textareaEl?.blur();
+    composerPanel = panel;
+  }
+
+  function onComposerFocus(): void {
+    composerPanel = null;
+  }
+
+  function onComposerKeydown(event: KeyboardEvent): void {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    if (event.isComposing || composing || event.keyCode === 229) return;
+    if (!text.trim() || seedValue !== null || submitBusy || !connected) return;
+    event.preventDefault();
+    sendFromComposer();
+  }
+
+  function sendFromComposer(): void {
+    if (composerPanel === null) textareaEl?.focus({ preventScroll: true });
+    void submitDraft(false);
+  }
+
+  function openHistoryFromComposer(): void {
+    haptic(6);
+    composerPanel = null;
+    historyOpen = true;
+    client?.requestHistory(80);
+  }
+
+  function bindFromComposer(): void {
+    if (!supportsLive || bindBusy) return;
+    if (liveId) {
+      composerPanel = null;
+      openTargetSheet();
+      return;
+    }
+    composerPanel = null;
+    bindTarget();
+  }
+
+  function clearLiveLocal(): void {
+    bindSeq += 1;
+    liveId = null;
+    liveTarget = null;
+    liveSync = null;
+    liveDetail = null;
+    bindBusy = false;
+    seedValue = null;
+    remoteValue = null;
+    fieldList = null;
+    targetSheetOpen = false;
+  }
+
+  /** End the live session on the host and locally; the field content is kept. */
+  function endLive(restore = false): void {
+    const id = liveId;
+    clearLiveLocal();
+    if (client && id) client.cancelText(draftId, id, restore);
+  }
+
+  function bindTarget(field: string | null = null): void {
+    if (!client || !connected) return;
+    const current = client;
+    const seq = ++bindSeq;
+    bindBusy = true;
+    liveDetail = null;
+    seedValue = null;
+    remoteValue = null;
+    current
+      .bindText(text, field)
+      .then((result) => {
+        if (seq !== bindSeq || !connected) {
+          // The connection dropped while the host was resolving the field.
+          if (result.status === "bound" && result.liveId) {
+            current.cancelText(draftId, result.liveId, false);
+          }
+          return;
+        }
+        bindBusy = false;
+        applyBindResult(result);
+      })
+      .catch((cause) => {
+        if (seq !== bindSeq) return;
+        bindBusy = false;
+        liveDetail = cause instanceof Error ? cause.message : String(cause);
+      });
+  }
+
+  function applyBindResult(result: TextTargetResult): void {
+    if (result.status !== "bound" || !result.liveId || !result.target) {
+      // Keep an older session: a failed rebind must not strand the draft.
+      if (result.status === "busy") {
+        liveDetail = "另一台设备正在同步输入框，请先在那边结束";
+      } else if (result.status === "needs_focus") {
+        liveDetail = "先在电脑上点一下目标输入框，再回来绑定";
+      } else if (result.detail?.startsWith("permission")) {
+        liveDetail = "电脑未授权输入框识别（fields），请在电脑控制台勾选";
+      } else {
+        liveDetail = result.detail ?? "电脑无法绑定这个输入框";
+      }
+      return;
+    }
+    liveId = result.liveId;
+    liveTarget = result.target;
+    liveSync = "syncing";
+    liveDetail = result.detail;
+    remoteValue = null;
+    targetSheetOpen = false;
+    fieldList = null;
+    // Only a live-capable field seeds the draft: in monitor mode the text is
+    // inserted once at send time, so seeding would duplicate the field value.
+    const value = result.target.live ? result.target.value : undefined;
+    const choice = seedChoice(text, value);
+    if (choice === "seed" && value) {
+      text = value;
+      // The host already holds this value; no preview is needed.
+      lastSentText = value;
+      syncTextareaHeight();
+    } else if (choice === "ask") {
+      seedValue = value ?? null;
+    }
+    // A draft typed before binding should start mirroring immediately; the
+    // host diffs from the current field value to the phone text.
+    if (choice === "none" && text !== "" && text !== (value ?? "")) {
+      sendPreviewNow();
+    }
+  }
+
+  function loadSeedValue(): void {
+    if (seedValue === null) return;
+    text = seedValue;
+    lastSentText = seedValue;
+    seedValue = null;
+    syncTextareaHeight();
+    void Promise.resolve().then(placeCaretAtEnd);
+  }
+
+  function overwriteSeed(): void {
+    seedValue = null;
+    sendPreviewNow();
+  }
+
+  function loadRemoteValue(): void {
+    if (remoteValue === null) return;
+    text = remoteValue;
+    lastSentText = remoteValue;
+    remoteValue = null;
+    syncTextareaHeight();
+    void Promise.resolve().then(placeCaretAtEnd);
+  }
+
+  function placeCaretAtEnd(): void {
+    const element = textareaEl;
+    if (!element) return;
+    const end = element.value.length;
+    element.setSelectionRange(end, end);
+  }
+
+  function handleTextSync(event: TextSyncEvent): void {
+    if (!liveId || event.liveId !== liveId) return;
+    liveSync = event.state;
+    liveDetail = event.detail;
+    if (event.state === "syncing") remoteValue = null;
+    if (event.state === "ended") {
+      liveId = null;
+      liveTarget = null;
+      seedValue = null;
+      remoteValue = null;
+    }
+  }
+
+  function handleRemoteValue(value: TextTargetValue): void {
+    if (!liveId || value.liveId !== liveId) return;
+    // While the seed choice is open the draft is intentionally different from
+    // the field; never overwrite it behind the user's back. Keep the choice
+    // card pointing at the newest computer value.
+    if (seedValue !== null) {
+      seedValue = value.text;
+      return;
+    }
+    const idle = canAdoptRemote({
+      text,
+      lastSent: lastSentText,
+      composing,
+      pending: previewTimer !== null,
+    });
+    if (idle) {
+      text = value.text;
+      lastSentText = value.text;
+      remoteValue = null;
+      syncTextareaHeight();
+      void Promise.resolve().then(placeCaretAtEnd);
+    } else {
+      remoteValue = value.text;
+    }
+  }
+
+  function openTargetSheet(): void {
+    if (!client || !connected) return;
+    composerPanel = null;
+    targetSheetOpen = true;
+    refreshFields();
+  }
+
+  function refreshFields(): void {
+    if (!client || !connected) return;
+    const current = client;
+    fieldsBusy = true;
+    current
+      .requestTextFields()
+      .then((list) => {
+        fieldsBusy = false;
+        fieldList = list;
+      })
+      .catch((cause) => {
+        fieldsBusy = false;
+        fieldList = {
+          request: "",
+          app: "",
+          fields: [],
+          detail: cause instanceof Error ? cause.message : String(cause),
+        };
+      });
+  }
+
+  async function submitDraft(force: boolean): Promise<void> {
     const body = text.trim();
-    if (!body || !connected || !client) return;
+    if (!body || !connected || !client || submitBusy) return;
+    // The bind-time choice must be explicit; sending here would clear a field
+    // the user has not decided about yet.
+    if (seedValue !== null) return;
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
     const id = draftId;
-    notice = "";
+    const live = liveId;
     error = "";
+    notice = "";
+    submitBusy = true;
     try {
-      const result = await client.commit(id, body, autoSend);
+      const result = await client.commit(id, body, autoSend, {
+        liveId: live,
+        force,
+      });
       if (result.status !== "failed") {
         text = "";
         previewActive = false;
+        lastSentText = "";
         counters.commits += 1;
         syncTextareaHeight();
+        draftId = newId();
+        clearLiveLocal();
+        if (result.entryId !== undefined && result.at !== undefined) {
+          historyEntries = mergeEntries(historyEntries, [
+            {
+              id: result.entryId,
+              app: result.app ?? "",
+              text: body,
+              status: result.status,
+              at: result.at,
+            },
+          ]);
+        }
       }
-      draftId = newId();
+      // A failed commit keeps the draft id and the live session: the user can
+      // rebind or force-overwrite and retry the same id without a double insert.
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      submitBusy = false;
     }
   }
 
@@ -953,6 +1406,7 @@
   }
 
   function openSheet(kind: "error" | "session"): void {
+    composerPanel = null;
     sheet = kind;
   }
 
@@ -972,6 +1426,9 @@
 
   function handlePad(events: TouchpadEvent[], speed = 0, point?: { x: number; y: number }): void {
     for (const event of events) {
+      // Drag mode owns the left button. A stray tap or tap-drag must not click
+      // or silently release the latch while the other finger is moving.
+      if (dragLocked && (event.kind === "click" || event.kind === "button")) continue;
       counters.pointer += 1;
       switch (event.kind) {
         case "move": {
@@ -1032,6 +1489,7 @@
     if (document.activeElement instanceof HTMLTextAreaElement) {
       document.activeElement.blur();
     }
+    composerPanel = null;
     lastPadAt = event.timeStamp;
     lastPadX = event.clientX;
     lastPadY = event.clientY;
@@ -1133,6 +1591,32 @@
     railActive = false;
   }
 
+  /* ---------- 拖拽锁 ---------- */
+
+  function toggleDrag(): void {
+    if (!connected) return;
+    if (dragLocked) {
+      releaseDrag();
+      return;
+    }
+    dragLocked = true;
+    counters.pointer += 1;
+    client?.mouseButton("left", true);
+    haptic(12);
+    feedback("拖拽中 · 再点结束");
+  }
+
+  function releaseDrag(quiet = false): void {
+    if (!dragLocked) return;
+    dragLocked = false;
+    counters.pointer += 1;
+    client?.mouseButton("left", false);
+    if (!quiet) {
+      haptic(7);
+      feedback("拖拽结束");
+    }
+  }
+
   function press(key: string): void {
     haptic(6);
     counters.key += 1;
@@ -1150,8 +1634,16 @@
     manualClose = true;
     clearReconnect();
     stopAudio();
+    releaseDrag(true);
     client?.close();
     client = null;
+    clearLiveLocal();
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    composerPanel = null;
+    submitBusy = false;
     const pk = currentPk;
     if (pk) {
       // Forget one PC; the shared client identity keeps other pairings valid.
@@ -1199,8 +1691,7 @@
 
 <main
   class="app"
-  class:kb-open={keyboardOpen}
-  class:hud-strip={connected && hud.mode === "strip"}
+  style={`--composer-h:${composerH}px;--kb-inset:${kbInset}px`}
 >
   {#if connected && hud.mode === "strip"}
     <div class="hud strip" style={`--hud-opacity:${Math.min(1, hud.opacity + 0.52)}`} aria-hidden="true">
@@ -1209,33 +1700,21 @@
     </div>
   {/if}
 
-  <header class="bar">
+  <header class="topbar">
     {#if connected}
       <button
         type="button"
-        class="conn-pill"
+        class="top-pill"
         onclick={() => openSheet("session")}
         aria-label="当前连接与偏好设置"
       >
         <span class="dot"></span>
         <strong class="conn-name">{serverName}</strong>
-        {#if latency !== null}
-          <span class="lat-chip">{Math.max(0, Math.round(latency))}ms</span>
-        {/if}
         <svg class="conn-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="m6 9 6 6 6-6" />
         </svg>
       </button>
-    {:else}
-      <div class="conn">
-        <span class="dot idle"></span>
-        <strong>PalmPad</strong>
-        <span class="state">{status}</span>
-      </div>
-    {/if}
-
-    <div class="bar-actions">
-      {#if connected}
+      <div class="top-actions">
         <button
           type="button"
           class="icon-btn audio-toggle"
@@ -1258,8 +1737,51 @@
             </svg>
           {/if}
         </button>
-      {/if}
-    </div>
+        {#if fullscreenSupported}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => void toggleFullscreen()}
+            aria-label={isFullscreen ? "退出全屏" : "进入全屏"}
+            title={isFullscreen ? "退出全屏" : "进入全屏"}
+          >
+            {#if isFullscreen}
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
+              </svg>
+            {:else}
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+              </svg>
+            {/if}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => {
+            haptic(6);
+            composerPanel = null;
+            appsOpen = true;
+          }}
+          aria-label="电脑上的应用"
+          title="电脑上的应用"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="5.4" height="5.4" rx="1.6" />
+            <rect x="14.6" y="4" width="5.4" height="5.4" rx="1.6" />
+            <rect x="4" y="14.6" width="5.4" height="5.4" rx="1.6" />
+            <rect x="14.6" y="14.6" width="5.4" height="5.4" rx="1.6" />
+          </svg>
+        </button>
+      </div>
+    {:else}
+      <div class="top-pill" style="pointer-events:none">
+        <span class="dot idle"></span>
+        <strong class="conn-name">PalmPad</strong>
+        <span class="history-sub">{status}</span>
+      </div>
+    {/if}
   </header>
 
   {#if phase === "pairing"}
@@ -1276,24 +1798,23 @@
         <p class="sas-hint">请确认电脑屏幕上显示的数字与上方完全一致后再点允许；若数字不符请立即取消。</p>
         <button type="button" class="ghost-btn full" onclick={cancelPairing}>取消本次配对</button>
       </div>
+
+      <div class="hud setup-hud" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+        <p class="hud-main">{hudMain}</p>
+        <p class="hud-vars">{hudVars}</p>
+      </div>
     </section>
   {:else if !connected}
     <section class="setup">
       <div class="setup-card">
         <div class="setup-head">
           <svg class="setup-logo" viewBox="0 0 1024 1024" aria-hidden="true">
-            <defs>
-              <linearGradient id="pp-setup-grad" x1="160" y1="112" x2="864" y2="832" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#22D3EE" />
-                <stop offset="1" stop-color="#5B6CFF" />
-              </linearGradient>
-            </defs>
-            <rect width="1024" height="1024" rx="224" fill="#0B1220" />
-            <rect x="192" y="144" width="640" height="480" rx="112" fill="none" stroke="url(#pp-setup-grad)" stroke-width="64" />
-            <circle cx="512" cy="384" r="92" fill="#E6FFFA" />
-            <rect x="352" y="728" width="64" height="104" rx="32" fill="#22D3EE" />
-            <rect x="480" y="664" width="64" height="168" rx="32" fill="url(#pp-setup-grad)" />
-            <rect x="608" y="728" width="64" height="104" rx="32" fill="#5B6CFF" />
+            <rect class="tile" width="1024" height="1024" rx="224" />
+            <rect class="outline" x="192" y="144" width="640" height="480" rx="112" fill="none" stroke-width="64" />
+            <circle class="eye" cx="512" cy="384" r="92" />
+            <rect class="bar" x="352" y="728" width="64" height="104" rx="32" />
+            <rect class="bar-accent" x="480" y="664" width="64" height="168" rx="32" />
+            <rect class="bar" x="608" y="728" width="64" height="104" rx="32" />
           </svg>
           <div>
             <h1>连接电脑</h1>
@@ -1400,75 +1921,49 @@
           </details>
         {/if}
       </div>
+
+      <div class="hud setup-hud" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+        <p class="hud-main">{hudMain}</p>
+        <p class="hud-vars">{hudVars}</p>
+      </div>
     </section>
   {:else}
-    <div class="apps" hidden={apps.length === 0} role="group" aria-label="切换电脑应用">
-      {#each apps as app (app.id)}
-        <button
-          type="button"
-          class="app-chip"
-          class:busy={appBusy !== ""}
-          disabled={appBusy !== ""}
-          onclick={() => {
-            haptic(7);
-            appBusy = app.id;
-            notice = "";
-            error = "";
-            client?.activateApp(app.id);
-          }}
-        >
-          {#if app.icon}
-            <img class="app-icon" src={app.icon} alt="" decoding="async" />
-          {:else}
-            <span class="app-dot" aria-hidden="true">{(app.name.trim()[0] || "A").toUpperCase()}</span>
-          {/if}
-          <span class="app-label">{appBusy === app.id ? "切换中…" : app.name}</span>
-        </button>
-      {/each}
-    </div>
+    <section
+      class="pad"
+      class:touched={padTouched}
+      class:drag-locked={dragLocked}
+      class:has-rail={prefs.scrollRail}
+      bind:this={padEl}
+      onpointerdown={padDown}
+      onpointermove={padMove}
+      onpointerup={padUp}
+      onpointercancel={padCancel}
+      role="presentation"
+    >
+      <HistoryStrip
+        entries={historyEntries}
+        fontPx={historyFontPx}
+        limit={historyRows}
+      />
 
-    <section class="console">
-      {#if inputWarning}
-        <div class="notice-bar warn" role="status"><span>{inputWarning}</span></div>
-      {/if}
-      {#if error}
-        <div class="notice-bar error" role="alert">
-          <span>{error}</span>
-          <button type="button" onclick={() => openSheet("error")}>处理</button>
+      {#if hud.mode === "watermark"}
+        <div class="hud-panel" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+          <dl>
+            {#each hudFields as field (field.label)}
+              <div class="hud-field">
+                <dt>{field.label}</dt>
+                <dd>{field.value}</dd>
+              </div>
+            {/each}
+          </dl>
         </div>
       {/if}
 
-      <div class="content">
-        <div class="pad-area">
-          <div
-            class="pad"
-            class:touched={padTouched}
-            class:has-rail={prefs.scrollRail}
-            bind:this={padEl}
-            onpointerdown={padDown}
-            onpointermove={padMove}
-            onpointerup={padUp}
-            onpointercancel={padCancel}
-            role="presentation"
-          >
-            <div class="pad-tip">
-              <b>触控区</b>
-              单指移动 · 轻点左键 · 长按右键<br />
-              双指滚屏/缩放 · 三指横扫切窗
-            </div>
-
-            {#if hud.mode === "watermark"}
-              <div class="hud-panel" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
-                <dl>
-                  {#each hudFields as field (field.label)}
-                    <div class="hud-field">
-                      <dt>{field.label}</dt>
-                      <dd>{field.value}</dd>
-                    </div>
-                  {/each}
-                </dl>
-              </div>
-            {/if}
+      {#if coach}
+        <div class="pad-coach">
+          单指移动 · 轻点左键 · 长按右键<br />双指滚屏/缩放 · 三指横扫切窗
+        </div>
+      {/if}
 
             {#each ripples as ripple (ripple.id)}
               <div
@@ -1502,158 +1997,361 @@
                 <span class="rail-grip" aria-hidden="true"></span>
               </div>
             {/if}
+    </section>
 
-            <div
-              class="pad-keys"
-              class:shifted={prefs.scrollRail}
-              role="group"
-              aria-label="触控区快捷按键"
-              onpointerdown={(e) => e.stopPropagation()}
-            >
-              <button type="button" class="pad-key" onclick={() => press("backspace")} aria-label="退格">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
-                  <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
-                </svg>
-              </button>
-              <button type="button" class="pad-key" onclick={() => press("enter")} aria-label="回车">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
-                  <path d="m9 11.5-4 4 4 4" />
-                </svg>
-              </button>
-            </div>
+
+    {#if inputWarning || error}
+      <div class="notice-stack">
+        {#if inputWarning}
+          <div class="notice-bar warn" role="status"><span>{inputWarning}</span></div>
+        {/if}
+        {#if error}
+          <div class="notice-bar error" role="alert">
+            <span>{error}</span>
+            <button type="button" onclick={() => openSheet("error")}>处理</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <div class="composer-shell" class:kb-open={kbInset > 0} bind:clientHeight={composerH}>
+      {#if liveId && liveTarget}
+        <div class="composer-status active">
+          <span
+            class="target-dot"
+            class:ok={targetPhase(liveTarget, liveSync) === "live"}
+            class:warn={targetPhase(liveTarget, liveSync) === "paused" ||
+              targetPhase(liveTarget, liveSync) === "lost"}
+            aria-hidden="true"
+          ></span>
+          <button
+            type="button"
+            class="target-main"
+            onclick={openTargetSheet}
+            title="重新选择电脑输入框"
+          >
+            <span class="target-name">{targetLabel(liveTarget)}</span>
+            <span class="target-state">{targetStatus(liveTarget, liveSync, liveDetail)}</span>
+          </button>
+          <button type="button" class="target-end" onclick={() => endLive(false)}>
+            结束
+          </button>
+        </div>
+      {:else if bindBusy}
+        <p class="composer-note" role="status">正在绑定电脑输入框…</p>
+      {:else if liveDetail}
+        <p class="composer-note" role="status">{liveDetail}</p>
+      {/if}
+
+      {#if seedValue !== null}
+        <div class="target-alert">
+          <p class="target-alert-text">电脑输入框已有内容，请选择以哪边为准</p>
+          <div class="target-alert-actions">
+            <button type="button" class="alert-btn" onclick={loadSeedValue}>
+              载入电脑内容
+            </button>
+            <button type="button" class="alert-btn primary" onclick={overwriteSeed}>
+              用手机内容覆盖
+            </button>
           </div>
         </div>
+      {/if}
 
-        <div class="dock">
-          <form class="composer" onsubmit={(event) => { event.preventDefault(); void send(); }}>
-            <div class="field">
-              {#if previewActive}
-                <span class="preview-pulse" title="正在同步至电脑浮窗"></span>
-              {/if}
-              <textarea
-                bind:this={textareaEl}
-                bind:value={text}
-                oninput={onInput}
-                placeholder="输入或语音输入文字上屏…"
-                rows="1"
-                enterkeyhint="send"
-                aria-label="输入内容"
-              ></textarea>
-              {#if text.length > 0}
-                <button type="button" class="clear-btn" onclick={clearDraft} aria-label="清空草稿">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M18 6 6 18M6 6l12 12" />
-                  </svg>
-                </button>
-              {/if}
+      {#if liveTarget && liveSync && liveSync !== "syncing" && liveSync !== "ended"}
+        <div class="target-alert">
+          <p class="target-alert-text">
+            {targetStatus(liveTarget, liveSync, liveDetail)}
+            {#if liveDetail && liveDetail !== targetStatus(liveTarget, liveSync, null)}
+              · {liveDetail}
+            {/if}
+          </p>
+          <div class="target-alert-actions">
+            {#if remoteValue !== null}
+              <button type="button" class="alert-btn" onclick={loadRemoteValue}>
+                载入电脑内容
+              </button>
+            {/if}
+            {#if canOverwrite(liveSync)}
               <button
                 type="button"
-                class="mode"
-                aria-pressed={!autoSend}
-                onclick={() => {
-                  haptic(5);
-                  autoSend = !autoSend;
-                }}
+                class="alert-btn primary"
+                onclick={() => void submitDraft(true)}
               >
-                {autoSend ? "自动" : "手动"}
+                用手机内容覆盖并发送
               </button>
-            </div>
-            <button type="submit" class="send" disabled={!text.trim() || !connected}>发送</button>
-          </form>
+            {/if}
+            <button type="button" class="alert-btn" onclick={() => bindTarget()}>
+              重新绑定
+            </button>
+            <button type="button" class="alert-btn" onclick={() => endLive(false)}>
+              结束同步
+            </button>
+          </div>
+        </div>
+      {:else if remoteValue !== null && liveId}
+        <div class="target-alert">
+          <p class="target-alert-text">电脑端已修改输入框</p>
+          <div class="target-alert-actions">
+            <button type="button" class="alert-btn primary" onclick={loadRemoteValue}>
+              载入电脑内容
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      <!-- The drag latch is its own control at the card's top-left; the two
+           text keys mirror it at the top-right. The space between the groups
+           stays live touchpad. -->
+      <div class="pad-actions">
+        <div class="pad-action-group" role="group" aria-label="拖拽锁">
+          <button
+            type="button"
+            class="pad-action drag"
+            class:on={dragLocked}
+            aria-pressed={dragLocked}
+            aria-label={dragLocked ? "结束拖拽" : "开启拖拽"}
+            title={dragLocked ? "结束拖拽" : "开启拖拽"}
+            onclick={toggleDrag}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 11V6a2 2 0 0 0-4 0v5" />
+              <path d="M14 10V4a2 2 0 0 0-4 0v7" />
+              <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
+              <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+            </svg>
+          </button>
         </div>
 
-        <section class="keyboard" class:open={keyboardOpen} aria-label="屏幕键盘">
-          <div class="kb-head">
+        <div class="pad-action-group" role="group" aria-label="编辑按键">
+          <button
+            type="button"
+            class="pad-action"
+            onclick={() => press("backspace")}
+            aria-label="退格"
+            title="退格"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
+              <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="pad-action"
+            onclick={() => press("enter")}
+            aria-label="回车"
+            title="回车"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
+              <path d="m9 11.5-4 4 4 4" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <section class="composer-card" aria-label="输入文字">
+        <div class="composer-input">
+          {#if previewActive}
+            <span class="preview-pulse" title="正在同步至电脑浮窗"></span>
+          {/if}
+          <textarea
+            bind:this={textareaEl}
+            bind:value={text}
+            oninput={onInput}
+            onfocus={onComposerFocus}
+            onkeydown={onComposerKeydown}
+            oncompositionstart={onCompositionStart}
+            oncompositionend={onCompositionEnd}
+            placeholder="随心输入"
+            rows="1"
+            enterkeyhint="send"
+            aria-label="输入内容"
+          ></textarea>
+          {#if text.length > 0}
+            <button type="button" class="clear-btn" onclick={clearDraft} aria-label="清空草稿">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          {/if}
+        </div>
+
+        <div class="composer-row">
+          <button
+            type="button"
+            class="composer-circle plus"
+            class:on={composerPanel === "tools"}
+            aria-expanded={composerPanel === "tools"}
+            aria-controls="composerTools"
+            onclick={() => toggleComposerPanel("tools")}
+            aria-label="更多工具"
+            title="更多工具"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+
+          <div class="composer-actions">
+            {#if text.trim().length > 0}
+              <button
+                type="button"
+                class="send-pill"
+                disabled={submitBusy || seedValue !== null || !connected}
+                onclick={sendFromComposer}
+                aria-label="发送"
+                title="发送"
+              >
+                <span>发送</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" />
+                </svg>
+              </button>
+            {/if}
             <button
               type="button"
-              class="kb-title"
-              aria-expanded={keyboardOpen}
-              aria-controls="kbBody"
-              onclick={() => {
-                haptic(5);
-                keyboardOpen = !keyboardOpen;
-              }}
+              class="composer-circle kbd"
+              class:on={composerPanel === "keyboard"}
+              aria-expanded={composerPanel === "keyboard"}
+              aria-controls="composerKeyboard"
+              onclick={() => toggleComposerPanel("keyboard")}
+              aria-label="屏幕键盘"
+              title="屏幕键盘"
             >
-              <svg class="kb-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2.5" y="6" width="19" height="12" rx="2.6" />
                 <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 13.5h.01M10 13.5h.01M14 13.5h.01M18 13.5h.01M8 16.4h8" />
               </svg>
-              <span class="kb-name">键盘</span>
-              <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
             </button>
             <button
               type="button"
-              class="kb-page"
-              onclick={() => {
-                haptic(5);
-                keyboardPage = nextPage(keyboardPage);
-              }}
-              aria-label={`当前 ${pageLabel(keyboardPage)}，点击切换页面`}
+              class="composer-circle voice"
+              disabled
+              aria-label="语音输入（即将开放）"
+              title="语音输入（即将开放）"
             >
-              {pageLabel(keyboardPage)}
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="3" width="6" height="11" rx="3" />
+                <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+              </svg>
             </button>
           </div>
-          {#if keyboardOpen}
-            <div class="kb-body" id="kbBody">
-              <div class="kb-mods">
-                <button type="button" class="kb-mod" aria-pressed={ctrl} onclick={() => { haptic(5); ctrl = !ctrl; }}>Ctrl</button>
-                <button type="button" class="kb-mod" aria-pressed={alt} onclick={() => { haptic(5); alt = !alt; }}>Alt</button>
-                <button type="button" class="kb-mod" aria-pressed={shift} onclick={() => { haptic(5); shift = !shift; }}>Shift</button>
-              </div>
-              <div class="kb-edge">
-                <button type="button" onclick={() => press("esc")}>Esc</button>
-                <button type="button" onclick={() => press("tab")}>Tab</button>
-                <button type="button" onclick={() => press("space")}>Space</button>
-                <button type="button" onclick={() => press("backspace")}>⌫</button>
-                <button type="button" class="enter" onclick={() => press("enter")}>Enter</button>
-              </div>
-              {#if keyboardPage === "fn"}
-                <div class="kb-grid is-fn">
-                  {#each rowsFor("fn") as row}
-                    {#each row as key}
-                      <button type="button" onclick={() => press(key)}>{keyLabel(key, shift)}</button>
-                    {/each}
-                  {/each}
-                </div>
-                <div class="kb-arrows">
-                  {#each ARROW_KEYS as key}
-                    <button type="button" onclick={() => press(key)}>{keyLabel(key)}</button>
-                  {/each}
-                </div>
-              {:else}
-                <div class="kb-grid is-nav">
-                  <div class="kb-combos">
-                    {#each COMBOS as combo}
-                      <button
-                        type="button"
-                        aria-label={`${combo.modLabel} + ${combo.keyLabel}`}
-                        onclick={() => pressCombo(combo)}
-                      >
-                        <span>{combo.modLabel}</span><b>+ {combo.keyLabel}</b>
-                      </button>
-                    {/each}
-                  </div>
-                  <div class="kb-arrows">
-                    {#each ARROW_KEYS as key}
-                      <button type="button" class="arrow-key" onclick={() => press(key)}>{keyLabel(key)}</button>
-                    {/each}
-                  </div>
-                  <div class="kb-nav">
-                    {#each NAV_KEYS as key}
-                      <button type="button" onclick={() => press(key)}>{keyLabel(key)}</button>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-            </div>
+        </div>
+      </section>
+
+      {#if composerPanel === "tools"}
+        <div class="composer-panel tools" id="composerTools">
+          <button type="button" class="tool-tile" onclick={openHistoryFromComposer}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7" />
+              <path d="M3 4v5h5" />
+              <path d="M12 8v4.5l3 1.8" />
+            </svg>
+            <span>发送记录</span>
+          </button>
+          <button
+            type="button"
+            class="tool-tile"
+            disabled={!supportsLive || bindBusy}
+            onclick={bindFromComposer}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="2" />
+              <path d="M7 9h10M7 13h6" />
+            </svg>
+            <span>{bindBusy ? "绑定中…" : liveId ? "重新绑定" : "电脑输入框"}</span>
+          </button>
+          <button
+            type="button"
+            class="tool-tile"
+            class:on={autoSend}
+            aria-pressed={autoSend}
+            onclick={() => {
+              haptic(5);
+              autoSend = !autoSend;
+            }}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z" />
+            </svg>
+            <span>{autoSend ? "自动发送" : "手动发送"}</span>
+          </button>
+          {#if supportsLive}
+            <button
+              type="button"
+              class="panel-link"
+              onclick={() => {
+                composerPanel = null;
+                openTargetSheet();
+              }}
+            >
+              选择电脑输入框…
+            </button>
           {/if}
-        </section>
-      </div>
-    </section>
+        </div>
+      {:else if composerPanel === "keyboard"}
+        <div class="composer-panel keyboard" id="composerKeyboard">
+          <KeyboardDrawer
+            {ctrl}
+            {alt}
+            {shift}
+            onToggleMod={(key) => {
+              haptic(5);
+              if (key === "ctrl") ctrl = !ctrl;
+              else if (key === "alt") alt = !alt;
+              else shift = !shift;
+            }}
+            onPress={press}
+            onCombo={pressCombo}
+            onClose={() => {
+              haptic(5);
+              composerPanel = null;
+            }}
+          />
+        </div>
+      {/if}
+    </div>
+
+    <TextTargetSheet
+      open={targetSheetOpen}
+      app={fieldList?.app ?? liveTarget?.app ?? ""}
+      title={fieldList?.title}
+      fields={fieldList?.fields ?? []}
+      busy={fieldsBusy}
+      detail={fieldList?.detail ?? null}
+      onRefresh={refreshFields}
+      onSelect={(id) => {
+        targetSheetOpen = false;
+        bindTarget(id);
+      }}
+      onClose={() => (targetSheetOpen = false)}
+    />
+
+    {#if appsOpen}
+      <AppsPanel
+        {apps}
+        busy={appBusy}
+        error={error}
+        onActivate={(id) => {
+          haptic(7);
+          appBusy = id;
+          notice = "";
+          error = "";
+          appsOpen = false;
+          client?.activateApp(id);
+        }}
+        onClose={() => (appsOpen = false)}
+      />
+    {/if}
+
+    {#if historyOpen}
+      <HistorySheet
+        entries={historyEntries}
+        onRefresh={() => client?.requestHistory(80)}
+        onClose={() => (historyOpen = false)}
+      />
+    {/if}
   {/if}
 
   {#if sheet}
@@ -1699,14 +2397,28 @@
               </div>
             </div>
 
-            {#if fullscreenSupported}
-              <div class="pref-row">
-                <span>全屏</span>
-                <button type="button" class="ghost-btn" onclick={() => void toggleFullscreen()}>
-                  {isFullscreen ? "退出全屏" : "进入全屏"}
-                </button>
+            <div class="pref-row">
+              <span>记录字号</span>
+              <div class="pref-seg" role="group" aria-label="发送记录字号">
+                <button type="button" class:active={prefs.historyFont === "s"} onclick={() => savePrefs({ ...prefs, historyFont: "s" })}>小</button>
+                <button type="button" class:active={prefs.historyFont === "m"} onclick={() => savePrefs({ ...prefs, historyFont: "m" })}>标准</button>
+                <button type="button" class:active={prefs.historyFont === "l"} onclick={() => savePrefs({ ...prefs, historyFont: "l" })}>大</button>
               </div>
-            {/if}
+            </div>
+
+            <div class="pref-row">
+              <span>发送记录</span>
+              <button
+                type="button"
+                class="ghost-btn"
+                onclick={() => {
+                  closeSheet();
+                  haptic(6);
+                  historyOpen = true;
+                  client?.requestHistory(80);
+                }}
+              >查看全部</button>
+            </div>
 
             <label class="pref-switch">
               <div>

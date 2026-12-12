@@ -267,6 +267,8 @@ async fn commit(
             id: id.into(),
             text: text.into(),
             auto_send: true,
+            live_id: None,
+            force: false,
         }),
     )
     .await;

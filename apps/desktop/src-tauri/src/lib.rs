@@ -360,6 +360,7 @@ fn ui_settings(state: State<'_, DesktopState>) -> Value {
             "enabled": settings.input_hud.enabled,
             "position": settings.input_hud.position,
         },
+        "history_limit": settings.history_limit,
         "pointer": {
             "sensitivity": settings.pointer.sensitivity,
             "acceleration": settings.pointer.acceleration,
@@ -416,6 +417,7 @@ fn set_send_mode(state: State<'_, DesktopState>, mode: String) -> Result<Value, 
 fn set_hud(state: State<'_, DesktopState>, mode: String, opacity: f32) -> Result<Value, String> {
     let mut settings = state.settings();
     settings.hud.mode = match mode.as_str() {
+        "off" => HudMode::Off,
         "watermark" => HudMode::Watermark,
         "strip" => HudMode::Strip,
         other => return Err(format!("unknown HUD mode: {other}")),
@@ -436,10 +438,43 @@ fn set_hud(state: State<'_, DesktopState>, mode: String, opacity: f32) -> Result
     }))
 }
 
+/// Recent sent-text history, newest first, for the desktop console.
+#[tauri::command]
+fn history_state(state: State<'_, DesktopState>, limit: Option<usize>) -> Value {
+    let settings = state.settings();
+    let store = state.app_state.history();
+    let entries = store
+        .as_ref()
+        .map(|store| store.list(limit.unwrap_or(20).clamp(1, 200)))
+        .unwrap_or_default();
+    json!({
+        "enabled": settings.history_limit > 0 && store.is_some(),
+        "limit": settings.history_limit,
+        "entries": entries,
+    })
+}
+
+/// Change how many entries are kept; `0` turns history off and clears it.
+#[tauri::command]
+fn set_history_limit(state: State<'_, DesktopState>, limit: i64) -> Result<Value, String> {
+    let mut settings = state.settings();
+    settings.history_limit = limit;
+    let settings = state.store_settings(settings)?;
+    Ok(json!({ "limit": settings.history_limit }))
+}
+
+/// Wipe every stored entry. The phones see an empty list on their next request.
+#[tauri::command]
+fn clear_history(state: State<'_, DesktopState>) -> Value {
+    if let Some(store) = state.app_state.history() {
+        store.clear();
+    }
+    json!({ "cleared": true })
+}
+
 /// Show or hide the desktop input HUD. Text preview and commit keep working
 /// when it is off; only the overlay disappears.
-#[tauri::command]
-fn set_input_hud(app: AppHandle, enabled: bool) -> Result<Value, String> {
+#[tauri::command]fn set_input_hud(app: AppHandle, enabled: bool) -> Result<Value, String> {
     set_input_hud_enabled(&app, enabled)
 }
 
@@ -824,6 +859,21 @@ impl InputHud {
         }
     }
 
+    /// Update the small label above the draft: bound target or pause reason.
+    fn set_meta(&self, meta: &str) {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(meta) {
+            let _ = window.eval(format!(
+                "window.__setHudMeta && window.__setHudMeta({json});"
+            ));
+        }
+    }
+
     /// Show or hide the overlay. Enabling maps the window the same way startup
     /// does, so the compositor's focus grab happens while the shell owns the
     /// focus and is handed straight back.
@@ -838,6 +888,7 @@ impl InputHud {
             map_input_hud(&self.app, &window)?;
             // A draft from before the HUD was hidden should not reappear.
             let _ = window.eval("window.__setHudText && window.__setHudText('');");
+            let _ = window.eval("window.__setHudMeta && window.__setHudMeta('');");
             Ok(())
         } else {
             window
@@ -953,8 +1004,21 @@ impl TextSink for HudTextSink {
         let outcome = self.inner.commit(device, text);
         if !matches!(outcome, TextOutcome::Failed(_)) {
             self.hud.set("");
+            self.hud.set_meta("");
         }
         outcome
+    }
+
+    fn reset_live_memory(&self, device: &Device) {
+        self.inner.reset_live_memory(device);
+    }
+
+    fn live_meta(&self, _device_id: &str, meta: &str) {
+        self.hud.set_meta(meta);
+    }
+
+    fn insert_mode(&self) -> Option<TextMode> {
+        self.inner.insert_mode()
     }
 }
 
@@ -1010,6 +1074,15 @@ fn build_state(
         .map_err(|error| format!("cannot use {}: {error}", identity_path.display()))?;
     let state = AppState::with_identity(host, port, identity, devices, input, text, approver);
     state.configure_settings(settings.clone());
+    // Sent-text history. A failure to open the file turns the feature off
+    // instead of blocking the server: text must still reach the PC.
+    match palmpad_server::SqliteHistoryStore::open(
+        data_dir.join("history.db"),
+        settings.history_limit,
+    ) {
+        Ok(store) => state.configure_history(Arc::new(store)),
+        Err(error) => tracing::warn!(%error, "history store unavailable; send history is off"),
+    }
     state.configure_apps(palmpad_server::AppRegistry::new(
         palmpad_input::platform_app_control(),
         &settings.apps,
@@ -1297,6 +1370,9 @@ pub fn run() {
             set_send_mode,
             set_hud,
             set_input_hud,
+            history_state,
+            set_history_limit,
+            clear_history,
             begin_input_hud_move,
             end_input_hud_move,
             start_input_hud_drag,

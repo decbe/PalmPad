@@ -28,7 +28,7 @@ const base: TelemetrySnapshot = {
 };
 
 describe("hud config", () => {
-  it("defaults to a faint watermark", () => {
+  it("shows the corner panel by default", () => {
     expect(DEFAULT_HUD).toEqual({ mode: "watermark", opacity: 0.22 });
   });
 
@@ -99,14 +99,11 @@ describe("hud field panel", () => {
     const fields = formatFields(base);
     expect(fields[0]).toEqual({ label: "连接", value: "已连接" });
     expect(fields).toContainEqual({ label: "延迟", value: "18 ms" });
-    expect(fields).toContainEqual({ label: "输入", value: "linux-uinput" });
     expect(fields).toContainEqual({ label: "音频", value: "1200 帧 · 900 KB" });
     expect(fields).toContainEqual({ label: "覆盖", value: "99%" });
     expect(fields).toContainEqual({ label: "欠载", value: "2" });
     expect(fields).toContainEqual({ label: "发送", value: "自动" });
-    expect(fields).toContainEqual({ label: "上屏", value: "5" });
     expect(fields).toContainEqual({ label: "指针", value: "320" });
-    expect(fields).toContainEqual({ label: "按键", value: "12" });
     expect(fields[fields.length - 1]).toEqual({
       label: "速度",
       value: "24 px/s",

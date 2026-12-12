@@ -13,16 +13,20 @@ home screen is the IME text box with a row of PC-selected app shortcuts and a
 single system-audio on/off button in the top bar; the touchpad is the whole
 screen, with laptop-like gestures and a small F-key/navigation keyboard drawer.
 Telemetry (latency, audio frames
-and bytes, underruns, input backend, event counters) is **never hidden**: it is
-an always-on, read-only, semi-transparent field panel in the touchpad's top-right
-corner (one right-aligned row per fact), or a top strip when the PC wants the
-full `PALMPAD_*` line; the PC chooses the form and the tint
-(`settings.json` → `hud`).
+and bytes, underruns, input backend, event counters) is read-only and
+semi-transparent: by default it is a field panel in the touchpad's top-right
+corner (one right-aligned row per fact). The PC can switch it to a top strip
+with the full `PALMPAD_*` line or turn it off (`settings.json` → `hud`).
 
 What the phone does today:
 
 - **Text**: phone IME voice/keyboard → encrypted `text_commit` → PC insertion
-  (clipboard+paste, Unicode typing or direct diff).
+  (clipboard+paste, Unicode typing or direct diff). On Linux the phone can also
+  **bind the PC's focused input field** (AT-SPI): as you type, correct or delete
+  on the phone, the target field follows live; edits typed on the PC flow back
+  to the phone while its draft is idle. Binding is explicit, requires the
+  `fields` scope, never touches password fields, and pauses instead of
+  overwriting when the PC user moves the caret or edits the same field.
 - **App switching**: the PC discovers its applications and the user ticks the
   ones to expose; the phone shows only `{id, name, icon?}` and sends
   `app_activate`. Linux resolves each `.desktop` `Icon=` through the icon theme
@@ -52,9 +56,10 @@ them.
 messages, the `files` scope and their tests all remain; the phone simply has no
 entry point for them yet, so they can be re-exposed without protocol work.
 
-`PROTOCOL_VERSION` is **3**: the PalmPad rebrand rotates the lane KDF salt, and
-the removed messages plus the new app messages are a breaking change. An old
-cached page receives an explicit `unsupported`.
+`PROTOCOL_VERSION` is **4**: v4 drops the audio source choice, and live text
+(`text_live_v1`) is negotiated through Hello capabilities without a version
+bump. An old cached page receives an explicit `unsupported` only when the
+versions differ; older phones simply do not see the binding UI.
 
 What is implemented:
 

@@ -348,6 +348,11 @@ impl UinputBackend {
         self.with(|injector| injector.type_text(text))
     }
 
+    /// uinput can only emit characters present in its fixed ASCII keymap.
+    pub fn can_type(&self, text: &str) -> bool {
+        text.chars().all(|ch| ascii_key(ch).is_some())
+    }
+
     pub fn button(&self, button: u8, down: bool) -> InputResult<()> {
         self.with(|injector| injector.button(button, down))
     }
