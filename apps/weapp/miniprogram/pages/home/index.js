@@ -538,6 +538,7 @@ Page({
   },
 
   takeControl() {
+    this.setData({ error: "", warning: "", leaseBlocked: false });
     if (this.session) this.session.takeControl();
   },
 
@@ -551,6 +552,7 @@ Page({
         this.session.forgetServer(server.pk);
       }
     }
+    this.setData({ error: "", warning: "", leaseBlocked: false, sheet: null });
   },
 
   // ---------- session sheet ----------
@@ -585,7 +587,7 @@ Page({
 
   disconnectSession() {
     if (this.session) this.session.disconnect();
-    this.setData({ sheet: null });
+    this.setData({ sheet: null, error: "", warning: "", leaseBlocked: false });
   },
 
   retryConnection() {
@@ -594,8 +596,8 @@ Page({
   },
 
   takeControlFromSheet() {
+    this.setData({ sheet: null, error: "", warning: "", leaseBlocked: false });
     if (this.session) this.session.takeControl();
-    this.setData({ sheet: null });
   },
 
   clearPairingFromSheet() {
