@@ -139,6 +139,10 @@
   let heldLeft = $state(false);
   let heldRight = $state(false);
 
+  // Touchpad drag latch: keeps the left button down until the button is
+  // tapped again, so one hand can drag without holding a second control.
+  let dragLocked = $state(false);
+
   let keyboardOpen = $state(true);
   let keyboardPage = $state<KeyboardPage>("nav");
   let padLongPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -368,6 +372,7 @@
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibility);
       discoveryHandle?.stop();
+      releaseDrag(true);
       client?.close();
     };
   });
@@ -452,7 +457,12 @@
   }
 
   function onVisibility(): void {
-    if (document.visibilityState !== "visible" || manualClose) return;
+    if (document.visibilityState !== "visible") {
+      // Leaving the page must not leave the PC's left button held down.
+      releaseDrag(true);
+      return;
+    }
+    if (manualClose) return;
     if (phase === "closed") scheduleReconnect(true);
     void probeSaved();
   }
@@ -573,6 +583,7 @@
     manualClose = false;
     lastAttemptAt = Date.now();
     clearReconnect();
+    releaseDrag(true);
     currentPk = candidate.pk || null;
     connectMs = null;
     error = "";
@@ -621,6 +632,7 @@
               } else if (state === "closed" && established) {
                 phase = "closed";
                 status = "已断开";
+                releaseDrag(true);
                 padCancel();
                 scheduleReconnect();
               }
@@ -812,6 +824,7 @@
   function cancelPairing(): void {
     manualClose = true;
     clearReconnect();
+    releaseDrag(true);
     client?.close();
     client = null;
     connecting = false;
@@ -825,6 +838,7 @@
     manualClose = true;
     clearReconnect();
     stopAudio();
+    releaseDrag(true);
     padCancel();
     client?.close();
     client = null;
@@ -991,6 +1005,9 @@
 
   function handlePad(events: TouchpadEvent[], speed = 0, point?: { x: number; y: number }): void {
     for (const event of events) {
+      // Drag mode owns the left button. A stray tap or tap-drag must not click
+      // or silently release the latch while the other finger is moving.
+      if (dragLocked && (event.kind === "click" || event.kind === "button")) continue;
       counters.pointer += 1;
       switch (event.kind) {
         case "move": {
@@ -1152,16 +1169,51 @@
     railActive = false;
   }
 
-  /* ---------- 实体左右键 ---------- */
+  /* ---------- 拖拽锁 / 实体左右键 ---------- */
+
+  function toggleDrag(): void {
+    if (!connected) return;
+    if (dragLocked) {
+      releaseDrag();
+      return;
+    }
+    // The bar's left button may already be down; the latch takes ownership
+    // instead of sending a second press that would need its own release.
+    const alreadyDown = heldLeft;
+    heldLeft = false;
+    dragLocked = true;
+    counters.pointer += 1;
+    if (!alreadyDown) client?.mouseButton("left", true);
+    haptic(12);
+    feedback("拖拽中 · 再点结束");
+  }
+
+  function releaseDrag(quiet = false): void {
+    if (!dragLocked) return;
+    dragLocked = false;
+    counters.pointer += 1;
+    client?.mouseButton("left", false);
+    if (!quiet) {
+      haptic(7);
+      feedback("拖拽结束");
+    }
+  }
 
   function mouseBtnDown(button: "left" | "right", event: PointerEvent): void {
     if (!connected) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    if (button === "left") heldLeft = true;
-    else heldRight = true;
+    // Pressing the bar's left button takes over from the drag latch, so its
+    // release still ends with exactly one button-up.
+    const wasLocked = button === "left" && dragLocked;
+    if (button === "left") {
+      dragLocked = false;
+      heldLeft = true;
+    } else {
+      heldRight = true;
+    }
     haptic(8);
     counters.pointer += 1;
-    client?.mouseButton(button, true);
+    if (!wasLocked) client?.mouseButton(button, true);
   }
 
   function mouseBtnUp(button: "left" | "right", event: PointerEvent): void {
@@ -1192,6 +1244,7 @@
     manualClose = true;
     clearReconnect();
     stopAudio();
+    releaseDrag(true);
     client?.close();
     client = null;
     const pk = currentPk;
@@ -1486,6 +1539,7 @@
             class="pad"
             class:touched={padTouched}
             class:has-rail={prefs.scrollRail}
+            class:drag-locked={dragLocked}
             bind:this={padEl}
             onpointerdown={padDown}
             onpointermove={padMove}
@@ -1547,20 +1601,25 @@
               class="pad-keys"
               class:shifted={prefs.scrollRail}
               role="group"
-              aria-label="触控区快捷按键"
+              aria-label="触控区拖拽控制"
               onpointerdown={(e) => e.stopPropagation()}
             >
-              <button type="button" class="pad-key" onclick={() => press("backspace")} aria-label="退格">
+              <button
+                type="button"
+                class="pad-key pad-drag"
+                class:on={dragLocked}
+                aria-pressed={dragLocked}
+                aria-label={dragLocked ? "结束拖拽" : "开启拖拽"}
+                disabled={!connected}
+                onclick={toggleDrag}
+              >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
-                  <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
+                  <path d="M18 11V6a2 2 0 0 0-4 0v5" />
+                  <path d="M14 10V4a2 2 0 0 0-4 0v7" />
+                  <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
+                  <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
                 </svg>
-              </button>
-              <button type="button" class="pad-key" onclick={() => press("enter")} aria-label="回车">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
-                  <path d="m9 11.5-4 4 4 4" />
-                </svg>
+                <span>{dragLocked ? "拖拽中" : "拖拽"}</span>
               </button>
             </div>
           </div>

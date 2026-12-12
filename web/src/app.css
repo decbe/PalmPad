@@ -615,6 +615,40 @@ button {
 }
 .pad-key svg { display: block; }
 .pad-key:active { transform: scale(0.93); background: var(--surface-2); }
+.pad-key:disabled {
+  opacity: 0.45;
+  box-shadow: none;
+}
+.pad-key:disabled:active { transform: none; background: var(--surface); }
+
+/* 拖拽锁：点按保持左键，再点释放 */
+.pad-drag {
+  gap: 6px;
+  min-width: 84px;
+  padding: 0 11px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.pad-drag svg { flex: 0 0 auto; }
+.pad-drag.on {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--accent-ink);
+  box-shadow:
+    0 2px 12px var(--accent-soft),
+    0 0 0 4px var(--accent-soft);
+}
+.pad-drag.on:active { background: var(--accent-strong); }
+
+.pad.drag-locked {
+  border-color: var(--accent-strong);
+  box-shadow:
+    inset 0 0 0 2px var(--accent-soft),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    inset 0 -14px 30px var(--pad-inset),
+    0 6px 18px rgba(15, 23, 42, 0.06);
+}
 
 /* 实体左/中/右键栏 */
 .mouse-bar {
