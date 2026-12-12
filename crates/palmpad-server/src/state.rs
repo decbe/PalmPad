@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use palmpad_core::{ControlMessage, ErrorMessage, TextResult, TextSyncState};
+use palmpad_core::{AudioCodec, ControlMessage, ErrorMessage, TextResult, TextSyncState};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
 use palmpad_media::{AudioFormat, AudioSourceFactory};
@@ -31,7 +31,7 @@ pub const MEDIA_TICKET_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaTicketKind {
     /// System audio only: the ticket carries no source choice.
-    Audio { bitrate: u32 },
+    Audio { bitrate: u32, codec: AudioCodec },
 }
 
 /// Why a media stream's lease is (or is not) still valid.
@@ -721,6 +721,7 @@ impl AppState {
         device_id: &str,
         caller_generation: u64,
         bitrate: u32,
+        codec: AudioCodec,
     ) -> Option<String> {
         self.audio_factory()?;
         let device = self.devices.find_by_id(device_id)?;
@@ -755,6 +756,7 @@ impl AppState {
                 handshake_hash,
                 kind: MediaTicketKind::Audio {
                     bitrate: bitrate.clamp(16_000, 128_000),
+                    codec,
                 },
                 expires_at: now + MEDIA_TICKET_TTL,
                 session_generation,
@@ -881,16 +883,20 @@ mod tests {
         let (_rx, generation) = state.register_session(&id, &[3u8; 32]);
         // A stale generation cannot mint a ticket.
         assert!(state
-            .issue_audio_ticket(&id, generation.wrapping_add(1), 48_000)
+            .issue_audio_ticket(&id, generation.wrapping_add(1), 48_000, AudioCodec::Opus)
             .is_none());
 
-        let first = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let first = state
+            .issue_audio_ticket(&id, generation, 48_000, AudioCodec::Opus)
+            .unwrap();
         let redeemed = state.redeem_media_ticket(&first).unwrap();
         assert_eq!(redeemed.audio_epoch, 2);
         assert!(state.media_lease_current(&id, generation, 2));
 
         // A newer ticket bumps the lease; the old stream is no longer valid.
-        let second = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let second = state
+            .issue_audio_ticket(&id, generation, 48_000, AudioCodec::Opus)
+            .unwrap();
         assert!(!state.media_lease_current(&id, generation, 2));
         assert!(state.media_lease_current(&id, generation, 3));
         let redeemed = state.redeem_media_ticket(&second).unwrap();
@@ -899,7 +905,9 @@ mod tests {
         // Removing the control session invalidates the lease and any new ticket.
         assert!(state.unregister_session(&id, generation));
         assert!(!state.media_lease_current(&id, generation, 3));
-        assert!(state.issue_audio_ticket(&id, generation, 48_000).is_none());
+        assert!(state
+            .issue_audio_ticket(&id, generation, 48_000, AudioCodec::Opus)
+            .is_none());
     }
 
     #[test]

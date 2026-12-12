@@ -1,0 +1,276 @@
+<view class="page">
+  <view class="topbar" style="padding-top: {{statusBarHeight}}px; padding-right: {{capsuleRight}}px;">
+    <view class="brand">PalmPad</view>
+    <view class="pill status-pill">
+      <view class="dot {{statusDot}}"></view>
+      <text class="truncate">{{statusText}}</text>
+    </view>
+    <view class="grow"></view>
+    <button wx:if="{{connected}}" class="icon-btn {{snapshot.audio.on ? 'on' : ''}}" bindtap="onToggleAudio" aria-label="电脑音频">♪</button>
+    <button wx:if="{{connected}}" class="icon-btn" bindtap="onOpenApps" aria-label="应用">▦</button>
+    <button class="icon-btn" bindtap="onOpenSettings" aria-label="设置">⚙</button>
+  </view>
+
+  <view wx:if="{{bootError}}" class="boot-error card">
+    <text class="boot-title">初始化失败</text>
+    <text class="muted">{{bootError}}</text>
+    <text class="hint">请确认微信为最新版本，然后重新打开小程序。</text>
+  </view>
+
+  <view wx:if="{{!snapshot && !bootError}}" class="boot card">
+    <view class="logo">P</view>
+    <text class="boot-title">正在启动 PalmPad…</text>
+    <text class="muted">准备安全随机数与本地身份</text>
+  </view>
+
+  <block wx:if="{{snapshot}}">
+    <!-- Setup: discovery / scan / manual -->
+    <scroll-view wx:if="{{!connected && !pairing}}" scroll-y class="setup" style="padding-top: {{statusBarHeight + 64}}px;">
+      <view class="hero">
+        <view class="logo">P</view>
+        <view class="hero-copy">
+          <text class="hero-title">手机即触控板</text>
+          <text class="hero-sub">文本、手势、应用与电脑音频，扫码或发现即用</text>
+        </view>
+      </view>
+
+      <view class="card setup-card">
+        <view class="row section-head">
+          <text class="section-title">发现电脑</text>
+          <view class="grow"></view>
+          <button class="btn small ghost" bindtap="onDiscover">重新发现</button>
+        </view>
+        <view wx:if="{{snapshot.discovered.length === 0}}" class="empty">
+          正在寻找同一 Wi-Fi 下的电脑…也可以扫码或手动输入地址。
+        </view>
+        <view
+          wx:for="{{snapshot.discovered}}"
+          wx:key="key"
+          class="device-row"
+          data-key="{{item.key}}"
+          bindtap="onConnectDevice"
+        >
+          <view class="device-main">
+            <text class="device-name">{{item.name}}</text>
+            <text class="device-sub">{{item.fp}} · {{item.host}}:{{item.port}}</text>
+          </view>
+          <view class="pill {{item.reachable ? 'reachable' : ''}}">{{item.paired ? '已配对' : '未配对'}}</view>
+        </view>
+
+        <view class="divider"></view>
+        <button class="btn primary" bindtap="onScan">扫码连接电脑</button>
+        <button class="btn ghost" bindtap="onToggleManual">手动输入地址</button>
+
+        <view wx:if="{{showManual}}" class="manual">
+          <input class="input" placeholder="电脑 IP，例如 192.168.1.20" value="{{manualHost}}" bindinput="onManualHost" />
+          <input class="input" type="number" placeholder="端口 12000" value="{{manualPort}}" bindinput="onManualPort" />
+          <input class="input" placeholder="配对令牌（可选，扫二维码时自动带上）" value="{{manualToken}}" bindinput="onManualToken" />
+          <button class="btn" bindtap="onManualConnect">连接</button>
+        </view>
+
+        <view wx:if="{{snapshot.servers.length}}" class="saved">
+          <view class="divider"></view>
+          <text class="section-title">已配对</text>
+          <view wx:for="{{snapshot.servers}}" wx:key="pk" class="device-row static">
+            <view class="device-main">
+              <text class="device-name">{{item.name}}</text>
+              <text class="device-sub">{{item.fp}} · {{item.host}}:{{item.port}}</text>
+            </view>
+            <button class="btn small ghost" data-pk="{{item.pk}}" bindtap="onForget">忘记</button>
+          </view>
+        </view>
+
+        <view class="hint">
+          手机与电脑需在同一 Wi-Fi；电脑需运行 PalmPad，并允许局域网访问。首次配对时电脑会显示 6 位确认码。
+        </view>
+        <button class="btn ghost small" bindtap="onOpenDiagnostics">连接诊断</button>
+      </view>
+    </scroll-view>
+
+    <!-- Pairing: SAS -->
+    <view wx:if="{{pairing}}" class="pairing-wrap">
+      <view class="card pairing">
+        <text class="pairing-kicker">配对码</text>
+        <text class="sas">{{snapshot.sas}}</text>
+        <text class="pairing-text">请在电脑上的 PalmPad 窗口确认同样的 6 位数字。</text>
+        <view class="pairing-dots">
+          <view class="dot warn"></view>
+          <text class="muted">等待电脑确认…</text>
+        </view>
+        <button class="btn ghost" bindtap="onCancelPairing">取消</button>
+      </view>
+    </view>
+
+    <!-- Connected: full-screen pad + composer -->
+    <block wx:if="{{connected}}">
+      <view
+        id="pad"
+        class="pad"
+        bindtouchstart="onPadStart"
+        catchtouchmove="onPadMove"
+        bindtouchend="onPadEnd"
+        bindtouchcancel="onPadCancel"
+      >
+        <view class="pad-glow"></view>
+        <view class="pad-hint" wx:if="{{!padUsed}}">轻点左键 · 长按右键 · 双指滚动 · 三指滑动</view>
+
+        <view wx:if="{{snapshot.hud.mode === 'watermark'}}" class="hud" style="opacity: {{snapshot.hud.opacity}}; top: {{statusBarHeight + 72}}px;">
+          <view wx:for="{{snapshot.hudFields}}" wx:key="label" class="hud-row">
+            <text class="hud-value">{{item.value}}</text>
+            <text class="hud-label">{{item.label}}</text>
+          </view>
+        </view>
+
+        <view wx:if="{{snapshot.hud.mode === 'strip'}}" class="hud-strip" style="top: {{statusBarHeight + 72}}px;">
+          <text>{{snapshot.telemetry.connected ? '已连接' : '未连接'}} · {{snapshot.telemetry.latencyMs === null ? '—' : snapshot.telemetry.latencyMs + 'ms'}} · 指针 {{snapshot.telemetry.pointerEvents}}</text>
+        </view>
+      </view>
+
+      <view wx:if="{{snapshot.file}}" class="file-card card" style="bottom: calc(230rpx + env(safe-area-inset-bottom) + {{keyboardHeight}}px);">
+        <view class="row">
+          <text class="grow truncate">{{snapshot.file.name}}</text>
+          <text class="muted">{{snapshot.file.state}}</text>
+        </view>
+        <progress class="file-progress" percent="{{filePercent}}" activeColor="#6f9bff" backgroundColor="rgba(255,255,255,0.12)" border-radius="4" />
+        <view class="row file-actions">
+          <text class="muted">{{filePercent}}%</text>
+          <view class="grow"></view>
+          <button wx:if="{{snapshot.file.state === 'uploading'}}" class="btn small ghost" bindtap="onCancelFile">取消</button>
+          <button wx:else class="btn small ghost" bindtap="onClearFile">关闭</button>
+        </view>
+      </view>
+
+      <view class="composer card" style="bottom: calc(20rpx + env(safe-area-inset-bottom) + {{keyboardHeight}}px);">
+        <view class="composer-row">
+          <textarea
+            class="composer-input"
+            value="{{text}}"
+            placeholder="发送到电脑…"
+            maxlength="-1"
+            auto-height
+            show-confirm-bar="{{false}}"
+            confirm-type="send"
+            adjust-position="{{false}}"
+            cursor-spacing="24"
+            bindinput="onInput"
+            bindconfirm="onSend"
+          />
+          <button class="send-btn" bindtap="onSend" loading="{{sending}}">发送</button>
+        </view>
+        <view class="composer-tools">
+          <button class="tool" bindtap="onPaste">粘贴</button>
+          <button class="tool" bindtap="onChooseFile">文件</button>
+          <button class="tool" bindtap="onOpenHistory">历史</button>
+          <button class="tool" bindtap="onToggleKeyboard">键盘</button>
+          <view class="grow"></view>
+          <button class="tool {{snapshot.autoSend ? 'on' : ''}}" bindtap="onToggleAutoSend">回车 {{snapshot.autoSend ? '开' : '关'}}</button>
+        </view>
+      </view>
+    </block>
+
+    <view wx:if="{{snapshot.error}}" class="banner error">{{snapshot.error}}</view>
+    <view wx:if="{{snapshot.warning}}" class="banner warn">{{snapshot.warning}}</view>
+    <view wx:if="{{snapshot.toast}}" class="toast">{{snapshot.toast}}</view>
+
+    <!-- Apps sheet -->
+    <view wx:if="{{showApps}}" class="sheet-mask" bindtap="onCloseApps"></view>
+    <view wx:if="{{showApps}}" class="sheet">
+      <view class="sheet-title">
+        <text>应用</text>
+        <button class="icon-btn" bindtap="onCloseApps">×</button>
+      </view>
+      <scroll-view scroll-y class="app-scroll">
+        <view wx:if="{{snapshot.apps.length === 0}}" class="empty">
+          电脑还没有暴露应用快捷方式。在电脑端 PalmPad 里勾选要显示的应用。
+        </view>
+        <view class="app-grid">
+          <view
+            wx:for="{{snapshot.apps}}"
+            wx:key="id"
+            class="app-item"
+            data-id="{{item.id}}"
+            bindtap="onActivateApp"
+          >
+            <image wx:if="{{item.icon}}" class="app-icon" src="{{item.icon}}" mode="aspectFit" />
+            <view wx:else class="app-icon app-icon-fallback">{{item.initial}}</view>
+            <text class="app-name truncate">{{item.name}}</text>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+
+    <!-- History sheet -->
+    <view wx:if="{{showHistory}}" class="sheet-mask" bindtap="onCloseHistory"></view>
+    <view wx:if="{{showHistory}}" class="sheet">
+      <view class="sheet-title">
+        <text>发送历史</text>
+        <button class="icon-btn" bindtap="onCloseHistory">×</button>
+      </view>
+      <scroll-view scroll-y class="history-scroll">
+        <view wx:if="{{snapshot.history.length === 0}}" class="empty">还没有发送记录。</view>
+        <view wx:for="{{snapshot.history}}" wx:key="id" class="history-row">
+          <view class="grow">
+            <text class="history-text">{{item.text}}</text>
+            <text class="history-sub">{{item.appLabel}} · {{item.when}}</text>
+          </view>
+          <button class="btn small ghost" data-text="{{item.text}}" bindtap="onResendHistory">再次发送</button>
+          <button class="btn small ghost" data-text="{{item.text}}" bindtap="onCopyHistory">复制</button>
+        </view>
+      </scroll-view>
+    </view>
+
+    <!-- Keyboard sheet -->
+    <view wx:if="{{showKeyboard}}" class="sheet-mask" bindtap="onCloseKeyboard"></view>
+    <view wx:if="{{showKeyboard}}" class="sheet keyboard-sheet">
+      <view class="sheet-title">
+        <text>键盘</text>
+        <button class="icon-btn" bindtap="onCloseKeyboard">×</button>
+      </view>
+      <view class="key-row">
+        <button
+          wx:for="{{keyboard.mods}}"
+          wx:key="key"
+          class="key mod {{keyboard.active[item.key] ? 'on' : ''}}"
+          data-key="{{item.key}}"
+          bindtouchstart="onModDown"
+          bindtouchend="onModUp"
+          bindtouchcancel="onModUp"
+        >{{item.label}}</button>
+        <button wx:for="{{keyboard.edge}}" wx:key="*this" class="key" data-key="{{item}}" bindtap="onKey">{{keyboard.labels[item]}}</button>
+      </view>
+      <view class="key-row">
+        <button wx:for="{{keyboard.actions}}" wx:key="*this" class="key" data-key="{{item}}" bindtap="onKey">{{keyboard.labels[item]}}</button>
+      </view>
+      <view class="key-row">
+        <button
+          wx:for="{{keyboard.combos}}"
+          wx:key="key"
+          class="key combo"
+          data-key="{{item.key}}"
+          bindtap="onCombo"
+        >{{item.modLabel}} {{item.keyLabel}}</button>
+      </view>
+      <view class="hint">按住 Ctrl/Alt/Shift 再点其他键可组合；松开修饰键后恢复。</view>
+    </view>
+
+    <!-- Diagnostics sheet -->
+    <view wx:if="{{showDiagnostics}}" class="sheet-mask" bindtap="onCloseDiagnostics"></view>
+    <view wx:if="{{showDiagnostics}}" class="sheet">
+      <view class="sheet-title">
+        <text>连接诊断</text>
+        <button class="icon-btn" bindtap="onCloseDiagnostics">×</button>
+      </view>
+      <view class="diag-row"><text class="muted">基础库</text><text>{{snapshot.sdkVersion}}</text></view>
+      <view class="diag-row"><text class="muted">本机 IP</text><text>{{snapshot.localIp || '未知'}}</text></view>
+      <view class="diag-row"><text class="muted">电脑</text><text>{{snapshot.server ? snapshot.server.host + ':' + snapshot.server.port : '未连接'}}</text></view>
+      <view class="diag-row"><text class="muted">实时音频</text><text>{{snapshot.capabilities.webAudio ? '支持' : '不支持'}}</text></view>
+      <view class="diag-row"><text class="muted">UDP 发现</text><text>{{snapshot.capabilities.udp ? '支持' : '不支持'}}</text></view>
+      <view class="diag-row"><text class="muted">安全随机数</text><text>{{snapshot.capabilities.bigint ? '就绪' : '异常'}}</text></view>
+      <view class="diag-row"><text class="muted">最近错误</text><text class="diag-error">{{snapshot.error || '无'}}</text></view>
+      <view class="hint">
+        连接失败时检查：手机和电脑同一 Wi-Fi、电脑防火墙放行 12000–12099/TCP 与 12001/UDP、iOS 允许微信访问「本地网络」。
+      </view>
+      <button wx:if="{{connected}}" class="btn ghost" bindtap="onDisconnect">断开连接</button>
+    </view>
+  </block>
+</view>

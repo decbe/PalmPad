@@ -194,3 +194,16 @@ run on hardware; the tray exists on Linux and is compile-level only on
 Windows/macOS; the iOS shell still needs the missing macOS toolchain. The
 plan's own estimate is 9–13 months for two people; this workspace is not there
 yet.
+## Addendum 2026-12-13 — WeChat mini program
+
+Out of the original milestone plan, a full WeChat mini program client was
+added on branch `decbe/wechat-mini-program`: `apps/weapp` (native
+WXML/WXSS/JS), `web/src/weapp` (adapter, session, PCM player), an esbuild
+bundle pipeline, and a PCM s16le media branch on the server. It covers text,
+the full touchpad gesture set, apps, history, HUD, file upload and foreground
+PC audio; live text binding and microphone capture are not implemented.
+Automated coverage: 112 web tests (including a fake-`wx` end-to-end run against
+the real CLI and a fake-WebAudio PCM player test) and 286 Rust tests with all
+features. The remaining work is manual: DevTools in the Win10 VM, a physical
+phone on the same Wi-Fi, firewall/local-network permissions and the WeChat
+developer/experience membership. See `docs/weapp.md`.

@@ -9,6 +9,7 @@
 
 import { sha256 } from "@noble/hashes/sha256";
 import { hex, toBase64Url } from "./bytes";
+import { browserStorage, type StorageLike } from "./storageLike";
 
 const SERVERS_KEY = "palmpad.servers.v1";
 const MAX_SERVERS = 20;
@@ -43,9 +44,11 @@ export function shortFingerprint(pk: Uint8Array): string {
   return hex(sha256(pk)).slice(0, 16).toUpperCase();
 }
 
-export function loadServers(): KnownServer[] {
+export function loadServers(storage?: StorageLike): KnownServer[] {
+  const target = storage ?? browserStorage();
+  if (!target) return [];
   try {
-    const raw = localStorage.getItem(SERVERS_KEY);
+    const raw = target.getItem(SERVERS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as StoredList;
     if (!Array.isArray(parsed.servers)) return [];
@@ -55,33 +58,35 @@ export function loadServers(): KnownServer[] {
   }
 }
 
-export function saveServers(servers: KnownServer[]): void {
+export function saveServers(servers: KnownServer[], storage?: StorageLike): void {
+  const target = storage ?? browserStorage();
+  if (!target) return;
   try {
     const value: StoredList = { version: 1, servers: servers.slice(0, MAX_SERVERS) };
-    localStorage.setItem(SERVERS_KEY, JSON.stringify(value));
+    target.setItem(SERVERS_KEY, JSON.stringify(value));
   } catch {
     // Private mode or quota: the pairing still works for this page load.
   }
 }
 
 /** Insert or replace by public key; most recent first. */
-export function upsertServer(server: KnownServer): KnownServer[] {
-  const next = loadServers().filter((item) => item.pk !== server.pk);
+export function upsertServer(server: KnownServer, storage?: StorageLike): KnownServer[] {
+  const next = loadServers(storage).filter((item) => item.pk !== server.pk);
   next.unshift(server);
   const trimmed = next.slice(0, MAX_SERVERS);
-  saveServers(trimmed);
+  saveServers(trimmed, storage);
   return trimmed;
 }
 
-export function removeServer(pk: string): KnownServer[] {
-  const next = loadServers().filter((item) => item.pk !== pk);
-  saveServers(next);
+export function removeServer(pk: string, storage?: StorageLike): KnownServer[] {
+  const next = loadServers(storage).filter((item) => item.pk !== pk);
+  saveServers(next, storage);
   return next;
 }
 
 /** Move the pre-multi-server pairing into the list on first load. */
-export function migrateLegacy(pairing: LegacyPairing): KnownServer[] {
-  const current = loadServers();
+export function migrateLegacy(pairing: LegacyPairing, storage?: StorageLike): KnownServer[] {
+  const current = loadServers(storage);
   if (current.length > 0) return current;
   if (!pairing.deviceId || !pairing.serverPublicKey || pairing.serverPublicKey.length !== 32) {
     return current;
@@ -97,7 +102,7 @@ export function migrateLegacy(pairing: LegacyPairing): KnownServer[] {
     deviceId: pairing.deviceId,
     lastOk: Date.now(),
   };
-  saveServers([entry]);
+  saveServers([entry], storage);
   return [entry];
 }
 

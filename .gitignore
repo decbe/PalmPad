@@ -1,4 +1,5 @@
 /target
+/node_modules
 /web/node_modules
 /web/dist
 /web/.vite
@@ -13,6 +14,9 @@
 /apps/mobile/signing/
 /apps/mobile/src-tauri/gen/android/keystore.properties
 /apps/mobile/src-tauri/gen/android/local.properties
+# WeChat DevTools local settings
+/apps/weapp/project.private.config.json
+/apps/weapp/miniprogram/lib/*.map
 *.log
 .DS_Store
 .idea/

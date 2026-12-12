@@ -1,0 +1,23 @@
+{
+  "pages": [
+    "pages/home/index",
+    "pages/settings/index"
+  ],
+  "window": {
+    "navigationStyle": "custom",
+    "navigationBarTextStyle": "white",
+    "navigationBarBackgroundColor": "#0b0d10",
+    "backgroundColor": "#0b0d10",
+    "backgroundTextStyle": "dark",
+    "darkmode": true
+  },
+  "style": "v2",
+  "sitemapLocation": "sitemap.json",
+  "lazyCodeLoading": "requiredComponents",
+  "darkmode": true,
+  "themeLocation": "theme.json",
+  "networkTimeout": {
+    "connectSocket": 10000,
+    "request": 10000
+  }
+}

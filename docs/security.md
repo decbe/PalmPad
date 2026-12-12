@@ -287,12 +287,13 @@ Lock, `getUserMedia`), the server can generate a local CA and certificate. The
 phone installs the CA once. This is optional because it adds friction; the
 native shell does not need it.
 
-### Relay / mini program (future)
+### Relay (not implemented)
 
 A relay only forwards opaque lane frames. It can see room IDs, timing, and
 frame sizes, but not text, keys, files or audio content. The pairing
 QR for relay mode carries the PC static key, so the relay cannot MITM the
-handshake.
+handshake. The WeChat mini program connects directly on the LAN today; it
+does not depend on a relay.
 
 ---
 
@@ -316,9 +317,8 @@ handshake.
    short pairing window. This is a detection control, not prevention.
 2. **PWA page tampering on HTTP.** Documented; native shell or optional HTTPS.
 3. **iOS local network permission.** If WeChat/system denies it, a LAN
-   connection can time out silently; the client needs a 3-second timeout and a
-   clear permission hint (relevant to the future mini program, not the native
-   shell).
+   connection can time out silently; the mini program uses short timeouts and
+   shows a permission hint when UDP/TCP discovery and probes all fail.
 4. **No post-quantum protection in v2.** X25519/ChaCha20 only. A hybrid
    X25519+ML-KEM handshake can be added later without changing the message
    schema.

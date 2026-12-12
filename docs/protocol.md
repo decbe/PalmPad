@@ -3,7 +3,10 @@
 Status: implemented. v2 removed the ASR, window-preview, clipboard-control and
 panel messages, and added app switching. v4 drops the audio source choice:
 `audio_start` always streams the PC's system audio, never its microphone. The
-Rust server, the PWA and the native host share this document.
+Rust server, the PWA, the native host and the WeChat mini program share this
+document. Audio gained an optional `codec` field (`opus` or `pcm_s16_le`)
+without a version bump; clients that omit it keep the Opus stream. The
+mini program asks for PCM because it has no Opus decoder.
 
 This document is the single alignment source for the Rust server, the native
 mobile host, and the PWA. The TypeScript types are generated from the Rust
@@ -277,17 +280,26 @@ The PC → phone stream uses a one-time ticket:
 
 | type | direction | fields |
 |---|---|---|
-| `audio_start` | phone → PC | `sample_rate`, `channels`, `frame_ms`, `bitrate` |
-| `audio_ticket` | PC → phone | `ticket`, `sample_rate`, `channels`, `frame_ms`, `bitrate`, `expires_ms` |
+| `audio_start` | phone → PC | `sample_rate`, `channels`, `frame_ms`, `bitrate`, `codec?` |
+| `audio_ticket` | PC → phone | `ticket`, `sample_rate`, `channels`, `frame_ms`, `bitrate`, `expires_ms`, `codec` |
 | `audio_stop` | phone → PC | `stream` |
 | `audio_level` | PC → phone | `stream`, `rms` |
 
-Audio packets travel on the media lane as Opus (`kind 0x10`), 20 ms frames at
-48 kHz mono. There is no source field: the PC always captures the default
-sink's monitor (system audio), never a microphone. `audio_start` requires the
-`audio` scope; the ticket is spent by a `/ws/media?ticket=…` upgrade and cannot
-be replayed. A build without the `audio` cargo feature answers with a text
-frame saying the encoder is missing instead of opening the lane.
+`codec` is `opus` (the default when omitted) or `pcm_s16_le`. The PWA and the
+native shell omit it and receive Opus (`kind 0x10`). The WeChat mini program
+sends `pcm_s16_le` and receives raw little-endian signed 16-bit samples
+(`kind 0x11`), because it has no Opus decoder; the PC skips the encoder in that
+mode and the ticket echoes the chosen codec so the client can verify it.
+
+Audio packets travel on the media lane, 20 ms frames at 48 kHz mono. Opus
+frames (`kind 0x10`) carry the encoded packet; PCM frames (`kind 0x11`) carry
+960 samples = 1920 bytes. There is no source field: the PC always captures the
+default sink's monitor (system audio), never a microphone. `audio_start`
+requires the `audio` scope; the ticket is spent by a `/ws/media?ticket=…`
+upgrade and cannot be replayed. A build without the `audio` cargo feature
+answers with a text frame saying the encoder is missing instead of opening the
+lane. `sample_rate`/`channels` are advisory: the current server always produces
+48 kHz mono and clients must follow the ticket.
 
 A media ticket is a lease on the control session that minted it: closing that
 session, replacing it with a newer session, or issuing a newer ticket for the
@@ -326,7 +338,7 @@ Total: 10 bytes. At 120 Hz that is ~1.2 KB/s before AEAD.
 
 ```
 offset  size  field
-0       1     kind (0x10 Opus)
+0       1     kind (0x10 Opus, 0x11 PCM s16le LE)
 1       1     stream id
 2       4     seq (u32 BE)
 6       8     pts_ms (u64 BE)
@@ -334,7 +346,8 @@ offset  size  field
 15      ...   payload
 ```
 
-Total header: 15 bytes.
+Total header: 15 bytes. PCM payloads are `channels × samples_per_channel × 2`
+bytes with no container header; the ticket supplies the format.
 
 ---
 
@@ -443,12 +456,33 @@ used for the QR URI, mDNS SRV and beacon reply.
 
 ---
 
-## 9. Mini program note (future, not MVP)
+## 9. WeChat mini program client
 
-The WeChat LAN exception lets a released mini program connect to
-`ws://192.168.x.x:port` when the phone and PC are on the same subnet and the IP
-is not the phone's own. That is enough for text/control/files. It is **not**
-enough for the full product: WeChat suspends the JS thread 5 s after background,
-`live-player` cannot carry our Opus stream, and iOS has no mDNS. If a mini
-program client is built later, it should reuse the control/bulk messages and
-leave audio playback to the native app.
+`apps/weapp` is a full companion client built with native WXML/WXSS/JS. It
+speaks the same v4 protocol: `hello` carries `role: "phone"` and
+`capabilities: ["text", "pointer", "apps", "files", "audio_pcm_v1"]`.
+There is no separate endpoint and no Origin/User-Agent check.
+
+- **Transport**: `wx.connectSocket` to `ws://IP:port/ws/control` and, after the
+  ticket, `/ws/media`. The WeChat LAN exception permits plain `ws://` to a
+  same-subnet, non-local IP; TLS and server-domain checks are not involved.
+- **Crypto**: the shared TypeScript Noise/lane implementation, bundled with
+  esbuild. A runtime polyfill installs `TextEncoder`/`TextDecoder` and a
+  synchronous `crypto.getRandomValues` backed by an asynchronously refilled
+  pool from `wx.getRandomValues`. X25519 requires BigInt, so the target base
+  library is 2.24.0.
+- **Audio**: requests `codec: "pcm_s16_le"` and plays `kind 0x11` frames with
+  `wx.createWebAudioContext`. It is foreground-only: WeChat suspends the JS
+  thread about 5 s after backgrounding, so the client closes the media socket
+  on hide and re-requests a ticket on show. Output latency is roughly
+  150–300 ms, fine for music and video, not for monitoring.
+- **Discovery**: mDNS is unavailable; the client sends the UDP beacon on
+  12001 and probes `/health`. QR (`wx.scanCode`) and a typed `host:port`
+  remain fallbacks. First pairing still needs the PC's SAS approval.
+- **Files**: `wx.chooseMessageFile` picks a chat file, chunks are read with
+  `FileSystemManager.readFile(position, length)` and uploaded with the normal
+  `file_*` messages and BLAKE3 verification.
+
+The client keeps at most two WebSocket connections (control + media), well
+under WeChat's limit of five. See `docs/weapp.md` for building, DevTools
+setup and the device checklist.
