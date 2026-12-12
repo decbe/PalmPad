@@ -1236,6 +1236,14 @@ pub fn run() {
     let tray_ready_events = tray_ready.clone();
 
     tauri::Builder::default()
+        // Must be the first plugin: a second launch has to exit before any
+        // server, HUD window or tray is created. The running instance gets the
+        // callback and brings its window back, which is how the tray-hidden app
+        // is reopened.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tracing::info!("another launch was redirected to the running instance");
+            show_main_window(app);
+        }))
         .setup(move |app| {
             let approver = Arc::new(DesktopApprover::new(app.handle().clone()));
             let hud = create_input_hud(app.handle())?;

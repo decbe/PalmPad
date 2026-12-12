@@ -915,9 +915,9 @@ input[type="range"] {
   text-overflow: ellipsis;
 }
 .mini-phone.is-strip .mini-strip { display: flex; }
-.mini-phone.is-strip .mini-watermark { display: none; }
+.mini-phone.is-strip .mini-board { display: none; }
 .mini-phone.is-off .mini-strip,
-.mini-phone.is-off .mini-watermark { display: none; }
+.mini-phone.is-off .mini-board { display: none; }
 
 /* ---------- 发送历史 ---------- */
 
@@ -973,13 +973,31 @@ input[type="range"] {
   place-items: center;
   padding: 8px;
 }
-.mini-watermark {
+.mini-board {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
   font-family: var(--mono);
-  font-size: 9.5px;
-  font-weight: 500;
-  text-align: center;
+  font-size: 7px;
+  line-height: 1.25;
+  opacity: calc(var(--preview-opacity, 0.22) + 0.3);
+}
+.mini-board span {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+}
+.mini-board i {
+  font-style: normal;
+  color: var(--muted);
+}
+.mini-board b {
+  font-weight: 600;
   color: var(--ink);
-  opacity: var(--preview-opacity, 0.22);
 }
 .mini-composer {
   height: 20px;

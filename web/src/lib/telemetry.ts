@@ -1,10 +1,12 @@
 /**
  * Pure model for the always-on telemetry HUD.
  *
- * The HUD is read-only and never receives pointer events. It shows a
- * human-readable line plus a compact `PALMPAD_*` line so the same numbers can
- * be compared with the PC's logs. Formatting lives here, away from the DOM, so
- * the wording and the omission rules are unit-testable.
+ * The HUD is read-only and never receives pointer events. It comes in two
+ * forms: a field panel in the touchpad's top-right corner (one label/value row
+ * per fact, values right-aligned) and a top strip that also carries a compact
+ * `PALMPAD_*` line so the same numbers can be compared with the PC's logs.
+ * Formatting lives here, away from the DOM, so the wording and the omission
+ * rules are unit-testable.
  */
 
 export type HudMode = "off" | "watermark" | "strip";
@@ -15,14 +17,17 @@ export interface HudConfig {
   opacity: number;
 }
 
-// The touchpad owns the screen by default; the PC can turn the HUD back on.
-export const DEFAULT_HUD: HudConfig = { mode: "off", opacity: 0.22 };
+// The panel is the default: it sits in the pad's top-right corner, out of the
+// way of the gestures. The PC can still switch to the strip or turn it off.
+export const DEFAULT_HUD: HudConfig = { mode: "watermark", opacity: 0.22 };
 
 export function sanitizeHud(value: unknown): HudConfig {
   const record =
     value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const mode: HudMode =
-    record.mode === "strip" ? "strip" : record.mode === "watermark" ? "watermark" : "off";
+    record.mode === "off" || record.mode === "strip" || record.mode === "watermark"
+      ? record.mode
+      : DEFAULT_HUD.mode;
   const raw = Number(record.opacity);
   const opacity = Number.isFinite(raw)
     ? Math.min(0.6, Math.max(0.1, raw))
@@ -45,6 +50,8 @@ export interface TelemetrySnapshot {
   pointerEvents: number;
   keyEvents: number;
   commits: number;
+  /** Live touchpad speed in px/s; the panel keeps a row for it even at rest. */
+  pointerSpeed: number;
   /** PC address as typed by the user (host:port). */
   host: string;
   paired: boolean;
@@ -102,6 +109,52 @@ export function formatVars(s: TelemetrySnapshot): string {
   }
   if (s.inputDetail) vars.push(`PALMPAD_INPUT_DETAIL=${s.inputDetail}`);
   return vars.join(" ");
+}
+
+export interface HudField {
+  label: string;
+  value: string;
+}
+
+/**
+ * Field-per-row view of the same facts, drawn in the touchpad's top-right
+ * corner. The panel is always visible; rows that carry no meaning yet (audio
+ * before the stream starts, coverage before playback) are left out instead of
+ * showing zeroes, and the speed row stays so the panel never collapses.
+ */
+export function formatFields(s: TelemetrySnapshot): HudField[] {
+  const fields: HudField[] = [
+    { label: "连接", value: s.connected ? "已连接" : "未连接" },
+  ];
+  if (!s.connected) return fields;
+  if (s.latencyMs !== null) {
+    fields.push({
+      label: "延迟",
+      value: `${Math.max(0, Math.round(s.latencyMs))} ms`,
+    });
+  }
+  if (s.audioFrames > 0) {
+    fields.push({
+      label: "音频",
+      value: `${s.audioFrames} 帧 · ${formatBytes(s.audioBytes)}`,
+    });
+    if (s.audioCoverage !== null) {
+      fields.push({
+        label: "覆盖",
+        value: `${Math.round(Math.min(1, Math.max(0, s.audioCoverage)) * 100)}%`,
+      });
+    }
+    if (s.audioUnderruns > 0) {
+      fields.push({ label: "欠载", value: String(s.audioUnderruns) });
+    }
+  }
+  fields.push({ label: "发送", value: s.autoSend ? "自动" : "手动" });
+  fields.push({ label: "指针", value: String(s.pointerEvents) });
+  fields.push({
+    label: "速度",
+    value: `${Math.max(0, Math.round(s.pointerSpeed))} px/s`,
+  });
+  return fields;
 }
 
 export function formatBytes(bytes: number): string {

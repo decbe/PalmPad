@@ -71,10 +71,12 @@
   } from "./lib/connection";
   import {
     DEFAULT_HUD,
+    formatFields,
     formatMain,
     formatVars,
     sanitizeHud,
     type HudConfig,
+    type TelemetrySnapshot,
   } from "./lib/telemetry";
 
   type Phase = "idle" | "connecting" | "pairing" | "connected" | "closed";
@@ -83,7 +85,6 @@
   interface LocalPrefs {
     theme: ThemeMode;
     scrollRail: boolean;
-    mouseButtons: boolean;
     haptics: boolean;
     /** Row font size of the ambient history list. */
     historyFont: HistoryFont;
@@ -99,7 +100,6 @@
   const DEFAULT_PREFS: LocalPrefs = {
     theme: "auto",
     scrollRail: true,
-    mouseButtons: false,
     haptics: true,
     historyFont: "m",
   };
@@ -158,10 +158,6 @@
   let railLastY = 0;
   let railCarry = 0;
   let railActive = $state(false);
-
-  // Physical mouse button bar hold state
-  let heldLeft = $state(false);
-  let heldRight = $state(false);
 
   // Touchpad drag latch: keeps the left button down until the button is
   // tapped again, so one hand can drag without holding a second control.
@@ -311,9 +307,11 @@
     return rankTargets([...live, ...history], knownServers, pageHost);
   });
 
-  const hudMain = $derived.by(() => {
+  // One snapshot feeds both HUD forms. `hudTick` nudges it while the audio
+  // counters mutate inside the non-reactive AudioController instance.
+  const telemetry = $derived.by((): TelemetrySnapshot => {
     hudTick;
-    return formatMain({
+    return {
       connected,
       latencyMs: latency,
       audioFrames: audio.frameCount,
@@ -329,29 +327,13 @@
       commits: counters.commits,
       host: serverHost,
       paired,
-    });
+      pointerSpeed: padSpeed,
+    };
   });
 
-  const hudVars = $derived.by(() => {
-    hudTick;
-    return formatVars({
-      connected,
-      latencyMs: latency,
-      audioFrames: audio.frameCount,
-      audioBytes: audio.byteCount,
-      audioUnderruns: audio.underrunCount,
-      audioCoverage: audio.coverage,
-      autoSend,
-      inputBackend,
-      inputDetail,
-      audioBackend,
-      pointerEvents: counters.pointer,
-      keyEvents: counters.key,
-      commits: counters.commits,
-      host: serverHost,
-      paired,
-    });
-  });
+  const hudMain = $derived(formatMain(telemetry));
+  const hudVars = $derived(formatVars(telemetry));
+  const hudFields = $derived(formatFields(telemetry));
 
   function loadPrefs(): LocalPrefs {
     try {
@@ -364,7 +346,6 @@
             ? parsed.theme
             : "auto",
         scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
-        mouseButtons: typeof parsed.mouseButtons === "boolean" ? parsed.mouseButtons : false,
         haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
         historyFont: isHistoryFont(parsed.historyFont) ? parsed.historyFont : "m",
       };
@@ -1586,7 +1567,7 @@
     railActive = false;
   }
 
-  /* ---------- 拖拽锁 / 实体左右键 ---------- */
+  /* ---------- 拖拽锁 ---------- */
 
   function toggleDrag(): void {
     if (!connected) return;
@@ -1594,13 +1575,9 @@
       releaseDrag();
       return;
     }
-    // The bar's left button may already be down; the latch takes ownership
-    // instead of sending a second press that would need its own release.
-    const alreadyDown = heldLeft;
-    heldLeft = false;
     dragLocked = true;
     counters.pointer += 1;
-    if (!alreadyDown) client?.mouseButton("left", true);
+    client?.mouseButton("left", true);
     haptic(12);
     feedback("拖拽中 · 再点结束");
   }
@@ -1613,34 +1590,6 @@
     if (!quiet) {
       haptic(7);
       feedback("拖拽结束");
-    }
-  }
-
-  function mouseBtnDown(button: "left" | "right", event: PointerEvent): void {
-    if (!connected) return;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    // Pressing the bar's left button takes over from the drag latch, so its
-    // release still ends with exactly one button-up.
-    const wasLocked = button === "left" && dragLocked;
-    if (button === "left") {
-      dragLocked = false;
-      heldLeft = true;
-    } else {
-      heldRight = true;
-    }
-    haptic(8);
-    counters.pointer += 1;
-    if (!wasLocked) client?.mouseButton(button, true);
-  }
-
-  function mouseBtnUp(button: "left" | "right", event: PointerEvent): void {
-    (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
-    if (button === "left" && heldLeft) {
-      heldLeft = false;
-      client?.mouseButton("left", false);
-    } else if (button === "right" && heldRight) {
-      heldRight = false;
-      client?.mouseButton("right", false);
     }
   }
 
@@ -1960,6 +1909,7 @@
       class="pad"
       class:touched={padTouched}
       class:drag-locked={dragLocked}
+      class:has-rail={prefs.scrollRail}
       bind:this={padEl}
       onpointerdown={padDown}
       onpointermove={padMove}
@@ -1974,9 +1924,15 @@
       />
 
       {#if hud.mode === "watermark"}
-        <div class="hud watermark" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
-          <p class="hud-main">{hudMain}</p>
-          <p class="hud-vars">{hudVars}</p>
+        <div class="hud-panel" style={`--hud-opacity:${hud.opacity}`} aria-hidden="true">
+          <dl>
+            {#each hudFields as field (field.label)}
+              <div class="hud-field">
+                <dt>{field.label}</dt>
+                <dd>{field.value}</dd>
+              </div>
+            {/each}
+          </dl>
         </div>
       {/if}
 
@@ -2019,43 +1975,6 @@
               </div>
             {/if}
     </section>
-
-    {#if prefs.mouseButtons}
-      <div class="mouse-bar" role="group" aria-label="鼠标实体按键">
-        <button
-          type="button"
-          class="mouse-btn"
-          class:held={heldLeft}
-          onpointerdown={(e) => mouseBtnDown("left", e)}
-          onpointerup={(e) => mouseBtnUp("left", e)}
-          onpointercancel={(e) => mouseBtnUp("left", e)}
-        >
-          左键（可按住拖拽）
-        </button>
-        <button
-          type="button"
-          class="mouse-btn mid"
-          onclick={() => {
-            haptic(8);
-            counters.pointer += 1;
-            client?.click("middle");
-            feedback("中键");
-          }}
-        >
-          中键
-        </button>
-        <button
-          type="button"
-          class="mouse-btn"
-          class:held={heldRight}
-          onpointerdown={(e) => mouseBtnDown("right", e)}
-          onpointerup={(e) => mouseBtnUp("right", e)}
-          onpointercancel={(e) => mouseBtnUp("right", e)}
-        >
-          右键
-        </button>
-      </div>
-    {/if}
 
 
     {#if inputWarning || error}
@@ -2487,18 +2406,6 @@
                 type="checkbox"
                 checked={prefs.scrollRail}
                 onchange={(e) => savePrefs({ ...prefs, scrollRail: e.currentTarget.checked })}
-              />
-            </label>
-
-            <label class="pref-switch">
-              <div>
-                <strong>实体鼠标左/右键栏</strong>
-                <span>在触控板下方显示独立左右中键（方便拖拽）</span>
-              </div>
-              <input
-                type="checkbox"
-                checked={prefs.mouseButtons}
-                onchange={(e) => savePrefs({ ...prefs, mouseButtons: e.currentTarget.checked })}
               />
             </label>
 

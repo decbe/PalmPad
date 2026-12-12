@@ -13,9 +13,10 @@ home screen is the IME text box with a row of PC-selected app shortcuts and a
 single system-audio on/off button in the top bar; the touchpad is the whole
 screen, with laptop-like gestures and a small F-key/navigation keyboard drawer.
 Telemetry (latency, audio frames
-and bytes, underruns, input backend, event counters) is **never hidden**: it is
-an always-on, read-only, semi-transparent HUD whose position and opacity the PC
-chooses (`settings.json` → `hud`).
+and bytes, underruns, input backend, event counters) is read-only and
+semi-transparent: by default it is a field panel in the touchpad's top-right
+corner (one right-aligned row per fact). The PC can switch it to a top strip
+with the full `PALMPAD_*` line or turn it off (`settings.json` → `hud`).
 
 What the phone does today:
 

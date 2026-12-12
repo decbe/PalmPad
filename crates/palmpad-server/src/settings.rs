@@ -86,9 +86,9 @@ pub struct QuickAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HudMode {
-    /// Hidden. The touchpad is the whole screen by default.
+    /// Hidden; the PC can turn the panel off from its settings page.
     Off,
-    /// Large, faint text centred behind the controls.
+    /// Fields in the touchpad's top-right corner, right-aligned; the default.
     Watermark,
     /// Two small lines pinned to the top of the screen.
     Strip,
@@ -100,14 +100,14 @@ pub enum HudMode {
 #[serde(default)]
 pub struct HudSettings {
     pub mode: HudMode,
-    /// 0.1 – 0.6. The watermark default is low enough to read through.
+    /// 0.1 – 0.6, applied as the text's opacity.
     pub opacity: f32,
 }
 
 impl Default for HudSettings {
     fn default() -> Self {
         Self {
-            mode: HudMode::Off,
+            mode: HudMode::Watermark,
             opacity: 0.22,
         }
     }
@@ -406,8 +406,8 @@ mod tests {
         assert!(settings.resend_confirm);
         assert_eq!(settings.quick_actions.len(), 4);
         assert!(settings.quick_actions.iter().all(|a| a.label.is_none()));
-        // The touchpad owns the screen by default; the HUD is opt-in.
-        assert_eq!(settings.hud.mode, HudMode::Off);
+        // The corner panel is on by default; the PC can switch to off/strip.
+        assert_eq!(settings.hud.mode, HudMode::Watermark);
         assert!((settings.hud.opacity - 0.22).abs() < f32::EPSILON);
         assert_eq!(settings.history_limit, HISTORY_LIMIT_DEFAULT);
         assert!(settings.input_hud.enabled);

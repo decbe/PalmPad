@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_HUD,
+  formatFields,
   formatMain,
   formatVars,
   sanitizeHud,
@@ -21,13 +22,14 @@ const base: TelemetrySnapshot = {
   pointerEvents: 320,
   keyEvents: 12,
   commits: 5,
+  pointerSpeed: 24,
   host: "192.168.1.20:12000",
   paired: true,
 };
 
 describe("hud config", () => {
-  it("is off by default so the pad owns the screen", () => {
-    expect(DEFAULT_HUD).toEqual({ mode: "off", opacity: 0.22 });
+  it("shows the corner panel by default", () => {
+    expect(DEFAULT_HUD).toEqual({ mode: "watermark", opacity: 0.22 });
   });
 
   it("clamps opacity and only accepts known modes", () => {
@@ -36,7 +38,7 @@ describe("hud config", () => {
       opacity: 0.6,
     });
     expect(sanitizeHud({ mode: "weird", opacity: 0.01 })).toEqual({
-      mode: "off",
+      mode: "watermark",
       opacity: 0.1,
     });
     expect(sanitizeHud(null)).toEqual(DEFAULT_HUD);
@@ -89,5 +91,42 @@ describe("hud lines", () => {
     expect(formatVars({ ...base, audioCoverage: null })).not.toContain(
       "COVERAGE",
     );
+  });
+});
+
+describe("hud field panel", () => {
+  it("gives every fact its own row, right-aligned by the DOM", () => {
+    const fields = formatFields(base);
+    expect(fields[0]).toEqual({ label: "连接", value: "已连接" });
+    expect(fields).toContainEqual({ label: "延迟", value: "18 ms" });
+    expect(fields).toContainEqual({ label: "音频", value: "1200 帧 · 900 KB" });
+    expect(fields).toContainEqual({ label: "覆盖", value: "99%" });
+    expect(fields).toContainEqual({ label: "欠载", value: "2" });
+    expect(fields).toContainEqual({ label: "发送", value: "自动" });
+    expect(fields).toContainEqual({ label: "指针", value: "320" });
+    expect(fields[fields.length - 1]).toEqual({
+      label: "速度",
+      value: "24 px/s",
+    });
+  });
+
+  it("keeps the panel quiet instead of printing zeroes", () => {
+    const idle = formatFields({
+      ...base,
+      audioFrames: 0,
+      audioBytes: 0,
+      audioCoverage: null,
+      audioUnderruns: 0,
+    });
+    expect(idle.some((field) => field.label === "音频")).toBe(false);
+    expect(idle.some((field) => field.label === "覆盖")).toBe(false);
+    expect(idle.some((field) => field.label === "欠载")).toBe(false);
+    expect(idle[idle.length - 1]?.label).toBe("速度");
+  });
+
+  it("stays visible but minimal while disconnected", () => {
+    expect(formatFields({ ...base, connected: false })).toEqual([
+      { label: "连接", value: "未连接" },
+    ]);
   });
 });

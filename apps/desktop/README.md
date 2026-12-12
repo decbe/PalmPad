@@ -36,6 +36,10 @@ edits device scopes.
   SAS prompt is never missed. `PALMPAD_TRAY=off` disables the tray and keeps
   the old close-to-exit behaviour. If the icon cannot be created (missing
   AppIndicator runtime), startup continues and closing the window exits.
+- Single instance: launching `palmpad-desktop` again while a copy is running
+  forwards the launch to that copy, which restores and focuses its window; the
+  duplicate exits before creating a server, input HUD or tray. This also covers
+  autostart racing a manual launch.
 - Focus guard: text is pasted into whatever window has keyboard focus. If a
   commit arrives while the PalmPad window (or its HUD) owns the focus, the
   sink returns a failure with "先在电脑上点一下要输入的位置" instead of
