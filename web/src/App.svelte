@@ -3,6 +3,7 @@
   import { AudioController, type AudioStatus } from "./lib/audioSession";
   import {
     PalmpadClient,
+    RequestError,
     type AppShortcut,
     type ConnectOptions,
     type TextFieldList,
@@ -69,6 +70,13 @@
     withTimeout,
     type Candidate,
   } from "./lib/connection";
+  import {
+    nextDelay,
+    pairingDelay,
+    pairingRetriesLeft,
+    shouldReconnect,
+    shouldWakeOnDiscovery,
+  } from "./lib/reconnect";
   import {
     DEFAULT_HUD,
     formatFields,
@@ -166,7 +174,19 @@
   let padLongPressTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempts = 0;
+  let reconnectNextAt = $state(0);
   let manualClose = false;
+
+  // A live session whose transport dropped. The UI keeps the pad, draft and
+  // last live-text target; inputs are disabled through `connected`.
+  let linkDown = $state(false);
+  // A first pairing the user started; eligible for a few quick retries.
+  let pendingPairing = $state<Candidate | null>(null);
+  let pairingRetries = 0;
+  // The field the phone was mirroring before the drop, so it can offer a
+  // one-tap rebind after reconnecting (the host ended the old live session).
+  let rebindTarget = $state<TextTargetInfo | null>(null);
+  let lastBindField: string | null = null;
 
   // Overlay surfaces. Everything the phone shows besides the pad is a layer,
   // so opening or closing it never changes the pad's size.
@@ -245,7 +265,16 @@
   let fullscreenSupported = $state(false);
   let isFullscreen = $state(false);
 
-  const connected = $derived(phase === "connected");
+  // `sessionActive` keeps the pad on screen while a reconnect is running;
+  // `connected` stays the input gate so nothing is sent into a dead socket.
+  const sessionActive = $derived(phase === "connected");
+  const connected = $derived(phase === "connected" && !linkDown);
+  // Seconds until the next retry; `hudTick` (4 Hz) drives the countdown.
+  const reconnectCountdown = $derived.by(() => {
+    hudTick;
+    if (!linkDown || reconnectNextAt <= 0) return 0;
+    return Math.max(0, Math.ceil((reconnectNextAt - Date.now()) / 1000));
+  });
   function liveTextSupported(): boolean {
     return connected && client !== null && client.supportsTextLive;
   }
@@ -260,18 +289,19 @@
   });
 
   const candidates = $derived.by(() => {
-    const latest = [...knownServers].sort((left, right) => right.lastOk - left.lastOk)[0];
-    const history: FoundServer[] = latest
-      ? [
-          {
-            pk: latest.pk,
-            fp: latest.fp,
-            name: latest.name,
-            address: { host: latest.host, port: latest.port },
-            source: "history",
-          },
-        ]
-      : [];
+    // Every saved PC is selectable, not only the most recently used one.
+    // `rankTargets` merges these history rows with live discovery by pk, so a
+    // PC that is currently visible keeps its live addresses.
+    const history: FoundServer[] = [...knownServers]
+      .sort((left, right) => right.lastOk - left.lastOk)
+      .slice(0, 8)
+      .map((server) => ({
+        pk: server.pk,
+        fp: server.fp,
+        name: server.name,
+        address: { host: server.host, port: server.port },
+        source: "history" as const,
+      }));
     const pageHost = typeof location !== "undefined" ? location.hostname : undefined;
     const live = [...foundServers];
     // A browser cannot discover anything, but the PC that served this page is
@@ -536,31 +566,56 @@
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    reconnectNextAt = 0;
+  }
+
+  /** Whether a retry is allowed right now; every trigger shares this gate. */
+  function canReconnect(): boolean {
+    return shouldReconnect({
+      manualClose,
+      connecting,
+      phase,
+      linkDown,
+      pairedCount: knownServers.length,
+      hasPendingPairing: pendingPairing !== null,
+      hidden: typeof document !== "undefined" && document.visibilityState !== "visible",
+    });
   }
 
   function scheduleReconnect(immediate = false): void {
-    if (manualClose || knownServers.length === 0 || reconnectTimer) return;
+    if (!canReconnect() || reconnectTimer) return;
+    const pairing = knownServers.length === 0 && pendingPairing !== null;
+    if (pairing && pairingRetriesLeft(pairingRetries) <= 0) return;
     const delay = immediate
       ? 0
-      : Math.min(500 * 2 ** reconnectAttempts, 10_000) + Math.floor(Math.random() * 250);
-    reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+      : pairing
+        ? pairingDelay(pairingRetries)
+        : nextDelay(reconnectAttempts);
+    if (pairing) pairingRetries += 1;
+    else reconnectAttempts += 1;
+    reconnectNextAt = Date.now() + delay;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
+      reconnectNextAt = 0;
       if (!manualClose) void reconnectNow();
     }, delay);
   }
 
   async function reconnectNow(): Promise<void> {
-    if (connecting || phase === "connecting" || phase === "pairing" || phase === "connected") {
+    if (!canReconnect()) return;
+    // A first pairing retries the exact target the user picked; a paired
+    // session prefers a live candidate and falls back to the latest success.
+    if (knownServers.length === 0 && pendingPairing) {
+      await connectTo(pendingPairing, { silent: true, background: true });
       return;
     }
     const auto = pickAutoTarget(candidates);
     if (auto) {
-      await connectTo(auto, { silent: true });
+      await connectTo(auto, { silent: true, background: true });
       return;
     }
     const latest = [...knownServers].sort((left, right) => right.lastOk - left.lastOk)[0];
-    if (latest) await connectTo(candidateFromKnown(latest), { silent: true });
+    if (latest) await connectTo(candidateFromKnown(latest), { silent: true, background: true });
   }
 
   function onVisibility(): void {
@@ -573,8 +628,8 @@
     // A long background can leave the WebSocket half-open. Close it first so
     // the normal reconnect path builds a fresh session; the attach handler
     // then restores audio without any prompt.
-    const dropped = phase === "connected" && client?.ensureAlive();
-    if (phase === "closed") scheduleReconnect(true);
+    const dropped = phase === "connected" && !linkDown && client?.ensureAlive();
+    if (linkDown || phase === "closed") scheduleReconnect(true);
     if (!dropped) audio.onVisible();
     void probeSaved();
   }
@@ -616,13 +671,24 @@
   /// back with a new address. The 1.5s guard keeps a stale mDNS record from
   /// turning a failed attempt into a tight loop.
   function onDiscoveryUpdate(): void {
-    if (manualClose || connecting || phase === "pairing" || phase === "connected") return;
-    if (knownServers.length === 0) return;
-    if (Date.now() - lastAttemptAt < 1500) return;
+    if (
+      !shouldWakeOnDiscovery({
+        manualClose,
+        connecting,
+        phase,
+        linkDown,
+        pairedCount: knownServers.length,
+        hasPendingPairing: pendingPairing !== null,
+        lastAttemptAt,
+        now: Date.now(),
+      })
+    ) {
+      return;
+    }
     const auto = pickAutoTarget(candidates);
     if (!auto) return;
     clearReconnect();
-    void connectTo(auto, { silent: true });
+    void connectTo(auto, { silent: true, background: linkDown });
   }
 
   function candidateForAddress(value: string, suppliedToken?: string): Candidate {
@@ -662,9 +728,12 @@
 
   async function connectTo(
     candidate: Candidate,
-    options: { token?: string; silent?: boolean } = {},
+    options: { token?: string; silent?: boolean; background?: boolean } = {},
   ): Promise<void> {
     if (!stored || connecting || phase === "pairing") return;
+    // A background retry keeps the pad on screen: the session stays
+    // `connected` and only the transport is re-established.
+    const background = options.background === true && phase === "connected";
     const known = knownServers.find((server) => server.pk && server.pk === candidate.pk);
     const legacyMatches = Boolean(
       !known &&
@@ -679,13 +748,30 @@
         ? stored.serverPublicKey
         : undefined;
     const isPaired = Boolean(deviceId && serverPublicKey);
+    if (!background) {
+      // Remember a first pairing so a failed attempt can be retried without
+      // making the user tap again; a paired target needs no such memory.
+      // Only a fresh user choice resets the bounded retry count: automatic
+      // retries call connectTo again with pendingPairing already set.
+      if (isPaired) {
+        pendingPairing = null;
+      } else {
+        if (!pendingPairing) pairingRetries = 0;
+        pendingPairing = candidate;
+      }
+    }
     const suppliedToken = options.token ?? (manualToken || token);
     const connectToken = isPaired ? undefined : suppliedToken || undefined;
     const addresses =
       candidate.addresses.length > 0 ? candidate.addresses : addressFrom(serverHost);
-    // First pairing tries one address only: a wrong address could be another
-    // PC, and XX would pair with it.
-    const attempts = isPaired ? addresses : addresses.slice(0, 1);
+    // A discovered candidate carries one pk for all of its addresses. First
+    // pairing may walk them because XX verifies that key before revealing the
+    // phone's static key; a stale address that now belongs to another PC is
+    // abandoned instead of pairing with it. A hand-typed address has no
+    // identity to check, so it stays a single attempt.
+    const expectedKey =
+      !isPaired && candidate.pk ? fromBase64Url(candidate.pk) : undefined;
+    const attempts = isPaired || expectedKey ? addresses : addresses.slice(0, 1);
     if (attempts.length === 0 || !attempts[0].host) {
       error = "请先填写电脑地址，例如 192.168.1.20:12000";
       return;
@@ -695,25 +781,38 @@
     manualClose = false;
     lastAttemptAt = Date.now();
     clearReconnect();
-    audio.detach();
-    releaseDrag(true);
-    currentPk = candidate.pk || null;
-    connectMs = null;
-    error = "";
-    notice = "";
-    sas = "";
-    latency = null;
-    leaseBlocked = false;
-    inputWarning = "";
-    apps = [];
-    serverName = candidate.name && candidate.name !== "电脑" ? candidate.name : "PalmPad";
-    phase = "connecting";
-    status = isPaired ? "连接中…" : "等待电脑确认…";
-    connectingLabel = `${candidate.name || "电脑"} · ${formatAddress(attempts[0].host, attempts[0].port)}`;
+    if (!background) {
+      audio.detach();
+      releaseDrag(true);
+      // A fresh connection to (possibly) another PC must not offer a rebind
+      // for the previous PC's field.
+      rebindTarget = null;
+      currentPk = candidate.pk || null;
+      connectMs = null;
+      error = "";
+      notice = "";
+      sas = "";
+      latency = null;
+      leaseBlocked = false;
+      inputWarning = "";
+      apps = [];
+      serverName = candidate.name && candidate.name !== "电脑" ? candidate.name : "PalmPad";
+      linkDown = false;
+      phase = "connecting";
+      status = isPaired ? "连接中…" : "等待电脑确认…";
+      connectingLabel = `${candidate.name || "电脑"} · ${formatAddress(attempts[0].host, attempts[0].port)}`;
+    } else {
+      status = "正在重新连接…";
+    }
     const started = performance.now();
+    // Seeing a SAS means the PC already showed an approval prompt; retrying
+    // automatically would pop it again, so this attempt forbids that.
+    let sawSasThisAttempt = false;
 
     try {
-      const info = await tryAddresses(attempts, async (address) => {
+      const info = await tryAddresses(
+        attempts,
+        async (address) => {
         serverHost = formatAddress(address.host, address.port);
         client?.close();
         const current = new PalmpadClient();
@@ -725,32 +824,50 @@
           identity: stored!.identity,
           deviceId,
           serverPublicKey,
+          expectServerKey: expectedKey,
           deviceName: deviceName(),
           openTimeoutMs: 3000,
           handlers: {
             onSas: (code) => {
+              // XX only (client.ts no longer reports SAS on IK reconnects).
+              if (client !== current) return;
+              sawSasThisAttempt = true;
               sas = code;
               phase = "pairing";
               status = "等待电脑确认";
             },
             onState: (state) => {
+              // A replaced client may still deliver its close; it must not
+              // touch the session the app has already moved on to.
+              if (client !== current) return;
               if (state === "connected") {
                 established = true;
                 phase = "connected";
+                linkDown = false;
                 status = "已连接";
                 error = "";
                 leaseBlocked = false;
                 reconnectAttempts = 0;
+                pairingRetries = 0;
+                pendingPairing = null;
                 clearReconnect();
                 audio.attach(current, mediaUrl(wsUrl()));
               } else if (state === "closed" && established) {
-                phase = "closed";
-                status = "已断开";
+                // Keep the session on screen. The host has already ended the
+                // live-text binding, so remember the field for a one-tap
+                // rebind and clear the stale live id.
+                if (liveTarget) rebindTarget = liveTarget;
+                clearLiveLocal();
+                phase = "connected";
+                linkDown = true;
+                status = "已断开，正在重连…";
+                notice = "";
                 audio.detach();
+                // The socket is gone; dropping the client keeps every guarded
+                // input from touching a closed lane (releaseDrag included).
+                client = null;
                 releaseDrag(true);
                 padCancel();
-                clearLiveLocal();
-                composerPanel = null;
                 submitBusy = false;
                 if (previewTimer) {
                   clearTimeout(previewTimer);
@@ -767,6 +884,8 @@
               clearReconnect();
               audio.detach();
               releaseDrag(true);
+              linkDown = false;
+              rebindTarget = null;
               phase = "closed";
               status = "已在另一页面使用";
               error = message || "已在另一页面使用";
@@ -842,7 +961,15 @@
           current.close();
           throw failure;
         }
-      });
+        },
+        {
+          // A wrong identity is just a stale address: try the next one.
+          // A rejected pairing or a dead protocol is final for this candidate.
+          stopOn: (failure) =>
+            sawSasThisAttempt ||
+            (isFatalConnectError(failure) && !isIdentityMismatch(failure)),
+        },
+      );
 
       connectMs = Math.round(performance.now() - started);
       const actualPk = toBase64Url(info.serverPublicKey);
@@ -880,19 +1007,71 @@
       token = "";
       manualToken = "";
       currentPk = actualPk;
-      notice = options.silent ? "已连接" : `已连接（${connectMs}ms）`;
+      pendingPairing = null;
+      linkDown = false;
+      notice = background
+        ? "已恢复连接"
+        : options.silent
+          ? "已连接"
+          : `已连接（${connectMs}ms）`;
       console.info(
         `[palmpad] connected in ${connectMs}ms src=${candidate.sources.join("+")} addr=${serverHost}`,
       );
     } catch (cause) {
-      phase = "closed";
-      status = "连接失败";
-      error = describeConnectError(cause, isPaired);
-      audio.detach();
-      scheduleReconnect();
+      const fatal = isFatalConnectError(cause);
+      if (background) {
+        // Stay on the pad and keep retrying unless the pairing itself is gone.
+        status = fatal ? "连接已失效" : "已断开，正在重连…";
+        if (fatal) {
+          linkDown = false;
+          phase = "closed";
+          error = describeConnectError(cause, isPaired);
+          audio.detach();
+        } else {
+          scheduleReconnect();
+        }
+      } else {
+        phase = "closed";
+        linkDown = false;
+        status = "连接失败";
+        error = describeConnectError(cause, isPaired);
+        audio.detach();
+        // A first pairing that already showed a SAS must not retry by
+        // itself: the PC would get another approval prompt.
+        if (!fatal && !sawSasThisAttempt) scheduleReconnect();
+        else pendingPairing = null;
+      }
     } finally {
       connecting = false;
     }
+  }
+
+  const FATAL_CONNECT_CODES = new Set([
+    "unknown_device",
+    "device_revoked",
+    "device_mismatch",
+    "pairing_rejected",
+    "invalid_token",
+    "unsupported",
+  ]);
+
+  /** Errors that retrying cannot fix; the user must re-pair or update. */
+  function isFatalConnectError(cause: unknown): boolean {
+    if (cause instanceof RequestError && FATAL_CONNECT_CODES.has(cause.code)) {
+      return true;
+    }
+    const text = cause instanceof Error ? cause.message : String(cause);
+    return /unknown device|protocol|device revoked|pairing rejected|invalid token|expired token/i.test(
+      text,
+    );
+  }
+
+  /** The address answered with a different PC; the next address may be right. */
+  function isIdentityMismatch(cause: unknown): boolean {
+    return (
+      (cause instanceof RequestError && cause.code === "identity_mismatch") ||
+      /identity mismatch/i.test(cause instanceof Error ? cause.message : String(cause))
+    );
   }
 
   function addressFrom(value: string): Array<{ host: string; port: number }> {
@@ -902,6 +1081,31 @@
 
   function describeConnectError(cause: unknown, isPaired: boolean): string {
     const text = cause instanceof Error ? cause.message : String(cause);
+    if (cause instanceof RequestError) {
+      switch (cause.code) {
+        case "unknown_device":
+          return "电脑已不再认识这台手机，请在电脑上刷新二维码后重新配对。";
+        case "device_revoked":
+          return "这台手机已被电脑移除，请重新扫码配对。";
+        case "device_mismatch":
+          return "手机与电脑保存的设备密钥不一致，请重新扫码配对。";
+        case "pairing_rejected":
+          return "电脑拒绝了这次配对。";
+        case "invalid_token":
+          return "二维码已过期，请在电脑上刷新二维码后重试。";
+        case "identity_mismatch":
+          return isPaired
+            ? "电脑身份与本地记录不一致，为安全起见已停止连接。"
+            : "该地址上的电脑与发现信息不一致，已跳过。";
+        default:
+          break;
+      }
+    }
+    if (isIdentityMismatch(cause)) {
+      return isPaired
+        ? "电脑身份与本地记录不一致，为安全起见已停止连接。"
+        : "该地址上的电脑与发现信息不一致，已跳过。";
+    }
     if (/cannot open WebSocket|WebSocket error|connection closed/i.test(text)) {
       return "无法连接电脑：请确认电脑端 PalmPad 正在运行，且手机与电脑在同一网络。";
     }
@@ -949,6 +1153,9 @@
 
   function choose(candidate: Candidate): void {
     haptic(6);
+    // A tap is a fresh user intent: reset the bounded pairing retry counter.
+    pairingRetries = 0;
+    pendingPairing = null;
     if (candidate.paired) {
       void connectTo(candidate);
     } else {
@@ -961,6 +1168,8 @@
       error = "请先填写电脑地址，例如 192.168.1.20:12000";
       return;
     }
+    pairingRetries = 0;
+    pendingPairing = null;
     await connectTo(candidateForAddress(serverHost, manualToken || token || undefined), {
       token: manualToken || token || undefined,
     });
@@ -973,6 +1182,10 @@
     client?.close();
     client = null;
     connecting = false;
+    linkDown = false;
+    pendingPairing = null;
+    pairingRetries = 0;
+    reconnectAttempts = 0;
     phase = "idle";
     status = "未连接";
     sas = "";
@@ -994,12 +1207,49 @@
     }
     composerPanel = null;
     submitBusy = false;
+    linkDown = false;
+    pendingPairing = null;
+    pairingRetries = 0;
+    reconnectAttempts = 0;
+    rebindTarget = null;
     phase = "idle";
     status = "未连接";
     latency = null;
     leaseBlocked = false;
     inputWarning = "";
     sheet = null;
+  }
+
+  /** "立即重试" on the reconnect bar: skip the remaining backoff. */
+  function retryNow(): void {
+    clearReconnect();
+    void reconnectNow();
+  }
+
+  /**
+   * "切换电脑" on the reconnect bar: end the retained session and return to
+   * the picker. The saved list stays, so the user can pick another PC (or the
+   * same one) without re-pairing.
+   */
+  function switchComputer(): void {
+    manualClose = true;
+    clearReconnect();
+    audio.detach();
+    releaseDrag(true);
+    padCancel();
+    client?.close();
+    client = null;
+    linkDown = false;
+    pendingPairing = null;
+    pairingRetries = 0;
+    reconnectAttempts = 0;
+    rebindTarget = null;
+    phase = "closed";
+    status = "已断开";
+    latency = null;
+    leaseBlocked = false;
+    inputWarning = "";
+    error = "";
   }
 
   /** One button, two states: the controller owns the stream and intent. */
@@ -1147,6 +1397,7 @@
     if (!client || !connected) return;
     const current = client;
     const seq = ++bindSeq;
+    lastBindField = field;
     bindBusy = true;
     liveDetail = null;
     seedValue = null;
@@ -1171,6 +1422,14 @@
       });
   }
 
+  /** Re-bind the field that was mirrored before the connection dropped. */
+  function rebindLive(): void {
+    if (!rebindTarget || !connected || bindBusy) return;
+    const field = lastBindField;
+    rebindTarget = null;
+    bindTarget(field);
+  }
+
   function applyBindResult(result: TextTargetResult): void {
     if (result.status !== "bound" || !result.liveId || !result.target) {
       // Keep an older session: a failed rebind must not strand the draft.
@@ -1192,6 +1451,7 @@
     remoteValue = null;
     targetSheetOpen = false;
     fieldList = null;
+    rebindTarget = null;
     // Only a live-capable field seeds the draft: in monitor mode the text is
     // inserted once at send time, so seeding would duplicate the field value.
     const value = result.target.live ? result.target.value : undefined;
@@ -1648,6 +1908,11 @@
     }
     currentPk = null;
     foundServers = [];
+    linkDown = false;
+    pendingPairing = null;
+    pairingRetries = 0;
+    reconnectAttempts = 0;
+    rebindTarget = null;
     phase = "idle";
     status = "未连接";
     sas = "";
@@ -1678,15 +1943,19 @@
   {/if}
 
   <header class="topbar">
-    {#if connected}
+    {#if sessionActive}
       <button
         type="button"
         class="top-pill"
+        class:down={linkDown}
         onclick={() => openSheet("session")}
-        aria-label="当前连接与偏好设置"
+        aria-label={linkDown ? "连接已断开，正在重连" : "当前连接与偏好设置"}
       >
-        <span class="dot"></span>
+        <span class="dot" class:idle={linkDown}></span>
         <strong class="conn-name">{serverName}</strong>
+        {#if linkDown}
+          <span class="history-sub">重连中…</span>
+        {/if}
         <svg class="conn-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="m6 9 6 6 6-6" />
         </svg>
@@ -1698,6 +1967,7 @@
           class:on={audioStatus !== "off"}
           class:busy={audioStatus === "starting"}
           onclick={toggleAudio}
+          disabled={linkDown}
           aria-pressed={audioStatus !== "off"}
           aria-label={audioStatus !== "off" ? "关闭电脑声音" : "打开电脑声音"}
           title={audioStatus !== "off" ? "关闭电脑声音" : "打开电脑声音"}
@@ -1781,7 +2051,7 @@
         <p class="hud-vars">{hudVars}</p>
       </div>
     </section>
-  {:else if !connected}
+  {:else if !sessionActive}
     <section class="setup">
       <div class="setup-card">
         <div class="setup-head">
@@ -1977,8 +2247,19 @@
     </section>
 
 
-    {#if inputWarning || error}
+    {#if linkDown || inputWarning || error}
       <div class="notice-stack">
+        {#if linkDown}
+          <div class="notice-bar warn reconnect" role="status">
+            <span>
+              {reconnectCountdown > 0
+                ? `连接已断开，${reconnectCountdown}s 后重试`
+                : "正在重新连接…"}
+            </span>
+            <button type="button" onclick={retryNow}>重试</button>
+            <button type="button" onclick={switchComputer}>换电脑</button>
+          </div>
+        {/if}
         {#if inputWarning}
           <div class="notice-bar warn" role="status"><span>{inputWarning}</span></div>
         {/if}
@@ -2016,6 +2297,22 @@
         </div>
       {:else if bindBusy}
         <p class="composer-note" role="status">正在绑定电脑输入框…</p>
+      {:else if rebindTarget && connected}
+        <div class="composer-status">
+          <span class="target-dot warn" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="target-main"
+            onclick={rebindLive}
+            title="重新绑定上次的电脑输入框"
+          >
+            <span class="target-name">{targetLabel(rebindTarget)}</span>
+            <span class="target-state">连接已恢复，点此重新绑定</span>
+          </button>
+          <button type="button" class="target-end" onclick={() => (rebindTarget = null)}>
+            忽略
+          </button>
+        </div>
       {:else if liveDetail}
         <p class="composer-note" role="status">{liveDetail}</p>
       {/if}

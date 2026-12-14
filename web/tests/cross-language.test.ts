@@ -155,6 +155,8 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
   client.close();
 
   // Reconnect with the stored device identity; the burned token is not used.
+  // IK is already authenticated, so the phone must not show a SAS page again.
+  let reconnectSas = "";
   const again = new PalmpadClient();
   const reconnected = await again.connect({
     url: `ws://127.0.0.1:${port}/ws/control`,
@@ -163,8 +165,28 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     serverPublicKey: info.serverPublicKey,
     deviceName: "PWA test",
     socketFactory,
+    handlers: {
+      onSas: (code) => (reconnectSas = code),
+    },
   });
+  expect(reconnectSas).toBe("");
   expect(reconnected.deviceId).toBe(info.deviceId);
+
+  // A first pairing over a multi-address candidate verifies the announced
+  // static key after XX message 2; a mismatch must abort before the phone
+  // reveals its own static key or the PC creates a device.
+  const stranger = new PalmpadClient();
+  const wrongKey = new Uint8Array(32);
+  wrongKey[0] = 1;
+  await expect(
+    stranger.connect({
+      url: `ws://127.0.0.1:${port}/ws/control`,
+      deviceName: "PWA identity test",
+      identity: generateKeyPair(),
+      expectServerKey: wrongKey,
+      socketFactory,
+    }),
+  ).rejects.toMatchObject({ code: "identity_mismatch" });
 
   const second = await again.commit("e2e-2", "重连成功", false);
   expect(second.status).toBe("inserted");

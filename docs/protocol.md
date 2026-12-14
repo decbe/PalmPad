@@ -33,22 +33,36 @@ mobile host, and the PWA. The TypeScript types are generated from the Rust
 |---|---|---|---|
 | control | `ws://host:port/ws/control` (or `wss`) | MessagePack maps + fast binary frames | reliable, ordered |
 | media | `ws://host:port/ws/media?ticket=...` | media header + payload | audio may drop late frames |
-| bulk | `ws://host:port/ws/bulk?ticket=...` | control-style maps with `File*` messages | reliable, flow-controlled |
 
-- LAN default is plain `ws://` with Noise E2EE inside. TLS is optional.
-- Each lane opens with a short-lived ticket issued by the control handshake.
+File messages (`file_*`) travel on the control lane. A separate bulk lane is
+not routed; the `bulk` key label is reserved for a future split.
+
+- LAN default is plain `ws://` with Noise E2EE inside. TLS is optional and not
+  implemented today.
+- The control lane authenticates with the Noise handshake (plus an optional
+  one-time token for first pairing); the media lane opens with a short-lived
+  ticket issued on the control lane.
 - Lane keys: HKDF-SHA256 over the Noise handshake hash with labels
-  `b"control"`, `b"media"`, `b"bulk"`, each suffixed `/i2r` or `/r2i` for the
-  frame direction.
+  `b"control"` and `b"media"` (`b"bulk"` reserved), each suffixed `/i2r` or
+  `/r2i` for the frame direction.
 - Every lane frame is AEAD-protected; a frame from one lane or direction cannot
   be opened by another.
 
 ### Reconnect
 
-- Control lane reconnects first and re-runs Noise `IK` (paired device).
-- Media/bulk lanes reconnect with a fresh ticket.
+- Control lane reconnects first and re-runs Noise `IK` (paired device). IK is
+  authenticated by the stored static key, so it does **not** show a SAS page or
+  ask the PC user to approve again.
+- A first pairing (`XX`) may walk every address of one discovery candidate; the
+  phone checks the responder's static key after XX message 2 and abandons an
+  address that now belongs to another PC (before sending its own static key).
+  A hand-typed address has no announced key, so it stays a single attempt.
+- The media lane reconnects with a fresh ticket; it cannot reuse the old one.
 - Text drafts are kept on the phone; stale text is never auto-sent after a
   reconnect. The user confirms.
+- The PC ends a live-text binding when the control lane closes. The phone keeps
+  the field description and offers a one-tap rebind; it never mirrors the draft
+  into a new field without the user's action.
 
 ---
 
@@ -253,9 +267,9 @@ not extracted there yet). `status` is `launched` or a readable failure.
 
 - File transfer is currently **hidden in the phone UI but fully implemented**;
   the messages below stay stable so it can be re-exposed without protocol work.
-- Chunk size is chosen by the phone from the link profile and the server's
-  `max_frame_size` (server cap: 4 MiB, file cap: 8 GiB). The server writes the
-  chunk, then acks; `file_complete` flushes with `sync_all()` before hashing.
+- Chunk size is chosen by the phone; the server accepts at most 4 MiB per
+  chunk and 8 GiB per file. The server writes the chunk, then acks;
+  `file_complete` flushes with `sync_all()` before hashing.
 - `offset` must equal the current end of the partial file. Re-offering the same
   `name`+`size` with the same `hash` resumes at `file_accept.offset`, read from
   `<root>/.incoming/<name>.<size>.part`.
@@ -356,7 +370,7 @@ handshake still proves the server's static key.
 | key | value |
 |---|---|
 | `v` | advert schema, `1` |
-| `proto` | `PROTOCOL_VERSION` (`3`) |
+| `proto` | `PROTOCOL_VERSION` (`4`) |
 | `fp` | 16 uppercase hex chars: first 8 bytes of SHA-256(server static key) |
 | `pk` | base64url (unpadded) 32-byte X25519 static public key |
 | `name` | display name (`PALMPAD_NAME`, default hostname) |
@@ -420,6 +434,12 @@ used for the QR URI, mDNS SRV and beacon reply.
 | code | meaning | client action |
 |---|---|---|
 | `auth` | handshake failed / SAS mismatch | stop reconnecting, re-pair |
+| `unknown_device` | the saved device id is not on this PC | stop retrying; scan the current QR |
+| `device_revoked` | the PC removed this phone | stop retrying; re-pair |
+| `device_mismatch` | IK proved a static key that differs from the stored device | stop retrying; re-pair |
+| `pairing_rejected` | the user declined the SAS prompt on the PC | do not auto-retry (it would prompt again) |
+| `invalid_token` | QR token expired or already burned | refresh the QR; do not reuse the token |
+| `identity_mismatch` | (client-side) XX found a different static key than the announcement | try the next address of the same candidate |
 | `decrypt` | AEAD failure | drop frame; repeated failures close the lane |
 | `replay` | sequence regression | drop frame, log |
 | `malformed` | unknown type / bad fields | drop, log |

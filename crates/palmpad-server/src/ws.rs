@@ -99,6 +99,15 @@ async fn run(
         return Err(SessionError::Protocol("unsupported protocol".into()));
     }
 
+    // Recorded for diagnostics; feature negotiation is still additive and
+    // driven by the message types each side actually sends.
+    tracing::info!(
+        device = hello.device_name.as_deref().unwrap_or("?"),
+        role = ?hello.role,
+        capabilities = ?hello.capabilities,
+        "client hello"
+    );
+
     send_plain(
         socket,
         &ControlMessage::Hello(Hello {
@@ -117,14 +126,17 @@ async fn run(
         .and_then(|id| state.devices.find_by_id(id));
 
     if hello.device_id.is_some() && existing.is_none() {
-        return Err(SessionError::Rejected(
-            "unknown device; scan the current QR to pair again".into(),
-        ));
+        return reject_plain(
+            socket,
+            "unknown_device",
+            "unknown device; scan the current QR to pair again",
+        )
+        .await;
     }
 
     if let Some(device) = existing {
         if device.revoked {
-            return Err(SessionError::Rejected("device revoked".into()));
+            return reject_plain(socket, "device_revoked", "device revoked").await;
         }
         let handshake = Handshake::responder_ik(state.identity.keypair())?;
         let handshake = run_responder(socket, handshake).await?;
@@ -132,7 +144,7 @@ async fn run(
             .remote_static()
             .ok_or_else(|| SessionError::Protocol("missing peer static key".into()))?;
         if remote != device.public_key {
-            return Err(SessionError::Rejected("device key mismatch".into()));
+            return reject_lane(socket, &handshake, "device_mismatch", "device key mismatch").await;
         }
         return finish_session(socket, &state, device, handshake).await;
     }
@@ -144,9 +156,7 @@ async fn run(
     // token is verified and burned when supplied but not required.
     if let Some(token) = token.as_deref() {
         if !state.verify_pairing_token(token) {
-            return Err(SessionError::Rejected(
-                "invalid or expired pairing token".into(),
-            ));
+            return reject_plain(socket, "invalid_token", "invalid or expired pairing token").await;
         }
     }
 
@@ -165,7 +175,7 @@ async fn run(
     .map_err(|e| SessionError::Task(e.to_string()))?;
 
     if !approved {
-        return Err(SessionError::Rejected("pairing rejected".into()));
+        return reject_lane(socket, &handshake, "pairing_rejected", "pairing rejected").await;
     }
 
     let remote = handshake
@@ -1306,6 +1316,46 @@ async fn send_lane(
         .send(Message::Binary(sealed.into()))
         .await
         .map_err(|e| SessionError::Io(e.to_string()))
+}
+
+/// Reject before the Noise handshake: the client reads this as plaintext and
+/// can show the real reason instead of a generic "connection closed".
+async fn reject_plain(
+    socket: &mut WebSocket,
+    code: &str,
+    message: &str,
+) -> Result<(), SessionError> {
+    send_plain(
+        socket,
+        &ControlMessage::Error(ErrorMessage {
+            code: code.into(),
+            message: message.into(),
+        }),
+    )
+    .await?;
+    Err(SessionError::Rejected(message.into()))
+}
+
+/// Reject after the handshake but before `finish_session`: the control lane
+/// keys already exist, so the error travels encrypted and keeps its code.
+async fn reject_lane(
+    socket: &mut WebSocket,
+    handshake: &Handshake,
+    code: &str,
+    message: &str,
+) -> Result<(), SessionError> {
+    let hash = handshake.handshake_hash()?;
+    let (mut tx, _rx) = LaneCipher::for_peer(&hash, b"control", Direction::ResponderToInitiator)?;
+    send_lane(
+        socket,
+        &mut tx,
+        &ControlMessage::Error(ErrorMessage {
+            code: code.into(),
+            message: message.into(),
+        }),
+    )
+    .await?;
+    Err(SessionError::Rejected(message.into()))
 }
 
 fn unix_seconds() -> u64 {

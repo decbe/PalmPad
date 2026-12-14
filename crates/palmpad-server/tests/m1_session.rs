@@ -313,8 +313,17 @@ async fn paired_device_reconnects_with_ik() {
 #[tokio::test]
 async fn unknown_device_and_bad_token_are_rejected() {
     let server = start().await;
-
-    async fn assert_closed(ws: &mut Ws) {
+    async fn assert_error_close(ws: &mut Ws, code: &str) {
+        match ws.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                let decoded = decode_control(&bytes).expect("control message");
+                match decoded {
+                    ControlMessage::Error(error) => assert_eq!(error.code, code),
+                    other => panic!("expected error {code}, got {other:?}"),
+                }
+            }
+            other => panic!("expected error {code}, got {other:?}"),
+        }
         match ws.next().await {
             None => {}
             Some(Ok(Message::Close(_))) => {}
@@ -327,10 +336,46 @@ async fn unknown_device_and_bad_token_are_rejected() {
         .await
         .unwrap();
     hello(&mut ws, None).await;
-    assert_closed(&mut ws).await;
+    assert_error_close(&mut ws, "invalid_token").await;
 
     // A device id the server has never seen.
     let (mut ws, _) = connect_async(server.url.clone()).await.unwrap();
     hello(&mut ws, Some("deadbeefdeadbeef".into())).await;
-    assert_closed(&mut ws).await;
+    assert_error_close(&mut ws, "unknown_device").await;
+}
+
+struct RejectApprover;
+
+impl PairingApprover for RejectApprover {
+    fn approve(&self, _sas: &str, _device_name: &str) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn rejected_pairing_reports_the_code() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(
+        addr.ip().to_string(),
+        addr.port(),
+        Arc::new(MemoryDeviceStore::new()),
+        Arc::new(UnsupportedBackend),
+        Arc::new(RecordingTextSink::new()),
+        Arc::new(RejectApprover),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app(state)).await.unwrap();
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws/control"))
+        .await
+        .unwrap();
+    hello(&mut ws, None).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let (_tx, mut rx) = xx_pair(&mut ws, &keys).await;
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Error(error) => assert_eq!(error.code, "pairing_rejected"),
+        other => panic!("expected pairing_rejected, got {other:?}"),
+    }
 }

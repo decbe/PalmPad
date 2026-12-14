@@ -146,10 +146,17 @@ export function candidateFromKnown(server: KnownServer): Candidate {
   };
 }
 
-/** Try addresses in order; the caller supplies a per-attempt timeout. */
+/**
+ * Try addresses in order; the caller supplies a per-attempt timeout.
+ *
+ * `stopOn` lets the caller stop walking a multi-address candidate: a wrong
+ * identity means "try the next address", while a rejected pairing means every
+ * other address would just ask the PC again.
+ */
 export async function tryAddresses<T>(
   addresses: Address[],
   connect: (address: Address) => Promise<T>,
+  options: { stopOn?: (error: unknown) => boolean } = {},
 ): Promise<T> {
   let lastError: unknown;
   for (const address of addresses) {
@@ -157,6 +164,7 @@ export async function tryAddresses<T>(
       return await connect(address);
     } catch (error) {
       lastError = error;
+      if (options.stopOn?.(error)) throw error;
     }
   }
   throw lastError instanceof Error ? lastError : new Error("没有可连接地址");

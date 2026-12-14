@@ -229,6 +229,10 @@ button {
 }
 .top-pill:active { transform: scale(0.97); opacity: 0.85; }
 .top-pill .conn-chev { margin-left: 2px; }
+/* The session is retained but the transport is down; keep the name visible. */
+.top-pill.down .conn-name { color: var(--amber); }
+.top-pill.down .history-sub { flex: 0 1 auto; }
+.top-pill.down .dot { background: var(--amber); }
 
 .top-actions {
   height: 40px;

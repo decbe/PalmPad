@@ -148,6 +148,42 @@ describe("address helpers", () => {
       }),
     ).rejects.toThrow("refused");
   });
+
+  it("stopOn abandons the remaining addresses for a dead candidate", async () => {
+    const seen: string[] = [];
+    await expect(
+      tryAddresses(
+        [
+          { host: "192.168.1.5", port: 12000 },
+          { host: "192.168.1.6", port: 12000 },
+        ],
+        async (address) => {
+          seen.push(address.host);
+          throw new Error("server identity mismatch");
+        },
+        { stopOn: () => true },
+      ),
+    ).rejects.toThrow("server identity mismatch");
+    expect(seen).toEqual(["192.168.1.5"]);
+  });
+
+  it("stopOn can continue past a stale address", async () => {
+    const seen: string[] = [];
+    const result = await tryAddresses(
+      [
+        { host: "192.168.1.5", port: 12000 },
+        { host: "192.168.1.6", port: 12000 },
+      ],
+      async (address) => {
+        seen.push(address.host);
+        if (address.host === "192.168.1.5") throw new Error("server identity mismatch");
+        return "connected";
+      },
+      { stopOn: (error) => !/identity mismatch/.test(String(error)) },
+    );
+    expect(result).toBe("connected");
+    expect(seen).toEqual(["192.168.1.5", "192.168.1.6"]);
+  });
 });
 
 describe("withTimeout", () => {

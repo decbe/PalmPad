@@ -182,6 +182,7 @@ async fn request_ticket(
 
 /// Drain frames until the server closes the media socket. Returns false on
 /// timeout so a regression fails instead of hanging.
+#[allow(dead_code)]
 async fn media_closed_within(ws: &mut Ws, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -258,11 +259,11 @@ async fn saw_superseded(ws: &mut Ws, rx: &mut LaneCipher) -> bool {
         }
         match tokio::time::timeout(remaining, ws.next()).await {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                if let Ok(message) = decode_control(&rx.open(&bytes).unwrap_or_default()) {
-                    if let ControlMessage::Error(error) = message {
-                        if error.code == "superseded" {
-                            return true;
-                        }
+                if let Ok(ControlMessage::Error(error)) =
+                    decode_control(&rx.open(&bytes).unwrap_or_default())
+                {
+                    if error.code == "superseded" {
+                        return true;
                     }
                 }
             }

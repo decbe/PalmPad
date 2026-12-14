@@ -227,6 +227,13 @@ export interface ConnectOptions {
   identity: KeyPair;
   deviceId?: string;
   serverPublicKey?: Uint8Array;
+  /**
+   * First pairing over a multi-address discovery candidate: the static key the
+   * announcement claimed. XX checks it before sending the initiator's static
+   * key, so a stale address that now belongs to another PC is abandoned
+   * without pairing with it.
+   */
+  expectServerKey?: Uint8Array;
   handlers?: ClientHandlers;
   socketFactory?: SocketFactory;
   /** Milliseconds to wait for the WebSocket to open; 0 disables the limit. */
@@ -365,10 +372,12 @@ export class PalmpadClient {
         )
       : [];
 
-    const noise =
-      options.deviceId && options.serverPublicKey
-        ? await this.handshakeIk(options, serverHello)
-        : await this.handshakeXx(options);
+    // XX is the first pairing (SAS approval on the PC); IK is a reconnect
+    // authenticated by the saved static key, where the PC shows no code.
+    const firstPairing = !(options.deviceId && options.serverPublicKey);
+    const noise = firstPairing
+      ? await this.handshakeXx(options)
+      : await this.handshakeIk(options, serverHello);
 
     const hash = noise.handshakeHash();
     this.laneHash = hash;
@@ -376,15 +385,17 @@ export class PalmpadClient {
     this.tx = lanes.tx;
     this.rx = lanes.rx;
 
-    const sas = noise.sas();
-    this.handlers.onSas?.(sas);
-    this.handlers.onState?.("pairing");
+    const sas = firstPairing ? noise.sas() : "";
+    if (firstPairing) {
+      this.handlers.onSas?.(sas);
+      this.handlers.onState?.("pairing");
+    }
 
     const authOk = await this.nextLane();
     if (authOk.type !== "auth_ok") {
       if (authOk.type === "error") {
         const detail = authOk.message ?? authOk.code ?? "server rejected the connection";
-        throw new Error(String(detail));
+        throw new RequestError(String(detail), String(authOk.code ?? ""));
       }
       throw new Error(`expected auth_ok, got ${String(authOk.type)}`);
     }
@@ -906,6 +917,15 @@ export class PalmpadClient {
       throw new Error(`expected auth_challenge, got ${String(challenge.type)}`);
     }
     noise.xxSecond(asBytes(challenge.message));
+    // Verify the responder before revealing this phone's static key. A
+    // discovery candidate can list several addresses; an address that now
+    // belongs to a different PC must be skipped, not paired with.
+    if (
+      options.expectServerKey &&
+      !sameBytes(noise.remoteStaticKey, options.expectServerKey)
+    ) {
+      throw new RequestError("server identity mismatch", "identity_mismatch");
+    }
     this.sendPlain({ type: "auth", message: noise.xxThird() });
     return noise;
   }
@@ -1129,7 +1149,10 @@ export class PalmpadClient {
       return message;
     }
     if (message.type === "error") {
-      throw new Error(String(message.message ?? "server error"));
+      throw new RequestError(
+        String(message.message ?? "server error"),
+        String(message.code ?? ""),
+      );
     }
     return message;
   }
@@ -1385,4 +1408,14 @@ function asBytes(value: unknown): Uint8Array {
     return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
   throw new Error("expected binary handshake payload");
+}
+
+/** Constant-time-ish comparison for two short public keys. */
+function sameBytes(left: Uint8Array | undefined, right: Uint8Array): boolean {
+  if (!left || left.length !== right.length) return false;
+  let diff = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    diff |= left[index] ^ right[index];
+  }
+  return diff === 0;
 }
