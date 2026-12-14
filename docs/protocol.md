@@ -60,9 +60,6 @@ not routed; the `bulk` key label is reserved for a future split.
 - The media lane reconnects with a fresh ticket; it cannot reuse the old one.
 - Text drafts are kept on the phone; stale text is never auto-sent after a
   reconnect. The user confirms.
-- The PC ends a live-text binding when the control lane closes. The phone keeps
-  the field description and offers a one-tap rebind; it never mirrors the draft
-  into a new field without the user's action.
 
 ---
 
@@ -109,16 +106,9 @@ All messages are defined in `crates/palmpad-core/src/protocol.rs`.
 
 | type | direction | fields |
 |---|---|---|
-| `text_preview` | phone → PC | `id`, `text`, `seq`, `live_id?`, `composing` (default false) |
-| `text_commit` | phone → PC | `id`, `text`, `auto_send`, `live_id?`, `force` (default false) |
-| `text_cancel` | phone → PC | `id`, `live_id?`, `restore` (default false) |
+| `text_preview` | phone → PC | `id`, `text` |
+| `text_commit` | phone → PC | `id`, `text`, `auto_send` |
 | `text_result` | PC → phone | `id`, `status` (`inserted`/`command`/`failed`), `detail?`, `app?`, `entry_id?`, `at?` |
-| `text_bind` | phone → PC | `request`, `draft`, `field?` |
-| `text_target` | PC → phone | `request`, `draft`, `status` (`bound`/`needs_focus`/`unsupported`/`busy`/`failed`), `live_id?`, `target?`, `detail?` |
-| `text_field_list` | phone → PC | `request` |
-| `text_field_list_result` | PC → phone | `request`, `app`, `title?`, `fields: [{id, role, label?, value?, focused, secure}]`, `detail?` |
-| `text_sync` | PC → phone | `live_id`, `state` (`syncing`/`paused_focus`/`paused_caret`/`paused_conflict`/`paused_unsupported`/`target_lost`/`ended`), `detail?` |
-| `text_target_value` | PC → phone | `live_id`, `text`, `at` |
 
 `text_preview` may arrive at IME frequency. It is not persisted and does not
 produce a result. Only `text_commit` is idempotent and produces `text_result`;
@@ -129,58 +119,6 @@ may be retried with the same id (nothing was inserted).
 time (empty/absent when the platform cannot tell, e.g. native Wayland). When
 the host stores send history, `entry_id` and `at` (Unix milliseconds) identify
 the row so the phone can insert it without asking again.
-
-#### Live text (`text_live_v1`)
-
-Live mirroring is negotiated by capability: the host advertises
-`text_live_v1` in `hello.capabilities`; phones without it keep the old
-preview/commit behavior, and old hosts simply never offer it. The protocol
-version stays at 4.
-
-A live session is bound to one concrete input field, not to an application.
-Binding requires the `fields` scope (default off; preview/commit only need
-`text`). The phone binds the field that currently has OS focus (`field: null`)
-or a field id from a recent `text_field_list_result`; ids are opaque,
-short-lived handles and are never interpreted by the phone.
-
-`text_target.target` describes the field: `app`, `title?`, `role?`, `label?`,
-`value?` (seed value, omitted for password fields), `secure`, `live`,
-`readable`, `caret_at_end`, `has_selection`. `live` is true only when the host
-can read the value, there is no selection and the caret is at the end. With
-`live: false` the session is monitor-only: the field value is read and external
-edits are pushed to the phone, but previews are never written; the text is
-inserted once at commit. Password fields are never bound.
-
-`live_id` is issued by the host and identifies the session. Previews carry it
-plus a monotonically increasing `seq`; previews with a stale id or sequence are
-dropped. `composing: true` updates the draft on the host without writing it
-(the host times out a stalled composition after ~2 s). Every host-side write
-is preceded by a focus/caret/selection re-check and followed by a read-back;
-the observed value, not the intended one, becomes the next baseline. The write
-primitive follows the host's insert mode: Paste by default, Unicode typing for
-ASCII suffixes when Type/Direct is selected and the backend can type them, and
-Paste as the fallback when it cannot.
-
-`text_sync` is pushed on health transitions. On `paused_*` and `target_lost`
-the host stops writing and does not resume silently: the phone either rebinds
-(a new `text_bind`/`live_id`), ends the session, or sends
-`text_commit {force: true}` to explicitly overwrite a paused field. A `force`
-commit still requires the field to be focused, readable, selection-free and
-with the caret at the end. `text_target_value` carries a value the user typed
-on the PC; the phone may adopt it while its draft is idle, otherwise it shows
-a "load" affordance.
-
-Committing with a live id first stops the session, verifies the same field and
-clears the mirrored text, then runs the normal commit path (dictionary,
-commands, Paste/Type/Direct, history). If the field cannot be cleared the
-commit fails and nothing is inserted twice. Committing while another live
-session is active with a missing or different `live_id` is rejected.
-`text_cancel` with `restore: true` rewrites the field to its bind-time value
-when the field is still healthy; the default keeps whatever is there.
-
-`text_field_list` enumerates up to 32 editable fields of the focused window.
-Values are short snippets, password fields omit them, and the list itself
-requires the `fields` scope.
 
 ### History
 
@@ -370,7 +308,7 @@ handshake still proves the server's static key.
 | key | value |
 |---|---|
 | `v` | advert schema, `1` |
-| `proto` | `PROTOCOL_VERSION` (`4`) |
+| `proto` | `PROTOCOL_VERSION` (`5`) |
 | `fp` | 16 uppercase hex chars: first 8 bytes of SHA-256(server static key) |
 | `pk` | base64url (unpadded) 32-byte X25519 static public key |
 | `name` | display name (`PALMPAD_NAME`, default hostname) |
@@ -454,7 +392,7 @@ used for the QR URI, mDNS SRV and beacon reply.
 
 ## 8. Versioning
 
-- `hello.protocol` carries `PROTOCOL_VERSION` (currently 4).
+- `hello.protocol` carries `PROTOCOL_VERSION` (currently 5).
 - A mismatch is rejected with `error(code:"unsupported")` before any feature
   negotiation. The PWA and the native shell are bundled with the same version
   as the server they connect to, so this only matters for stale pages.

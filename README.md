@@ -6,7 +6,7 @@ Rust core + native mobile shell + PWA fallback for PalmPad. This workspace is
 independent of the existing Python PhoneMic app; it does not modify or replace
 it.
 
-## Status: phone client reduced to one screen; protocol v4
+## Status: phone client reduced to one screen; protocol v5
 
 The phone client is now **one home screen plus a full-screen touchpad**. The
 home screen is the IME text box with a row of PC-selected app shortcuts and a
@@ -21,12 +21,7 @@ with the full `PALMPAD_*` line or turn it off (`settings.json` → `hud`).
 What the phone does today:
 
 - **Text**: phone IME voice/keyboard → encrypted `text_commit` → PC insertion
-  (clipboard+paste, Unicode typing or direct diff). On Linux the phone can also
-  **bind the PC's focused input field** (AT-SPI): as you type, correct or delete
-  on the phone, the target field follows live; edits typed on the PC flow back
-  to the phone while its draft is idle. Binding is explicit, requires the
-  `fields` scope, never touches password fields, and pauses instead of
-  overwriting when the PC user moves the caret or edits the same field.
+  (clipboard+paste, Unicode typing or direct diff).
 - **App switching**: the PC discovers its applications and the user ticks the
   ones to expose; the phone shows only `{id, name, icon?}` and sends
   `app_activate`. Linux resolves each `.desktop` `Icon=` through the icon theme
@@ -61,10 +56,10 @@ them.
 messages, the `files` scope and their tests all remain; the phone simply has no
 entry point for them yet, so they can be re-exposed without protocol work.
 
-`PROTOCOL_VERSION` is **4**: v4 drops the audio source choice, and live text
-(`text_live_v1`) is negotiated through Hello capabilities without a version
-bump. An old cached page receives an explicit `unsupported` only when the
-versions differ; older phones simply do not see the binding UI.
+`PROTOCOL_VERSION` is **5**: v5 removes live text (the `text_live_v1`
+capability, the `text_bind`/`text_target`/`text_sync` message family and the
+`fields` scope) along with the `live_id`/`force`/`composing`/`seq` fields on
+the text messages.
 
 What is implemented:
 
@@ -124,7 +119,7 @@ apps/
   mobile/               Tauri v2 Android/iOS shell (M1/M2)
 web/                    Svelte 5 PWA: home screen, full-screen touchpad, HUD
 docs/
-  protocol.md           wire protocol v4
+  protocol.md           wire protocol v5
   security.md           threat model + handshake + scopes
   platform-matrix.md    per-OS capability matrix and fallbacks
   m0-status.md          toolchain and spike status

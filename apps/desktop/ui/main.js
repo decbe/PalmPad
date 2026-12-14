@@ -3,10 +3,10 @@ const listen = window.__TAURI__.event.listen;
 
 const SCOPES = [
   ["text", "文本"],
-  ["fields", "输入框识别"],
   ["pointer", "指针/键盘"],
   ["files", "文件"],
   ["audio", "音频"],
+  ["apps", "应用"],
   ["commands", "命令"],
 ];
 

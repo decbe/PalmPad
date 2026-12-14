@@ -5,11 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[features]
-# Opt-in AT-SPI field discovery for the dev server on a desktop session.
-default = []
-a11y = ["palmpad-input/a11y"]
-
 [[bin]]
 name = "palmpad"
 path = "src/main.rs"

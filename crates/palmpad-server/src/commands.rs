@@ -600,14 +600,6 @@ impl TextSink for CommandTextSink {
         self.inner.preview(device, id, text);
     }
 
-    fn reset_live_memory(&self, device: &Device) {
-        self.inner.reset_live_memory(device);
-    }
-
-    fn live_meta(&self, device_id: &str, meta: &str) {
-        self.inner.live_meta(device_id, meta);
-    }
-
     fn insert_mode(&self) -> Option<TextMode> {
         self.inner.insert_mode()
     }

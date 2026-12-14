@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use palmpad_core::{ControlMessage, ErrorMessage, TextResult, TextSyncState};
+use palmpad_core::{ControlMessage, ErrorMessage, TextResult};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
 use palmpad_media::{AudioFormat, AudioSourceFactory};
 
 use crate::audit::{AuditExport, AuditLog, RotationPolicy};
 use crate::devices::{Device, DeviceStore};
-use crate::live_text::LiveText;
 use crate::pairing::{
     generate_token, PairingApprover, PairingInfo, PairingToken, PAIRING_TOKEN_TTL,
 };
@@ -114,8 +113,6 @@ pub struct AppState {
     pub devices: Arc<dyn DeviceStore>,
     pub input: Arc<dyn InputBackend>,
     pub text: Arc<dyn TextSink>,
-    /// Live text mirroring sessions (one per bound field).
-    pub live: Arc<LiveText>,
     pub approver: Arc<dyn PairingApprover>,
     /// Commit results per (device, commit id). A retry must not insert twice,
     /// and one device must never read another device's cached result.
@@ -180,8 +177,7 @@ impl AppState {
         text: Arc<dyn TextSink>,
         approver: Arc<dyn PairingApprover>,
     ) -> Arc<Self> {
-        let live = Arc::new(LiveText::new(input.clone(), text.clone()));
-        let state = Arc::new(Self {
+        Arc::new(Self {
             identity,
             host: host.into(),
             port,
@@ -190,7 +186,6 @@ impl AppState {
             devices,
             input,
             text,
-            live,
             approver,
             committed: Mutex::new(HashMap::new()),
             committing: Mutex::new(HashSet::new()),
@@ -209,42 +204,7 @@ impl AppState {
             share: Mutex::new(None),
             fetch_acks: Mutex::new(HashMap::new()),
             audit: AuditLog::disabled(),
-        });
-        state.install_live_notifier();
-        state
-    }
-
-    /// Route live-session events to the device's control lane. The closure
-    /// holds a weak reference, so it cannot keep the state alive.
-    fn install_live_notifier(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        self.live.set_notifier(Arc::new(move |device, message| {
-            if let Some(state) = weak.upgrade() {
-                if let ControlMessage::TextSync(sync) = &message {
-                    let device_record = state.devices.find_by_id(device);
-                    state.audit(
-                        "text_sync",
-                        device_record.as_ref(),
-                        serde_json::json!({
-                            "state": serde_json::to_value(sync.state).unwrap_or_default(),
-                        }),
-                    );
-                    let meta = match sync.state {
-                        TextSyncState::Syncing => None,
-                        TextSyncState::PausedFocus => Some("文字同步暂停：电脑焦点已离开"),
-                        TextSyncState::PausedCaret => Some("文字同步暂停：光标已移动或有选区"),
-                        TextSyncState::PausedConflict => Some("文字同步暂停：电脑端也修改了输入框"),
-                        TextSyncState::PausedUnsupported => Some("文字同步暂停：输入框不可读取"),
-                        TextSyncState::TargetLost => Some("文字同步结束：输入框已失效"),
-                        TextSyncState::Ended => Some(""),
-                    };
-                    if let Some(meta) = meta {
-                        state.text.live_meta(device, meta);
-                    }
-                }
-                let _ = state.push_to_device(device, message);
-            }
-        }));
+        })
     }
 
     /// Display name for discovery and `/health`. A poisoned lock is not worth
@@ -838,7 +798,7 @@ mod tests {
             info.uri.split("v=").nth(1).unwrap().chars().next(),
             Some('1')
         );
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         let pong = || ControlMessage::Pong(palmpad_core::Pong { t: 1 });
         assert!(!state.push_to_device("missing", pong()));
     }

@@ -5,12 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[features]
-# Linux accessibility (AT-SPI) field discovery/read. Off by default so the
-# CLI/CI do not pull zbus in headless builds; the desktop shell enables it.
-default = []
-a11y = ["dep:atspi", "dep:tokio"]
-
 [dependencies]
 thiserror.workspace = true
 
@@ -19,14 +13,6 @@ base64.workspace = true
 evdev = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 x11rb = { version = "0.13", features = ["xtest"] }
-atspi = { version = "0.30", default-features = false, features = [
-  "connection",
-  "proxies",
-  "wrappers",
-  "tokio",
-  "zbus",
-], optional = true }
-tokio = { version = "1", features = ["rt", "time", "sync", "macros"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -44,7 +30,3 @@ windows-sys = { version = "0.59", features = [
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["highsierra"] }
 arboard = { version = "3", default-features = false }
-
-[[example]]
-name = "atspi_probe"
-required-features = ["a11y"]

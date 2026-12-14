@@ -188,8 +188,6 @@ async fn commit(ws: &mut Ws, tx: &mut LaneCipher, rx: &mut LaneCipher, text: &st
             id: "commit-1".into(),
             text: text.into(),
             auto_send: true,
-            live_id: None,
-            force: false,
         }),
     )
     .await;

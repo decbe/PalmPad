@@ -6,21 +6,7 @@
     RequestError,
     type AppShortcut,
     type ConnectOptions,
-    type TextFieldList,
-    type TextSyncEvent,
-    type TextSyncState,
-    type TextTargetInfo,
-    type TextTargetResult,
-    type TextTargetValue,
   } from "./lib/client";
-  import {
-    canAdoptRemote,
-    canOverwrite,
-    seedChoice,
-    targetLabel,
-    targetPhase,
-    targetStatus,
-  } from "./lib/textTarget";
   import { mediaUrl } from "./lib/media";
   import type { ComboKey } from "./lib/keyboard";
   import {
@@ -34,7 +20,6 @@
   import KeyboardDrawer from "./components/KeyboardDrawer.svelte";
   import HistoryStrip from "./components/HistoryStrip.svelte";
   import HistorySheet from "./components/HistorySheet.svelte";
-  import TextTargetSheet from "./components/TextTargetSheet.svelte";
   import {
     DEFAULT_POINTER,
     PointerMotion,
@@ -177,16 +162,12 @@
   let reconnectNextAt = $state(0);
   let manualClose = false;
 
-  // A live session whose transport dropped. The UI keeps the pad, draft and
-  // last live-text target; inputs are disabled through `connected`.
+  // A live session whose transport dropped. The UI keeps the pad and draft;
+  // inputs are disabled through `connected`.
   let linkDown = $state(false);
   // A first pairing the user started; eligible for a few quick retries.
   let pendingPairing = $state<Candidate | null>(null);
   let pairingRetries = 0;
-  // The field the phone was mirroring before the drop, so it can offer a
-  // one-tap rebind after reconnecting (the host ended the old live session).
-  let rebindTarget = $state<TextTargetInfo | null>(null);
-  let lastBindField: string | null = null;
 
   // Overlay surfaces. Everything the phone shows besides the pad is a layer,
   // so opening or closing it never changes the pad's size.
@@ -239,23 +220,6 @@
   let draftId = newId();
   let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
 
-  // Live text target: the host binds one concrete OS input field. `lastSentText`
-  // is the text the host already knows, so remote edits may replace the
-  // textarea only while the draft is idle.
-  let liveId = $state<string | null>(null);
-  let liveTarget = $state<TextTargetInfo | null>(null);
-  let liveSync = $state<TextSyncState | null>(null);
-  let liveDetail = $state<string | null>(null);
-  let bindBusy = $state(false);
-  let bindSeq = 0;
-  let targetSheetOpen = $state(false);
-  let fieldList = $state<TextFieldList | null>(null);
-  let fieldsBusy = $state(false);
-  let seedValue = $state<string | null>(null);
-  let remoteValue = $state<string | null>(null);
-  let composing = $state(false);
-  let lastSentText = "";
-
   let sheet = $state<"error" | "session" | null>(null);
   let toastText = $state("");
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -275,10 +239,6 @@
     if (!linkDown || reconnectNextAt <= 0) return 0;
     return Math.max(0, Math.ceil((reconnectNextAt - Date.now()) / 1000));
   });
-  function liveTextSupported(): boolean {
-    return connected && client !== null && client.supportsTextLive;
-  }
-  const supportsLive = $derived(liveTextSupported());
   const paired = $derived(knownServers.length > 0);
   const formattedSas = $derived(sas.length === 6 ? `${sas.slice(0, 3)} ${sas.slice(3)}` : sas);
   const historyFontPx = $derived(HISTORY_FONT_PX[prefs.historyFont]);
@@ -784,9 +744,6 @@
     if (!background) {
       audio.detach();
       releaseDrag(true);
-      // A fresh connection to (possibly) another PC must not offer a rebind
-      // for the previous PC's field.
-      rebindTarget = null;
       currentPk = candidate.pk || null;
       connectMs = null;
       error = "";
@@ -853,11 +810,8 @@
                 clearReconnect();
                 audio.attach(current, mediaUrl(wsUrl()));
               } else if (state === "closed" && established) {
-                // Keep the session on screen. The host has already ended the
-                // live-text binding, so remember the field for a one-tap
-                // rebind and clear the stale live id.
-                if (liveTarget) rebindTarget = liveTarget;
-                clearLiveLocal();
+                // Keep the session on screen; inputs stay disabled through
+                // `connected` until the transport is back.
                 phase = "connected";
                 linkDown = true;
                 status = "已断开，正在重连…";
@@ -885,7 +839,6 @@
               audio.detach();
               releaseDrag(true);
               linkDown = false;
-              rebindTarget = null;
               phase = "closed";
               status = "已在另一页面使用";
               error = message || "已在另一页面使用";
@@ -917,12 +870,6 @@
             },
             onHistory: (list) => {
               historyEntries = mergeEntries(historyEntries, list);
-            },
-            onTextSync: (event) => {
-              handleTextSync(event);
-            },
-            onTextTargetValue: (value) => {
-              handleRemoteValue(value);
             },
             onAppResult: (result) => {
               appBusy = "";
@@ -1200,7 +1147,6 @@
     padCancel();
     client?.close();
     client = null;
-    clearLiveLocal();
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
@@ -1211,7 +1157,6 @@
     pendingPairing = null;
     pairingRetries = 0;
     reconnectAttempts = 0;
-    rebindTarget = null;
     phase = "idle";
     status = "未连接";
     latency = null;
@@ -1243,7 +1188,6 @@
     pendingPairing = null;
     pairingRetries = 0;
     reconnectAttempts = 0;
-    rebindTarget = null;
     phase = "closed";
     status = "已断开";
     latency = null;
@@ -1269,14 +1213,7 @@
     syncTextareaHeight();
     if (!connected) return;
     previewActive = text.trim().length > 0;
-    // While the IME is composing, tell the host not to write yet; the timer is
-    // still used so a burst of composition updates collapses into one message.
-    schedulePreview(composing ? 0 : 150);
-  }
-
-  /** Previews may write only after the bind-time seed choice is resolved. */
-  function previewLiveId(): string | null {
-    return seedValue === null ? liveId : null;
+    schedulePreview(150);
   }
 
   function schedulePreview(delay: number): void {
@@ -1284,8 +1221,7 @@
     previewTimer = setTimeout(() => {
       previewTimer = null;
       if (!client || !connected) return;
-      lastSentText = text;
-      client.preview(draftId, text, { liveId: previewLiveId(), composing });
+      client.preview(draftId, text);
     }, delay);
   }
 
@@ -1295,33 +1231,17 @@
       clearTimeout(previewTimer);
       previewTimer = null;
     }
-    lastSentText = text;
-    client.preview(draftId, text, { liveId: previewLiveId(), composing });
-  }
-
-  function onCompositionStart(): void {
-    composing = true;
-  }
-
-  function onCompositionEnd(): void {
-    composing = false;
-    // The final `input` event may land just after compositionend; flush once
-    // the textarea value has settled so the host writes the committed text.
-    setTimeout(() => {
-      if (connected) sendPreviewNow();
-    }, 0);
+    client.preview(draftId, text);
   }
 
   function clearDraft(): void {
     text = "";
     previewActive = false;
-    remoteValue = null;
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
     }
-    lastSentText = "";
-    client?.preview(draftId, "", { liveId: previewLiveId() });
+    client?.preview(draftId, "");
     syncTextareaHeight();
     textareaEl?.focus();
   }
@@ -1344,8 +1264,8 @@
 
   function onComposerKeydown(event: KeyboardEvent): void {
     if (event.key !== "Enter" || event.shiftKey) return;
-    if (event.isComposing || composing || event.keyCode === 229) return;
-    if (!text.trim() || seedValue !== null || submitBusy || !connected) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (!text.trim() || submitBusy || !connected) return;
     event.preventDefault();
     sendFromComposer();
   }
@@ -1362,240 +1282,25 @@
     client?.requestHistory(80);
   }
 
-  function bindFromComposer(): void {
-    if (!supportsLive || bindBusy) return;
-    if (liveId) {
-      composerPanel = null;
-      openTargetSheet();
-      return;
-    }
-    composerPanel = null;
-    bindTarget();
-  }
-
-  function clearLiveLocal(): void {
-    bindSeq += 1;
-    liveId = null;
-    liveTarget = null;
-    liveSync = null;
-    liveDetail = null;
-    bindBusy = false;
-    seedValue = null;
-    remoteValue = null;
-    fieldList = null;
-    targetSheetOpen = false;
-  }
-
-  /** End the live session on the host and locally; the field content is kept. */
-  function endLive(restore = false): void {
-    const id = liveId;
-    clearLiveLocal();
-    if (client && id) client.cancelText(draftId, id, restore);
-  }
-
-  function bindTarget(field: string | null = null): void {
-    if (!client || !connected) return;
-    const current = client;
-    const seq = ++bindSeq;
-    lastBindField = field;
-    bindBusy = true;
-    liveDetail = null;
-    seedValue = null;
-    remoteValue = null;
-    current
-      .bindText(text, field)
-      .then((result) => {
-        if (seq !== bindSeq || !connected) {
-          // The connection dropped while the host was resolving the field.
-          if (result.status === "bound" && result.liveId) {
-            current.cancelText(draftId, result.liveId, false);
-          }
-          return;
-        }
-        bindBusy = false;
-        applyBindResult(result);
-      })
-      .catch((cause) => {
-        if (seq !== bindSeq) return;
-        bindBusy = false;
-        liveDetail = cause instanceof Error ? cause.message : String(cause);
-      });
-  }
-
-  /** Re-bind the field that was mirrored before the connection dropped. */
-  function rebindLive(): void {
-    if (!rebindTarget || !connected || bindBusy) return;
-    const field = lastBindField;
-    rebindTarget = null;
-    bindTarget(field);
-  }
-
-  function applyBindResult(result: TextTargetResult): void {
-    if (result.status !== "bound" || !result.liveId || !result.target) {
-      // Keep an older session: a failed rebind must not strand the draft.
-      if (result.status === "busy") {
-        liveDetail = "另一台设备正在同步输入框，请先在那边结束";
-      } else if (result.status === "needs_focus") {
-        liveDetail = "先在电脑上点一下目标输入框，再回来绑定";
-      } else if (result.detail?.startsWith("permission")) {
-        liveDetail = "电脑未授权输入框识别（fields），请在电脑控制台勾选";
-      } else {
-        liveDetail = result.detail ?? "电脑无法绑定这个输入框";
-      }
-      return;
-    }
-    liveId = result.liveId;
-    liveTarget = result.target;
-    liveSync = "syncing";
-    liveDetail = result.detail;
-    remoteValue = null;
-    targetSheetOpen = false;
-    fieldList = null;
-    rebindTarget = null;
-    // Only a live-capable field seeds the draft: in monitor mode the text is
-    // inserted once at send time, so seeding would duplicate the field value.
-    const value = result.target.live ? result.target.value : undefined;
-    const choice = seedChoice(text, value);
-    if (choice === "seed" && value) {
-      text = value;
-      // The host already holds this value; no preview is needed.
-      lastSentText = value;
-      syncTextareaHeight();
-    } else if (choice === "ask") {
-      seedValue = value ?? null;
-    }
-    // A draft typed before binding should start mirroring immediately; the
-    // host diffs from the current field value to the phone text.
-    if (choice === "none" && text !== "" && text !== (value ?? "")) {
-      sendPreviewNow();
-    }
-  }
-
-  function loadSeedValue(): void {
-    if (seedValue === null) return;
-    text = seedValue;
-    lastSentText = seedValue;
-    seedValue = null;
-    syncTextareaHeight();
-    void Promise.resolve().then(placeCaretAtEnd);
-  }
-
-  function overwriteSeed(): void {
-    seedValue = null;
-    sendPreviewNow();
-  }
-
-  function loadRemoteValue(): void {
-    if (remoteValue === null) return;
-    text = remoteValue;
-    lastSentText = remoteValue;
-    remoteValue = null;
-    syncTextareaHeight();
-    void Promise.resolve().then(placeCaretAtEnd);
-  }
-
-  function placeCaretAtEnd(): void {
-    const element = textareaEl;
-    if (!element) return;
-    const end = element.value.length;
-    element.setSelectionRange(end, end);
-  }
-
-  function handleTextSync(event: TextSyncEvent): void {
-    if (!liveId || event.liveId !== liveId) return;
-    liveSync = event.state;
-    liveDetail = event.detail;
-    if (event.state === "syncing") remoteValue = null;
-    if (event.state === "ended") {
-      liveId = null;
-      liveTarget = null;
-      seedValue = null;
-      remoteValue = null;
-    }
-  }
-
-  function handleRemoteValue(value: TextTargetValue): void {
-    if (!liveId || value.liveId !== liveId) return;
-    // While the seed choice is open the draft is intentionally different from
-    // the field; never overwrite it behind the user's back. Keep the choice
-    // card pointing at the newest computer value.
-    if (seedValue !== null) {
-      seedValue = value.text;
-      return;
-    }
-    const idle = canAdoptRemote({
-      text,
-      lastSent: lastSentText,
-      composing,
-      pending: previewTimer !== null,
-    });
-    if (idle) {
-      text = value.text;
-      lastSentText = value.text;
-      remoteValue = null;
-      syncTextareaHeight();
-      void Promise.resolve().then(placeCaretAtEnd);
-    } else {
-      remoteValue = value.text;
-    }
-  }
-
-  function openTargetSheet(): void {
-    if (!client || !connected) return;
-    composerPanel = null;
-    targetSheetOpen = true;
-    refreshFields();
-  }
-
-  function refreshFields(): void {
-    if (!client || !connected) return;
-    const current = client;
-    fieldsBusy = true;
-    current
-      .requestTextFields()
-      .then((list) => {
-        fieldsBusy = false;
-        fieldList = list;
-      })
-      .catch((cause) => {
-        fieldsBusy = false;
-        fieldList = {
-          request: "",
-          app: "",
-          fields: [],
-          detail: cause instanceof Error ? cause.message : String(cause),
-        };
-      });
-  }
-
   async function submitDraft(force: boolean): Promise<void> {
     const body = text.trim();
     if (!body || !connected || !client || submitBusy) return;
-    // The bind-time choice must be explicit; sending here would clear a field
-    // the user has not decided about yet.
-    if (seedValue !== null) return;
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
     }
     const id = draftId;
-    const live = liveId;
     error = "";
     notice = "";
     submitBusy = true;
     try {
-      const result = await client.commit(id, body, autoSend, {
-        liveId: live,
-        force,
-      });
+      const result = await client.commit(id, body, autoSend);
       if (result.status !== "failed") {
         text = "";
         previewActive = false;
-        lastSentText = "";
         counters.commits += 1;
         syncTextareaHeight();
         draftId = newId();
-        clearLiveLocal();
         if (result.entryId !== undefined && result.at !== undefined) {
           historyEntries = mergeEntries(historyEntries, [
             {
@@ -1608,8 +1313,8 @@
           ]);
         }
       }
-      // A failed commit keeps the draft id and the live session: the user can
-      // rebind or force-overwrite and retry the same id without a double insert.
+      // A failed commit keeps the draft id: the user can fix the cause and
+      // retry the same id without a double insert.
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     } finally {
@@ -1873,7 +1578,6 @@
     releaseDrag(true);
     client?.close();
     client = null;
-    clearLiveLocal();
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
@@ -1912,7 +1616,6 @@
     pendingPairing = null;
     pairingRetries = 0;
     reconnectAttempts = 0;
-    rebindTarget = null;
     phase = "idle";
     status = "未连接";
     sas = "";
@@ -2273,106 +1976,6 @@
     {/if}
 
     <div class="composer-shell" class:kb-open={kbInset > 0} bind:clientHeight={composerH}>
-      {#if liveId && liveTarget}
-        <div class="composer-status active">
-          <span
-            class="target-dot"
-            class:ok={targetPhase(liveTarget, liveSync) === "live"}
-            class:warn={targetPhase(liveTarget, liveSync) === "paused" ||
-              targetPhase(liveTarget, liveSync) === "lost"}
-            aria-hidden="true"
-          ></span>
-          <button
-            type="button"
-            class="target-main"
-            onclick={openTargetSheet}
-            title="重新选择电脑输入框"
-          >
-            <span class="target-name">{targetLabel(liveTarget)}</span>
-            <span class="target-state">{targetStatus(liveTarget, liveSync, liveDetail)}</span>
-          </button>
-          <button type="button" class="target-end" onclick={() => endLive(false)}>
-            结束
-          </button>
-        </div>
-      {:else if bindBusy}
-        <p class="composer-note" role="status">正在绑定电脑输入框…</p>
-      {:else if rebindTarget && connected}
-        <div class="composer-status">
-          <span class="target-dot warn" aria-hidden="true"></span>
-          <button
-            type="button"
-            class="target-main"
-            onclick={rebindLive}
-            title="重新绑定上次的电脑输入框"
-          >
-            <span class="target-name">{targetLabel(rebindTarget)}</span>
-            <span class="target-state">连接已恢复，点此重新绑定</span>
-          </button>
-          <button type="button" class="target-end" onclick={() => (rebindTarget = null)}>
-            忽略
-          </button>
-        </div>
-      {:else if liveDetail}
-        <p class="composer-note" role="status">{liveDetail}</p>
-      {/if}
-
-      {#if seedValue !== null}
-        <div class="target-alert">
-          <p class="target-alert-text">电脑输入框已有内容，请选择以哪边为准</p>
-          <div class="target-alert-actions">
-            <button type="button" class="alert-btn" onclick={loadSeedValue}>
-              载入电脑内容
-            </button>
-            <button type="button" class="alert-btn primary" onclick={overwriteSeed}>
-              用手机内容覆盖
-            </button>
-          </div>
-        </div>
-      {/if}
-
-      {#if liveTarget && liveSync && liveSync !== "syncing" && liveSync !== "ended"}
-        <div class="target-alert">
-          <p class="target-alert-text">
-            {targetStatus(liveTarget, liveSync, liveDetail)}
-            {#if liveDetail && liveDetail !== targetStatus(liveTarget, liveSync, null)}
-              · {liveDetail}
-            {/if}
-          </p>
-          <div class="target-alert-actions">
-            {#if remoteValue !== null}
-              <button type="button" class="alert-btn" onclick={loadRemoteValue}>
-                载入电脑内容
-              </button>
-            {/if}
-            {#if canOverwrite(liveSync)}
-              <button
-                type="button"
-                class="alert-btn primary"
-                onclick={() => void submitDraft(true)}
-              >
-                用手机内容覆盖并发送
-              </button>
-            {/if}
-            <button type="button" class="alert-btn" onclick={() => bindTarget()}>
-              重新绑定
-            </button>
-            <button type="button" class="alert-btn" onclick={() => endLive(false)}>
-              结束同步
-            </button>
-          </div>
-        </div>
-      {:else if remoteValue !== null && liveId}
-        <div class="target-alert">
-          <p class="target-alert-text">电脑端已修改输入框</p>
-          <div class="target-alert-actions">
-            <button type="button" class="alert-btn primary" onclick={loadRemoteValue}>
-              载入电脑内容
-            </button>
-          </div>
-        </div>
-      {/if}
-
       <!-- The drag latch is its own control at the card's top-left; the two
            text keys mirror it at the top-right. The space between the groups
            stays live touchpad. -->
@@ -2435,8 +2038,6 @@
             oninput={onInput}
             onfocus={onComposerFocus}
             onkeydown={onComposerKeydown}
-            oncompositionstart={onCompositionStart}
-            oncompositionend={onCompositionEnd}
             placeholder="随心输入"
             rows="1"
             enterkeyhint="send"
@@ -2472,7 +2073,7 @@
               <button
                 type="button"
                 class="send-pill"
-                disabled={submitBusy || seedValue !== null || !connected}
+                disabled={submitBusy || !connected}
                 onclick={sendFromComposer}
                 aria-label="发送"
                 title="发送"
@@ -2527,18 +2128,6 @@
           <button
             type="button"
             class="tool-tile"
-            disabled={!supportsLive || bindBusy}
-            onclick={bindFromComposer}
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="5" width="18" height="14" rx="2" />
-              <path d="M7 9h10M7 13h6" />
-            </svg>
-            <span>{bindBusy ? "绑定中…" : liveId ? "重新绑定" : "电脑输入框"}</span>
-          </button>
-          <button
-            type="button"
-            class="tool-tile"
             class:on={autoSend}
             aria-pressed={autoSend}
             onclick={() => {
@@ -2551,18 +2140,6 @@
             </svg>
             <span>{autoSend ? "自动发送" : "手动发送"}</span>
           </button>
-          {#if supportsLive}
-            <button
-              type="button"
-              class="panel-link"
-              onclick={() => {
-                composerPanel = null;
-                openTargetSheet();
-              }}
-            >
-              选择电脑输入框…
-            </button>
-          {/if}
         </div>
       {:else if composerPanel === "keyboard"}
         <div class="composer-panel keyboard" id="composerKeyboard">
@@ -2586,21 +2163,6 @@
         </div>
       {/if}
     </div>
-
-    <TextTargetSheet
-      open={targetSheetOpen}
-      app={fieldList?.app ?? liveTarget?.app ?? ""}
-      title={fieldList?.title}
-      fields={fieldList?.fields ?? []}
-      busy={fieldsBusy}
-      detail={fieldList?.detail ?? null}
-      onRefresh={refreshFields}
-      onSelect={(id) => {
-        targetSheetOpen = false;
-        bindTarget(id);
-      }}
-      onClose={() => (targetSheetOpen = false)}
-    />
 
     {#if appsOpen}
       <AppsPanel

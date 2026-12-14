@@ -39,8 +39,6 @@ mod tests {
             id: "8f14e45f".into(),
             text: "你好，PalmPad".into(),
             auto_send: true,
-            live_id: None,
-            force: false,
         });
 
         let bytes = encode_control(&msg).expect("encode");

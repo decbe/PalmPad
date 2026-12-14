@@ -116,7 +116,7 @@ struct DesktopState {
     /// The input HUD window, so the settings card can hide it or put it into
     /// the drag-to-position mode without recreating the window.
     input_hud: InputHud,
-    /// The live text sink, so the settings page can switch insertion mode
+    /// The text sink, so the settings page can switch insertion mode
     /// without restarting the shell.
     text_sink: Arc<BackendTextSink>,
 }
@@ -370,7 +370,7 @@ fn ui_settings(state: State<'_, DesktopState>) -> Value {
     })
 }
 
-/// Persist the insertion mode and switch the live text sink immediately, so
+/// Persist the insertion mode and switch the text sink immediately, so
 /// the user does not have to restart the shell after changing it.
 #[tauri::command]
 fn set_insert_mode(state: State<'_, DesktopState>, mode: String) -> Result<Value, String> {
@@ -859,21 +859,6 @@ impl InputHud {
         }
     }
 
-    /// Update the small label above the draft: bound target or pause reason.
-    fn set_meta(&self, meta: &str) {
-        if !self.enabled.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(window) = self.window() else {
-            return;
-        };
-        if let Ok(json) = serde_json::to_string(meta) {
-            let _ = window.eval(format!(
-                "window.__setHudMeta && window.__setHudMeta({json});"
-            ));
-        }
-    }
-
     /// Show or hide the overlay. Enabling maps the window the same way startup
     /// does, so the compositor's focus grab happens while the shell owns the
     /// focus and is handed straight back.
@@ -888,7 +873,6 @@ impl InputHud {
             map_input_hud(&self.app, &window)?;
             // A draft from before the HUD was hidden should not reappear.
             let _ = window.eval("window.__setHudText && window.__setHudText('');");
-            let _ = window.eval("window.__setHudMeta && window.__setHudMeta('');");
             Ok(())
         } else {
             window
@@ -1004,17 +988,8 @@ impl TextSink for HudTextSink {
         let outcome = self.inner.commit(device, text);
         if !matches!(outcome, TextOutcome::Failed(_)) {
             self.hud.set("");
-            self.hud.set_meta("");
         }
         outcome
-    }
-
-    fn reset_live_memory(&self, device: &Device) {
-        self.inner.reset_live_memory(device);
-    }
-
-    fn live_meta(&self, _device_id: &str, meta: &str) {
-        self.hud.set_meta(meta);
     }
 
     fn insert_mode(&self) -> Option<TextMode> {

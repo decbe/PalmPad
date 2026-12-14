@@ -55,6 +55,7 @@ impl SqliteDeviceStore {
                 last_seen   INTEGER NOT NULL
             );",
         )?;
+        migrate_legacy_scopes(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -179,6 +180,46 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         created_at: row.get::<_, i64>(5)? as u64,
         last_seen: row.get::<_, i64>(6)? as u64,
     })
+}
+
+/// One-time migration for devices saved by a desktop build whose scope page
+/// submitted `fields` (live text). Live text has been removed; such a record
+/// also lost `apps`, because the old page rebuilt the whole scope table from
+/// checkboxes that never included it. Dropping `fields` and restoring `apps`
+/// undoes exactly that damage — and only that: records without `fields` are
+/// left alone, so a deliberate revoke of `apps` (possible in the new UI)
+/// survives a restart.
+fn migrate_legacy_scopes(conn: &Connection) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare("SELECT id, scopes FROM devices")?;
+    let mut rows = statement.query([])?;
+    let mut updates: Vec<(String, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let scopes: String = row.get(1)?;
+        let Ok(mut list) = serde_json::from_str::<Vec<String>>(&scopes) else {
+            continue;
+        };
+        if !list.iter().any(|scope| scope == "fields") {
+            continue;
+        }
+        list.retain(|scope| scope != "fields");
+        if !list.iter().any(|scope| scope == "apps") {
+            list.push("apps".to_owned());
+        }
+        if let Ok(encoded) = serde_json::to_string(&list) {
+            updates.push((id, encoded));
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for (id, scopes) in updates {
+        conn.execute(
+            "UPDATE devices SET scopes = ?1 WHERE id = ?2",
+            params![scopes, id],
+        )?;
+        tracing::info!(device = %id, "migrated scopes: dropped fields, restored apps");
+    }
+    Ok(())
 }
 
 fn unix_seconds() -> u64 {

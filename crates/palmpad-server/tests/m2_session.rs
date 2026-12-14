@@ -638,8 +638,6 @@ async fn scope_edits_apply_on_the_next_connection() {
             id: "after-scope-edit".into(),
             text: "should not insert".into(),
             auto_send: true,
-            live_id: None,
-            force: false,
         }),
     )
     .await;
@@ -671,7 +669,7 @@ async fn scope_edits_apply_on_the_next_connection() {
 }
 
 #[tokio::test]
-async fn scope_edits_apply_to_a_live_session() {
+async fn scope_edits_apply_without_reconnect() {
     let server = start().await;
     let keys = StaticKeypair::generate().unwrap();
     let (mut ws, mut tx, mut rx, id) = pair(&server, &keys).await;
@@ -685,8 +683,6 @@ async fn scope_edits_apply_to_a_live_session() {
             id: "live-scope-denied".into(),
             text: "should not insert".into(),
             auto_send: true,
-            live_id: None,
-            force: false,
         }),
     )
     .await;
@@ -710,8 +706,6 @@ async fn scope_edits_apply_to_a_live_session() {
             id: "live-scope-granted".into(),
             text: "inserted".into(),
             auto_send: true,
-            live_id: None,
-            force: false,
         }),
     )
     .await;

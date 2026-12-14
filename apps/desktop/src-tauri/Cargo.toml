@@ -19,7 +19,7 @@ serde_json = "1"
 palmpad-server = { path = "../../../crates/palmpad-server", features = ["audio"] }
 palmpad-core = { path = "../../../crates/palmpad-core" }
 palmpad-discovery = { path = "../../../crates/palmpad-discovery" }
-palmpad-input = { path = "../../../crates/palmpad-input", features = ["a11y"] }
+palmpad-input = { path = "../../../crates/palmpad-input" }
 palmpad-media = { path = "../../../crates/palmpad-media" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

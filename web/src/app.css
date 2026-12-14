@@ -764,31 +764,6 @@ button {
   color: var(--muted);
 }
 
-.composer-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 3px 6px 3px 10px;
-  border: 1px solid var(--glass-line);
-  border-radius: 999px;
-  background: var(--glass);
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: saturate(180%) blur(16px);
-  backdrop-filter: saturate(180%) blur(16px);
-}
-.composer-status.active { background: var(--accent-soft); }
-
-.composer-note {
-  margin: 0;
-  padding: 7px 10px;
-  border-radius: 12px;
-  background: var(--amber-soft);
-  color: var(--amber);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
 /* Touchpad quick keys: the drag latch sits alone at the card's top-left, the
    backspace/enter pair mirrors it at the top-right. Only the two glass groups
    take pointer events; the space between them stays live pad. */
@@ -866,12 +841,6 @@ button {
   color: var(--accent-text);
 }
 .tool-tile:disabled { opacity: 0.45; }
-.panel-link {
-  grid-column: 1 / -1;
-  height: 30px;
-  font-size: 12px;
-  color: var(--muted);
-}
 
 .composer-panel.keyboard {
   padding: 2px 8px 6px;
@@ -968,136 +937,6 @@ button {
 /* 拖拽锁：点按保持左键，再点释放 */
 .pad.drag-locked {
   box-shadow: inset 0 0 0 3px var(--accent-soft);
-}
-
-/* ---------- 实时文字目标栏 ---------- */
-
-.target-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 4px 6px 4px 10px;
-  border-radius: 12px;
-  background: var(--fill);
-}
-.target-bar.active {
-  background: var(--accent-soft);
-}
-
-.target-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--muted);
-  flex: 0 0 auto;
-}
-.target-dot.ok {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.target-dot.warn {
-  background: var(--amber);
-}
-
-.target-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  text-align: left;
-}
-.target-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.target-state {
-  font-size: 11px;
-  color: var(--muted);
-  flex: 0 0 auto;
-}
-
-.target-end,
-.target-fields {
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  background: var(--surface-3);
-}
-.target-end:active,
-.target-fields:active {
-  transform: scale(0.94);
-}
-
-.target-bind {
-  flex: 1;
-  height: 30px;
-  border-radius: 10px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent-text);
-  background: transparent;
-}
-.target-bind:disabled {
-  color: var(--muted);
-}
-.target-hint {
-  flex: 1;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.target-detail {
-  margin: -2px 4px 0;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--amber);
-}
-
-.target-alert {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--amber-soft);
-  border: 1px solid var(--amber-line);
-}
-.target-alert-text {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--amber);
-}
-.target-alert-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.alert-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-  background: var(--surface);
-}
-.alert-btn:active {
-  transform: scale(0.95);
-}
-.alert-btn.primary {
-  color: var(--accent-ink);
-  background: var(--accent);
 }
 
 /* ---------- 屏幕键盘（内嵌在输入卡片下方） ---------- */

@@ -24,7 +24,6 @@ thiserror.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 regex.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }
-unicode-segmentation = "1"
 
 [features]
 # Opus encode/decode and PipeWire/PulseAudio capture for the audio lane.

@@ -113,7 +113,7 @@ Each paired phone has a static X25519 keypair and a device record:
 | `device_id` | random stable id |
 | `name` | user-editable label |
 | `public_key` | Noise static public key |
-| `scopes` | `text`, `fields`, `pointer`, `files`, `audio`, `apps`, `commands` |
+| `scopes` | `text`, `pointer`, `files`, `audio`, `apps`, `commands` |
 | `created_at`, `last_seen` | audit |
 | `revoked` | immediately rejected at handshake |
 
@@ -132,35 +132,6 @@ Each paired phone has a static X25519 keypair and a device record:
 - Transfer ids are client-chosen, so the server binds every upload and download
   to the device that created it: only that device may chunk, complete, cancel or
   ack, and `file_ack`/`file_cancel` also require the `files` scope.
-
-### Live text fields (`fields` scope, default off)
-
-Mirroring a draft into the app the user is typing in needs to identify and read
-one concrete input field. That is a new privacy channel, so it is gated
-separately from typing:
-
-- `text_bind`, `text_field_list`, live previews and value pushes require the
-  `fields` scope **and** the `text` scope. New devices do not get `fields`;
-  the PC owner enables it per device in the console. Preview/commit without a
-  binding keep working with `text` alone.
-- The phone can only bind the field that currently has OS focus, or a field id
-  from a list the host just returned (opaque, short-lived handles; bus names
-  and object paths never cross the wire).
-- Password fields are never read, seeded or mirrored live: bind returns
-  `unsupported` with `secure: true`. Field-list values are truncated snippets
-  and omitted entirely for password fields. PalmPad's own windows cannot be
-  bound.
-- Field values are never written to disk. History still records only a
-  successful `text_commit`, and the audit log records `{chars, status}` for a
-  commit and `{state, role}` for live transitions, never field content.
-- Every write re-checks focus, field identity, selection and caret position,
-  then reads the value back. Any mismatch pauses the session and asks the user;
-  the host never silently overwrites a field the computer edited.
-- Accessibility is never enabled silently. If the desktop session has AT-SPI
-  disabled, binding fails with an explanation and the user must enable it (see
-  `docs/linux-input.md`).
-- Windows and macOS currently return `unsupported` for field access; the
-  preview/commit path is unchanged there.
 
 ### Control lease
 
