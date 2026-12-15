@@ -91,6 +91,13 @@ impl BackendTextSink {
             .unwrap_or_default();
 
         let (backspaces, suffix) = direct_plan(&previous, text);
+        // Decide before sending backspaces: a backend that cannot type the
+        // suffix (uinput has no keymap for non-ASCII) must paste it instead.
+        let suffix_mode = if suffix.is_empty() || self.backend.can_type(&suffix) {
+            TextMode::Type
+        } else {
+            TextMode::Paste
+        };
         for _ in 0..backspaces {
             self.backend
                 .inject_key("backspace", 0)
@@ -98,7 +105,7 @@ impl BackendTextSink {
         }
         if !suffix.is_empty() {
             self.backend
-                .inject_text(&suffix, TextMode::Type)
+                .inject_text(&suffix, suffix_mode)
                 .map_err(|e| e.to_string())?;
         }
         self.last
@@ -120,8 +127,13 @@ impl TextSink for BackendTextSink {
         let result = if mode == TextMode::Direct {
             self.direct(device, text)
         } else {
+            let effective = if mode == TextMode::Type && !self.backend.can_type(text) {
+                TextMode::Paste
+            } else {
+                mode
+            };
             self.backend
-                .inject_text(text, mode)
+                .inject_text(text, effective)
                 .map_err(|e| e.to_string())
         };
         match result {
@@ -220,6 +232,7 @@ mod tests {
 mod direct_tests {
     use super::*;
     use palmpad_input::{FocusFingerprint, InputError};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn direct_plan_keeps_the_common_prefix() {
@@ -233,9 +246,14 @@ mod direct_tests {
     #[derive(Default)]
     struct RecordingBackend {
         calls: Mutex<Vec<String>>,
+        /// When set, mirrors a uinput backend without a Unicode keymap.
+        ascii_only: AtomicBool,
     }
 
     impl InputBackend for RecordingBackend {
+        fn can_type(&self, text: &str) -> bool {
+            !self.ascii_only.load(Ordering::Relaxed) || text.is_ascii()
+        }
         fn inject_text(&self, text: &str, mode: TextMode) -> std::result::Result<(), InputError> {
             self.calls
                 .lock()
@@ -299,6 +317,45 @@ mod direct_tests {
         assert_eq!(
             backend.calls.lock().unwrap().clone(),
             vec!["text:Paste:hello".to_string()]
+        );
+    }
+
+    #[test]
+    fn type_mode_falls_back_to_paste_for_text_the_backend_cannot_type() {
+        let backend = Arc::new(RecordingBackend::default());
+        backend.ascii_only.store(true, Ordering::Relaxed);
+        let sink = BackendTextSink::with_mode(backend.clone(), TextMode::Type);
+        let device = Device::new("phone", vec![4u8; 32]);
+
+        assert_eq!(sink.commit(&device, "前端 UI"), TextOutcome::Inserted);
+        assert_eq!(sink.commit(&device, "hello"), TextOutcome::Inserted);
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec![
+                "text:Paste:前端 UI".to_string(),
+                "text:Type:hello".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_mode_falls_back_to_paste_for_an_untypeable_suffix() {
+        let backend = Arc::new(RecordingBackend::default());
+        backend.ascii_only.store(true, Ordering::Relaxed);
+        let sink = BackendTextSink::with_mode(backend.clone(), TextMode::Direct);
+        let device = Device::new("phone", vec![5u8; 32]);
+
+        assert_eq!(sink.commit(&device, "你好"), TextOutcome::Inserted);
+        assert_eq!(sink.commit(&device, "你好吗"), TextOutcome::Inserted);
+        assert_eq!(sink.commit(&device, "你好吗!"), TextOutcome::Inserted);
+
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec![
+                "text:Paste:你好".to_string(),
+                "text:Paste:吗".to_string(),
+                "text:Type:!".to_string(),
+            ]
         );
     }
 

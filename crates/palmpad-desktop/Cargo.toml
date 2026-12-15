@@ -1,0 +1,67 @@
+[package]
+name = "palmpad-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "PalmPad desktop console: pure-Rust GPUI shell owning the in-process server"
+
+[dependencies]
+palmpad-server = { path = "../palmpad-server", features = ["audio"] }
+palmpad-core = { path = "../palmpad-core" }
+palmpad-discovery = { path = "../palmpad-discovery" }
+palmpad-input = { path = "../palmpad-input" }
+palmpad-media = { path = "../palmpad-media" }
+
+gpui-kit.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+x11rb.workspace = true
+ksni = { workspace = true, features = ["blocking"] }
+interprocess.workspace = true
+raw-window-handle.workspace = true
+qrcode.workspace = true
+if-addrs.workspace = true
+image.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+anyhow = "1"
+async-channel = "2"
+axum.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "palmpad-desktop"
+path = "src/main.rs"
+
+[lib]
+name = "palmpad_desktop"
+path = "src/lib.rs"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Linux packaging: `cargo deb -p palmpad-desktop` after `npm run build` in web/
+# produces the installer. The runtime deps cover GPUI's X11/Wayland backends
+# (no GTK, no WebKitGTK — that is the point of the rewrite).
+[package.metadata.deb]
+name = "palm-pad"
+maintainer = "decbe <decbe@users.noreply.github.com>"
+copyright = "Copyright 2024-2026 PalmPad contributors"
+depends = "$auto, libfontconfig1, libfreetype6, libwayland-client0"
+recommends = "gnome-shell-extension-appindicator | extension-manager"
+section = "utils"
+extended-description = """PalmPad turns a phone into a trackpad and text input device for the desktop. The desktop console serves the phone's web app, injects text and pointer events, and mirrors drafts on a transparent HUD overlay."""
+assets = [
+    ["target/release/palmpad-desktop", "usr/bin/", "755"],
+    ["assets/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/palmpad-desktop.png", "644"],
+    ["assets/icons/128x128@2x.png", "usr/share/icons/hicolor/256x256/apps/palmpad-desktop.png", "644"],
+    ["assets/icons/32x32.png", "usr/share/icons/hicolor/32x32/apps/palmpad-desktop.png", "644"],
+    ["linux/PalmPad.desktop", "usr/share/applications/", "644"],
+    ["linux/99-palmpad-uinput.rules", "usr/lib/udev/rules.d/99-palmpad-uinput.rules", "644"],
+    ["../../web/dist/**/*", "usr/lib/PalmPad/web/", "644"],
+]
+maintainer-scripts = "linux/"
+conf-files = ["/usr/lib/udev/rules.d/99-palmpad-uinput.rules"]

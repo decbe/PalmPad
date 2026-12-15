@@ -108,7 +108,7 @@ audio continuity, and Windows `ShellExecuteW` runtime behaviour.
 
 | Item | Status |
 |---|---|
-| Linux installers (deb + AppImage) | done: `cd apps/desktop && npm run bundle` builds the PWA, then Tauri's bundler emits `PalmPad_0.1.0_amd64.deb` (6.6 MB) and `PalmPad_0.1.0_amd64.AppImage` (96 MB) with the binary, desktop entry, icons and the PWA at `usr/lib/PalmPad/web`. `scripts/verify-bundle.sh` checks deb metadata/payload, the executable ELF, the AppImage runtime and extracted payload, and prints SHA-256 digests (`docs/packaging.md`) |
+| Linux installers (deb + AppImage) | done for the pure-Rust GPUI shell (`crates/palmpad-desktop`): `scripts/build-bundle.sh` builds the PWA, release binary, `target/debian/palm-pad_0.1.0-1_amd64.deb` (15 MB, via cargo-deb) and `target/appimage/PalmPad_0.1.0_amd64.AppImage` (23 MB, via appimagetool), both carrying the binary, desktop entry, icons and the PWA at `usr/lib/PalmPad/web`, without GTK/WebKitGTK/AppIndicator dependencies. `scripts/verify-bundle.sh` checks deb metadata/deps/payload, the ELF's `NEEDED` libraries, the udev rule + postinst, PWA markers, AppImage runtime/extracted payload, and prints SHA-256 digests (`docs/packaging.md`). The legacy Tauri flow remains in `apps/desktop` until field acceptance |
 | Signing / updater; Windows/macOS installers; Android/iOS release distribution | not started (the bundler config only lists Linux targets; signing needs certificates and an update feed) |
 | Migration importer | done: `palmpad migrate` converts the Python app's `dictionary.json` / `commands.json` / `settings.json`, with `--dry-run`, `--replace` and `--report`; 15 unit tests, 3 CLI end-to-end tests, 4 server-level tests (`docs/migration.md`) |
 | Diagnostics / log export | done: `palmpad diagnose` prints version, platform, file/size summary, config counts, loaded settings, the audit tail and paired devices; `--json`, `--export FILE`, `--audit-tail N`, `--data-dir DIR`. Content is redacted (recognised text, clipboard, file bytes, full device keys) so the report is safe to paste into a bug report. 9 unit tests + 7 CLI end-to-end tests (`docs/diagnostics.md`) |
@@ -146,15 +146,12 @@ cargo test --workspace --features palmpad-server/audio    # 251 tests
 
 cd web && npm run check && npm test && npm run build   # 18 tests (2 protocol/E2E + 16 input models)
 
-# desktop shell (separate workspace)
-cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
-cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml   # 8 tests (resource lookup, device ordering, embedded UI)
-
-# Linux installers: build both bundles, then check metadata/payload/digests
-cd apps/desktop && npm ci && npm run bundle && npm run verify
-#   -> bundle/deb/PalmPad_0.1.0_amd64.deb
-#   -> bundle/appimage/PalmPad_0.1.0_amd64.AppImage
+# desktop shell (workspace member: pure-Rust GPUI)
+RUSTFLAGS="-L $HOME/.local/lib-dev" cargo test -p palmpad-desktop   # 15 unit tests
+scripts/build-bundle.sh      # web build + release binary + deb + AppImage
+scripts/verify-bundle.sh
+#   -> target/debian/palm-pad_0.1.0-1_amd64.deb
+#   -> target/appimage/PalmPad_0.1.0_amd64.AppImage
 #   docs/packaging.md has prerequisites and the checked properties
 
 # cross-compile checks for the other input backends
@@ -186,8 +183,9 @@ configuration migration importer (`palmpad migrate`), diagnostics
 (`palmpad diagnose`, a redacted report with `--json` and `--export`), a
 security review (`docs/security-review.md`) that fixed per-device transfer
 ownership, the missing `files`/`commands` scope checks and symlink escapes in the
-share folder, and Linux installers (`npm run bundle` → deb + AppImage, checked by
-`scripts/verify-bundle.sh`; `docs/packaging.md`). Code signing, the updater,
+share folder, and Linux installers (`scripts/build-bundle.sh` → deb + AppImage for the
+pure-Rust GPUI shell, checked by `scripts/verify-bundle.sh`; `docs/packaging.md`).
+Code signing, the updater,
 Windows/macOS installers and Android/iOS release distribution are not started.
 The Windows/macOS input backends are written and type-check clean but have not
 run on hardware; the tray exists on Linux and is compile-level only on

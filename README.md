@@ -90,11 +90,21 @@ What is implemented:
   config counts, settings, audit tail, devices) with `--json` and `--export`,
   and an `audit` subcommand (`status`, `export [FILE]`, `rotate`) that works on
   the log without starting the server.
-- `apps/desktop`: Tauri v2 shell that embeds the server, shows the pairing QR,
-  approves SAS codes, edits scopes, picks app shortcuts, chooses the HUD style
-  and keeps the audit controls. `cd apps/desktop && npm run bundle`
-  produces a Linux deb and AppImage with the PWA bundled; `npm run verify` checks
-  them (`docs/packaging.md`).
+- `crates/palmpad-desktop`: pure-Rust GPUI desktop shell (wgpu; no GTK or
+  WebKitGTK) that owns the in-process server: pairing QR with 120 s token TTL
+  and multi-NIC address switcher, SAS approval modal, device management, settings
+  (insert/send modes, touchpad sliders and presets, phone HUD), app shortcuts
+  (12-app quota), history/audit/diagnostics, the always-visible semi-transparent
+  HUD overlay (compact idle pill that auto-collapses about 5 s after focus/
+  hover leaves, expanding on hover or preview) with desktop hover-drag/lock
+  controls, close recovery and
+  focus-guarded commit, tray integration, single-instance wake-up and
+  close-to-hide. `scripts/build-bundle.sh` produces the Linux deb and
+  AppImage with the PWA bundled; `scripts/verify-bundle.sh` checks them
+  (`docs/packaging.md`).
+- `apps/desktop`: legacy Tauri v2 shell kept until the GPUI shell passes full
+  field acceptance with a real phone; its `npm run bundle` / `npm run verify`
+  pipeline is deprecated.
 - `web/`: Svelte 5 PWA with a TypeScript Noise/IK implementation, lane cipher,
   MessagePack client, SAS display, one home screen, the full-screen touchpad,
   the HUD, the app row and the system-audio toggle. Cross-language tests cover
@@ -114,8 +124,9 @@ crates/
   palmpad-media/       Opus, PipeWire/PulseAudio capture, synthetic audio
   palmpad-server/      axum server: pairing, devices, lanes, files, apps, HUD
   palmpad-host/        host transport contract
+  palmpad-desktop/      pure-Rust GPUI PC shell: QR, approval, scopes, apps, HUD
 apps/
-  desktop/              Tauri v2 PC shell: QR, approval, scopes, apps, HUD
+  desktop/              legacy Tauri v2 PC shell (pending removal after acceptance)
   mobile/               Tauri v2 Android/iOS shell (M1/M2)
 web/                    Svelte 5 PWA: home screen, full-screen touchpad, HUD
 docs/
@@ -167,9 +178,9 @@ PWA 不支持 mDNS/广播，只能用已保存地址做连通性探测和无限�
 ## Linux input on Wayland
 
 Wayland compositors do not deliver XTEST events to native windows. The deb
-installs `/etc/udev/rules.d/99-palmpad-uinput.rules` and its `postinst` reloads
-udev, loads `uinput` and grants the active desktop user access, so `apt install`
-needs no extra configuration step.
+installs `/usr/lib/udev/rules.d/99-palmpad-uinput.rules` and its `postinst`
+reloads udev, loads `uinput` and grants the active desktop user access, so
+`apt install` needs no extra configuration step.
 
 When running from source or from the AppImage, run once:
 
@@ -186,10 +197,9 @@ apps and the phone shows a warning. See `docs/linux-input.md`.
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                      # 245 tests
-cargo test --workspace --all-features       # 252 tests (ignored live tests need pw-record or parec)
-cargo clippy --target x86_64-pc-windows-gnu -p palmpad-input --all-targets -- -D warnings
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml   # 8 tests
+cargo test --workspace                      # 292 passed, 4 ignored live tests
+cargo test --workspace --all-features       # same (live audio tests need pw-record or parec)
+cargo clippy --target x86_64-pc-windows-gnu -p palmpad-desktop -p palmpad-input --all-targets -- -D warnings
 cd web && npm run check && npm test && npm run build           # 58 tests
 
 # Discovery smoke test: start the server in one terminal, then
@@ -197,11 +207,13 @@ cargo run -p palmpad-cli -- 0.0.0.0:12000
 cargo run -p palmpad-discovery --example discover
 
 # Linux installers (deb + AppImage) and their payload checks
-cd apps/desktop && npm ci && npm run bundle && npm run verify
+scripts/build-bundle.sh
+scripts/verify-bundle.sh
 ```
 
-245 Rust tests (252 with the `audio` feature), 8 desktop-shell tests and 58 web
-tests run today. See `docs/m1-status.md`, `docs/m2-status.md` and
+292 Rust tests pass today (4 live audio tests are ignored without
+pw-record/parec), including 22 unit tests in the GPUI desktop shell, and 58 web
+tests run. See `docs/m1-status.md`, `docs/m2-status.md` and
 `docs/m3-status.md` for usage, limits and what is still missing;
 `docs/packaging.md` covers the installers and `docs/plan-status.md` audits every
 milestone.

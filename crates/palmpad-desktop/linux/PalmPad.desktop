@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=PalmPad
+Comment=把手机变成电脑的触控板与文字输入器
+GenericName=Phone-as-trackpad console
+Exec=palmpad-desktop
+Icon=palmpad-desktop
+Terminal=false
+Categories=Utility;Network;
+Keywords=palmpad;phone;trackpad;input;
+StartupWMClass=PalmPad
+X-GNOME-UsesNotifications=true

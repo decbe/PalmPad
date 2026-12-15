@@ -392,14 +392,29 @@ async fn handle_frame(
             // focus (paste + Enter), and the label must describe the window the
             // text went to. A missing answer stays empty, never guessed.
             let input = state.input.clone();
+            let focus_started = SystemTime::now();
             let focus = tokio::task::spawn_blocking(move || input.foreground())
                 .await
                 .ok()
                 .flatten();
+            if let Ok(elapsed) = focus_started.elapsed() {
+                if elapsed > Duration::from_secs(1) {
+                    tracing::warn!(
+                        elapsed_ms = elapsed.as_millis(),
+                        "foreground query was slow"
+                    );
+                }
+            }
+            let commit_started = SystemTime::now();
             let outcome =
                 tokio::task::spawn_blocking(move || sink.commit(&device_for_commit, &text))
                     .await
                     .map_err(|e| SessionError::Task(e.to_string()))?;
+            if let Ok(elapsed) = commit_started.elapsed() {
+                if elapsed > Duration::from_secs(1) {
+                    tracing::warn!(elapsed_ms = elapsed.as_millis(), "text insertion was slow");
+                }
+            }
             let failed = matches!(outcome, TextOutcome::Failed(_));
             let (status, detail) = match outcome {
                 TextOutcome::Inserted => (TextStatus::Inserted, None),

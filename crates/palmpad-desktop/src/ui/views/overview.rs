@@ -1,0 +1,390 @@
+//! Overview & pairing: the QR card with a one-time token countdown, the
+//! multi-NIC address switcher, and the 2×2 status grid.
+
+use gpui::prelude::*;
+use gpui::{div, px, Context, Window};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::StyledExt as _;
+
+use super::shell::ShellView;
+use crate::ui::assets::qr_canvas;
+use crate::ui::components::{card, card_hint, card_title, pill, stat_tile};
+use crate::ui::theme::Palette;
+
+pub fn render(
+    shell: &mut ShellView,
+    _window: &mut Window,
+    cx: &mut Context<ShellView>,
+    p: &Palette,
+) -> gpui::AnyElement {
+    // First visit rotates the token (the old UI did this on page load).
+    if shell.pairing.is_none() {
+        shell.rotate_pairing(cx);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(18.))
+                .items_start()
+                .flex_wrap()
+                .child(pairing_card(shell, cx, p))
+                .child(overview_side(shell, cx, p)),
+        )
+        .into_any_element()
+}
+
+fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::Div {
+    // The QR always tracks the selected network, so picking another address
+    // immediately produces a new code.
+    let selected_url = shell
+        .pairing_selected_url()
+        .map(str::to_owned)
+        .or_else(|| shell.pairing.as_ref().map(|info| info.web_url.clone()));
+    let qr_child: gpui::AnyElement = match selected_url {
+        Some(url) if !url.is_empty() => qr_canvas(url.into(), 208., 14.).into_any_element(),
+        _ => div()
+            .size(px(208.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(p.muted)
+            .child("暂无可用地址")
+            .into_any_element(),
+    };
+
+    let (ttl_ratio, ttl_text, expired) = match shell.ttl {
+        0 => (0., "已过期".to_string(), true),
+        seconds => (f64::from(seconds) / 120., format!("{seconds}s"), false),
+    };
+
+    let refresh = Button::new("refresh-pairing")
+        .label("刷新二维码")
+        .on_click(cx.listener(|shell, _, _, cx| shell.rotate_pairing(cx)));
+
+    let copied = shell.copied();
+    let address_count = shell.pairing_addresses.len();
+    let selected = shell.pairing_selected;
+    let mut picker = div().v_flex().gap_1().w_full();
+    for index in 0..address_count {
+        let host = shell
+            .pairing_endpoints
+            .get(index)
+            .map(|endpoint| endpoint.host.clone())
+            .or_else(|| {
+                shell.pairing_addresses[index]
+                    .strip_prefix("http://")
+                    .and_then(|rest| rest.split(&['/', ':'][..]).next())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("地址 {}", index + 1));
+        let interface = shell
+            .pairing_endpoints
+            .get(index)
+            .map(|endpoint| endpoint.interface.clone())
+            .unwrap_or_default();
+        let is_selected = index == selected;
+        picker = picker.child(
+            div()
+                .id(gpui::ElementId::Name(format!("addr-{index}").into()))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if is_selected {
+                    p.accent.opacity(0.35)
+                } else {
+                    p.line
+                })
+                .text_size(px(12.))
+                .when(is_selected, |row| {
+                    row.bg(p.accent_soft).text_color(p.accent)
+                })
+                .when(!is_selected, |row| {
+                    row.hover(|s| s.bg(p.fill)).text_color(p.ink_2)
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |shell, _, _, cx| shell.switch_pairing_address(index, cx)),
+                )
+                .child(
+                    div()
+                        .size(px(14.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.line_2 })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_selected, |dot| {
+                            dot.child(div().size(px(6.)).rounded_full().bg(p.accent))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family("Noto Sans Mono")
+                        .overflow_hidden()
+                        .child(host),
+                )
+                .when(!interface.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(if is_selected { p.accent } else { p.muted })
+                            .child(interface),
+                    )
+                }),
+        );
+    }
+
+    card(p)
+        .w(px(340.))
+        .v_flex()
+        .gap(px(10.))
+        .child(card_title("扫码配对", p))
+        .child(card_hint("手机浏览器 / PWA 扫码，令牌 120 秒有效", p))
+        .child(
+            div()
+                .flex()
+                .justify_center()
+                .p(px(10.))
+                .rounded(px(14.))
+                .bg(gpui::white())
+                .child(qr_child),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(if expired { p.danger } else { p.ink_2 })
+                                        .child(ttl_text),
+                                )
+                                .when(!expired, |row| {
+                                    row.child(pill("令牌有效", p.accent_soft, p.accent))
+                                }),
+                        )
+                        .child(refresh),
+                )
+                .child(
+                    div().h(px(4.)).w_full().rounded_full().bg(p.fill).child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ttl_ratio as f32))
+                            .rounded_full()
+                            .bg(if expired { p.danger } else { p.accent }),
+                    ),
+                ),
+        )
+        .when(address_count > 0, |card| {
+            card.child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child("配对地址"),
+                            )
+                            .when(address_count > 1, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(p.muted)
+                                        .child(format!("{address_count} 个可选 · 点击切换")),
+                                )
+                            }),
+                    )
+                    .child(picker),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(12.))
+                .bg(p.fill)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(if copied {
+                            "链接已复制到剪贴板"
+                        } else {
+                            "含一次性令牌，链接已隐藏"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("copy-pair-url")
+                        .cursor_pointer()
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(8.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.line)
+                        .text_size(px(11.))
+                        .text_color(if copied { p.accent } else { p.ink_2 })
+                        .hover(|s| s.bg(p.surface_3))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|shell, _, _, cx| shell.copy_pairing_url(cx)),
+                        )
+                        .child(if copied {
+                            "已复制 ✓"
+                        } else {
+                            "复制链接"
+                        }),
+                ),
+        )
+}
+
+fn overview_side(
+    _shell: &mut ShellView,
+    cx: &mut Context<ShellView>,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let (input_name, control) = {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        let state = &desktop.shell.app_state;
+        let control = state
+            .control_owner()
+            .and_then(|id| state.devices.find_by_id(&id).map(|device| device.name))
+            .unwrap_or_else(|| "空闲".to_string());
+        (state.input_name().to_string(), control)
+    };
+
+    let discovery = {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        let info = desktop.shell.presence.info();
+        match (info.mdns, info.beacon) {
+            (true, true) => "mDNS+Beacon",
+            (true, false) => "仅 mDNS",
+            (false, true) => "仅 Beacon",
+            (false, false) => "已关闭",
+        }
+        .to_string()
+    };
+
+    div()
+        .flex_1()
+        .min_w(px(320.))
+        .v_flex()
+        .gap(px(18.))
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap(px(14.))
+                .child(stat_tile(
+                    format!("{} / {}", _shell.online_count, _shell.paired_count),
+                    "在线 / 已配对设备",
+                    p,
+                ))
+                .child(stat_tile(control, "控制权归属", p))
+                .child(stat_tile(
+                    format!("{}", _shell.pointer_frames),
+                    format!("注入帧 · {input_name} · 错误 {}", _shell.pointer_errors),
+                    p,
+                ))
+                .child(stat_tile(discovery, "局域网发现", p)),
+        )
+        .child(
+            card(p)
+                .v_flex()
+                .gap_2()
+                .child(card_title("快速上手", p))
+                .child(step(
+                    "1",
+                    "手机与电脑连接同一局域网，扫描左侧二维码打开控制页",
+                    p,
+                ))
+                .child(step(
+                    "2",
+                    "在电脑上确认 6 位配对码，通过后设备进入管理列表",
+                    p,
+                ))
+                .child(step(
+                    "3",
+                    "手机变成触控板：文本实时上屏，文件直达下载目录",
+                    p,
+                )),
+        )
+        .into_any_element()
+}
+
+fn step(no: &'static str, text: &'static str, p: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .text_size(px(13.))
+        .child(
+            div()
+                .size(px(22.))
+                .flex_none()
+                .rounded_full()
+                .bg(p.accent_soft)
+                .text_color(p.accent)
+                .text_size(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(no),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .line_height(px(20.))
+                .text_color(p.ink_2)
+                .child(text.to_string()),
+        )
+}

@@ -5,10 +5,15 @@
 //! in both sessions, and a missing tool is reported as an explicit error rather
 //! than a silently empty paste.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::{InputError, InputResult};
+
+/// Never hang a text commit behind a stuck clipboard helper: a paste is
+/// aborted after this long and reported as an error.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardTool {
@@ -112,28 +117,65 @@ fn run(binary: &str, args: &[&str], stdin: Option<&str>) -> InputResult<Vec<u8>>
         drop(pipe);
     }
 
-    if capture {
-        let output = child
-            .wait_with_output()
-            .map_err(|e| InputError::Clipboard(format!("{binary}: {e}")))?;
-        if !output.status.success() {
-            return Err(InputError::Clipboard(format!(
-                "{binary} exited with {}",
-                output.status
-            )));
+    let read_all = |stream: Option<std::process::ChildStdout>| {
+        stream.map(|mut stream| {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stream.read_to_end(&mut buffer);
+                buffer
+            })
+        })
+    };
+    let read_err = |stream: Option<std::process::ChildStderr>| {
+        stream.map(|mut stream| {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stream.read_to_end(&mut buffer);
+                buffer
+            })
+        })
+    };
+    let stdout_reader = read_all(child.stdout.take());
+    let stderr_reader = read_err(child.stderr.take());
+
+    let deadline = Instant::now() + TOOL_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(InputError::Clipboard(format!("{binary}: timed out")));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(InputError::Clipboard(format!("{binary}: {error}")));
+            }
         }
-        Ok(output.stdout)
-    } else {
-        let status = child
-            .wait()
-            .map_err(|e| InputError::Clipboard(format!("{binary}: {e}")))?;
-        if !status.success() {
+    };
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = stderr_reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let detail = String::from_utf8_lossy(&stderr);
+        let detail = detail.trim();
+        if detail.is_empty() {
             return Err(InputError::Clipboard(format!(
                 "{binary} exited with {status}"
             )));
         }
-        Ok(Vec::new())
+        return Err(InputError::Clipboard(format!(
+            "{binary} exited with {status}: {detail}"
+        )));
     }
+    Ok(if capture { stdout } else { Vec::new() })
 }
 
 #[cfg(test)]

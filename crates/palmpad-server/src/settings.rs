@@ -142,6 +142,9 @@ pub struct InputHudSettings {
     /// bottom-centre position on the primary monitor. Kept in physical pixels
     /// because logical coordinates are ambiguous across mixed-DPI monitors.
     pub position: Option<HudPosition>,
+    /// When true the HUD stays put: hovering still shows the lock control, but
+    /// dragging the card is disabled until it is unlocked.
+    pub locked: bool,
 }
 
 impl Default for InputHudSettings {
@@ -149,6 +152,7 @@ impl Default for InputHudSettings {
         Self {
             enabled: true,
             position: None,
+            locked: false,
         }
     }
 }
@@ -412,6 +416,7 @@ mod tests {
         assert_eq!(settings.history_limit, HISTORY_LIMIT_DEFAULT);
         assert!(settings.input_hud.enabled);
         assert_eq!(settings.input_hud.position, None);
+        assert!(!settings.input_hud.locked);
         assert!((settings.pointer.sensitivity - 1.6).abs() < f32::EPSILON);
         assert!(settings.pointer.gestures);
     }
@@ -421,7 +426,7 @@ mod tests {
         let path = temp_path("input-hud");
         std::fs::write(
             &path,
-            r#"{"input_hud":{"enabled":false,"position":{"x":120,"y":860}}}"#,
+            r#"{"input_hud":{"enabled":false,"position":{"x":120,"y":860},"locked":true}}"#,
         )
         .unwrap();
         let settings = Settings::load(&path);
@@ -430,6 +435,7 @@ mod tests {
             settings.input_hud.position,
             Some(HudPosition { x: 120, y: 860 })
         );
+        assert!(settings.input_hud.locked);
         // Writing the file back keeps the same values, so a restart restores
         // the overlay exactly where it was left.
         settings.save(&path).unwrap();

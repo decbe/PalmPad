@@ -1,11 +1,17 @@
 # Packaging the desktop shell (Linux)
 
-The Tauri v2 shell in `apps/desktop` is packaged into a Debian package and an
-AppImage. Both contain the shell binary, the desktop entry and icons, and the
-built PWA (`web/dist`) that the embedded server serves to phones.
+The pure-Rust GPUI shell in `crates/palmpad-desktop` is packaged into a Debian
+package and an AppImage. Both contain the single shell binary (which owns the
+in-process PalmPad server and the native console window), the desktop entry
+and icons, and the built PWA (`web/dist`) that the server serves to phones.
 
-Windows (MSI/NSIS) and macOS (DMG/app) bundles are configured by the same Tauri
-bundler but need to be built on those systems; see [Other platforms](#other-platforms).
+There is no GTK or WebKitGTK dependency: the console is drawn by GPUI (wgpu)
+and the phone page is served over HTTP by the in-process server. The only
+system libraries are the X11/Wayland/xkbcommon stack, fontconfig/freetype and
+libopus (audio capture/encode).
+
+Windows (MSI/NSIS) and macOS (DMG/app) bundles are not built by this workspace;
+see [Other platforms](#other-platforms).
 
 ## Prerequisites
 
@@ -15,47 +21,79 @@ On a Debian/Ubuntu host:
 # Rust toolchain + Node 20+
 cargo --version && node --version && npm --version
 
-# Tauri v2 Linux dependencies (GTK3 + WebKitGTK 4.1)
-sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev
+# Runtime libraries for GPUI's X11/Wayland backends and audio
+sudo apt install libxkbcommon-x11-0 libxkbcommon0 libwayland-client0 libxcb1 \
+  libfontconfig1 libfreetype6 libopus0
 
-# AppIndicator: the tray runtime, plus the -dev package the Tauri bundler needs
-# to detect the library and add the deb dependency
-sudo apt install libayatana-appindicator3-1 libayatana-appindicator3-dev
-# GNOME only: show tray icons (installed with the deb as a Recommends)
+# Packaging tools
+cargo install cargo-deb --locked
+sudo apt install dpkg fakeroot                  # inspect / build the deb
+sudo apt install curl                           # to fetch appimagetool on demand
+
+# GNOME only: show tray icons (installed as a Recommends)
 sudo apt install gnome-shell-extension-appindicator
-
-# to inspect the deb in the verification step
-sudo apt install dpkg
 ```
 
-`linuxdeploy` and `linuxdeploy-plugin-appimage` are downloaded by the Tauri
-bundler into `apps/desktop/src-tauri/target/release/bundle/appimage/tools/` on
-the first AppImage build, so that step needs network access. The deb-only build
-does not.
+### Linking `libxkbcommon-x11`
+
+GPUI's X11 backend links `libxkbcommon-x11`. Some distributions ship only the
+runtime `libxkbcommon-x11.so.0` without the unversioned `.so` development
+symlink. Either install the `-dev` package or create a user-local symlink:
+
+```bash
+mkdir -p ~/.local/lib-dev
+ln -sf /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 \
+  ~/.local/lib-dev/libxkbcommon-x11.so
+```
+
+`scripts/build-bundle.sh` detects `~/.local/lib-dev/libxkbcommon-x11.so` and
+passes `-L ~/.local/lib-dev` in `RUSTFLAGS` automatically.
+
+The AppImage build downloads `appimagetool` (plus its bundled `mksquashfs`) into
+`target/tools/` on first use; that step needs network access. The deb-only
+build does not need the download.
 
 ## Build
 
 One reproducible command builds the PWA first, then both installers:
 
 ```bash
-cd apps/desktop
-npm ci            # installs the pinned @tauri-apps/cli (2.13.0)
-npm run bundle    # = npm run web && tauri build
+scripts/build-bundle.sh            # all: PWA + release binary + deb + AppImage
+scripts/build-bundle.sh deb        # deb only (skips AppImage/appimagetool)
+scripts/build-bundle.sh appimage   # AppImage only
+scripts/build-bundle.sh --skip-web # reuse an existing web/dist
 ```
 
 Outputs (paths relative to the repo root):
 
 | Artifact | Path | Typical size |
 |---|---|---|
-| Debian package | `apps/desktop/src-tauri/target/release/bundle/deb/PalmPad_0.1.0_amd64.deb` | 6.5 MB |
-| AppImage | `apps/desktop/src-tauri/target/release/bundle/appimage/PalmPad_0.1.0_amd64.AppImage` | 96 MB |
+| Debian package | `target/debian/palm-pad_0.1.0-1_amd64.deb` | 15 MB |
+| AppImage | `target/appimage/PalmPad_0.1.0_amd64.AppImage` | 23 MB |
 
-Deb-only or AppImage-only builds are available as `npm run bundle:deb` and
-`npm run bundle:appimage`. The `bundle` target list also lives in
-`apps/desktop/src-tauri/tauri.conf.json` (`bundle.targets`).
+The deb is described by `[package.metadata.deb]` in
+`crates/palmpad-desktop/Cargo.toml` and built by `cargo deb --no-build`.
+The AppImage is assembled in `target/appimage/PalmPad.AppDir` (binary, PWA,
+desktop entry, icons, `AppRun`) and packed by `appimagetool` with
+`APPIMAGE_EXTRACT_AND_RUN=1` so it works without FUSE.
 
-The AppImage is much larger than the deb because linuxdeploy copies the GTK and
-WebKitGTK libraries into the image so it can run on hosts that lack them.
+Both payloads contain the same files:
+
+- `usr/bin/palmpad-desktop`
+- `usr/lib/PalmPad/web/` (the built PWA from `web/dist`)
+- `usr/share/applications/PalmPad.desktop` and hicolor icons
+
+The deb additionally ships:
+
+- `usr/lib/udev/rules.d/99-palmpad-uinput.rules` (registered as a conffile)
+- `debian/postinst` and `debian/postrm` maintainer scripts, which reload udev,
+  load `uinput` and add the active desktop user to the `input` group.
+
+`usr/lib/PalmPad/web` is resolved by the binary relative to its executable path
+(`<exe-dir>/../lib/PalmPad/web`), so it works both for
+`/usr/bin/palmpad-desktop` (deb) and for `AppDir/usr/bin/palmpad-desktop`
+(AppImage). The lookup order is `PALMPAD_WEB_DIR`, the installed resource
+directory, then a dev checkout's `web/dist` (three unit tests cover it).
 
 ## Verify the artifacts
 
@@ -63,80 +101,68 @@ WebKitGTK libraries into the image so it can run on hosts that lack them.
 
 ```bash
 scripts/verify-bundle.sh
-# or, from apps/desktop:
-npm run verify
+# or point it at a custom bundle directory:
+scripts/verify-bundle.sh path/to/target
 ```
 
 It asserts:
 
 - the deb exists, and its `Package`/`Version`/`Architecture` fields are
-  `palm-pad` / `0.1.0` / `amd64`;
-- the deb installs `usr/bin/palmpad-desktop`, a `.desktop` entry, an icon, and
+  `palm-pad` / `0.1.0` (or `0.1.0-<rev>`) / `amd64`;
+- the deb depends on the X11/Wayland/xkbcommon runtime
+  (`libxkbcommon-x11-0`, `libxkbcommon0`, `libwayland-client0`, `libxcb1`,
+  `libfontconfig1`, `libfreetype6`, `libopus0`) and has **no** GTK, WebKitGTK,
+  AppIndicator or libsoup dependency, with no duplicate dependency entries;
+- the deb installs `usr/bin/palmpad-desktop`, a `.desktop` entry (with
+  `Exec=palmpad-desktop` and `Icon=palmpad-desktop`), icons, the udev rule and
   the PWA at `usr/lib/PalmPad/web/index.html`;
-- the deb also installs `/etc/udev/rules.d/99-palmpad-uinput.rules` and ships an
-  executable `postinst` that reloads udev, loads `uinput` and adds the active
-  desktop user to the `input` group;
-- the unpacked payload binary is an executable ELF and the desktop entry runs
-  `palmpad-desktop`;
-- the binary in the deb dumps its embedded window UI (`--dump-assets`) and that
-  UI is the device management page with its audit controls, not a stale or
-  empty shell: `/index.html` must contain `device-filter`, `confirm-yes`,
-  `设备管理` and `export-audit`, `/main.js` must contain `list_devices`,
-  `set_scopes`, `revoke_device`, `export_audit` and `rotate_audit`, and
-  `/style.css` must contain `devices-card` and `chip-online`;
+- the unpacked payload binary is an executable 64-bit PIE ELF; `readelf -d`
+  shows it links `libxkbcommon-x11.so.0` and no GTK/WebKit/tray libraries;
+- the unpacked PWA assets carry the current UI markers (`apps-panel`,
+  `history-strip`, `composer-card`, `composer-circle`, `hud-vars`,
+  `PALMPAD_TEXT_MODE`);
+- the deb installs the uinput rule at
+  `usr/lib/udev/rules.d/99-palmpad-uinput.rules` with `TAG+="uaccess"`, ships
+  an executable `postinst` that reloads udev and adds the desktop user to the
+  `input` group, and an executable `postrm`;
 - the AppImage is an executable ELF, its runtime answers
-  `--appimage-version`, and its extracted payload contains the binary, the PWA
-  and an `AppRun`;
-- the AppImage's own copy of the binary passes the same `--dump-assets` device
-  page checks (linuxdeploy relinks it, so it is not byte-identical to the deb's
-  and has to be inspected separately);
+  `--appimage-version`, and its extracted payload contains `AppRun`, the
+  binary, the PWA with the same markers, and a desktop entry that execs
+  `palmpad-desktop` — also without GTK/WebKit dependencies;
 - it prints SHA-256 digests for both files.
-
-Why `--dump-assets` instead of grepping the binary: the window UI is compiled in
-by `tauri::generate_context!` and brotli-compressed, so a text search over the
-ELF finds nothing even when the page is embedded. The shell also has a unit test
-that reads the same assets through `tauri::Assets` and asserts the device page
-and audit-control markers, so `cargo test` catches an empty or stale
-`apps/desktop/ui` too.
-
-The resource path matters: Tauri's `resource_dir()` for an installed deb is
-`/usr/lib/PalmPad`, and `apps/desktop/src-tauri/src/lib.rs::web_dir` looks for
-`web/index.html` there before falling back to a dev checkout. That is why the
-deb assertion is on `usr/lib/PalmPad/web/index.html` and not just any
-`web/` path. The same lookup has three unit tests (explicit override, installed
-resource dir, empty resource dir):
-
-```bash
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-```
-
-The script also greps the unpacked PWA assets in both payloads for the folder
-navigation and input markers (`上一级`, `share-crumbs`, `摇杆`, `屏幕键盘`,
-`stick-knob`, `input_warning`), so a stale `web/dist` fails the bundle check
-instead of shipping without subdirectory downloads, the joystick or the
-on-screen keyboard. The window UI check also asserts the `.modal[hidden]` rule
-that keeps dialogs from covering the page and the `input-warning` row that
-reports the active injection backend.
 
 A run on this host:
 
 ```
-ok   deb found: apps/desktop/src-tauri/target/release/bundle/deb/PalmPad_0.1.0_amd64.deb (6.8M)
+ok   deb found: target/debian/palm-pad_0.1.0-1_amd64.deb (15M)
 ok   package name is palm-pad
-...
+ok   version is 0.1.0
+ok   architecture is amd64
+ok   depends on the X11/Wayland/xkbcommon runtime without GTK, WebKitGTK or AppIndicator
+ok   installs usr/bin/palmpad-desktop
+ok   installs a desktop entry
+ok   installs application icons
+ok   installs the uinput udev rule
+ok   bundles the PWA at usr/lib/PalmPad/web/index.html
+ok   payload binary is an ELF executable (57155936 bytes)
 ok   unpacked PWA is present
+ok   unpacked PWA has the full-screen touchpad, app panel, history strip, composer and HUD
+ok   desktop entry execs palmpad-desktop and names its icon
+ok   binary links the native GPUI stack without GTK, WebKitGTK or AppIndicator
 ok   installs the uinput rule and configures it from postinst
-ok   unpacked PWA has the single-screen UI, touchpad, app row and HUD
-ok   embedded window UI has the device page and audit controls
-...
-ok   AppImage payload contains the bundled PWA
-ok   AppImage PWA has the single-screen UI, touchpad, app row and HUD
+ok   AppImage found: target/appimage/PalmPad_0.1.0_amd64.AppImage (23M)
+ok   AppImage is an executable ELF
+ok   AppImage runtime reports a version (...)
 ok   AppImage payload has an AppRun launcher
-ok   AppImage carries the device page and audit controls in its embedded UI
+ok   AppImage payload contains palmpad-desktop
+ok   AppImage payload contains the bundled PWA
+ok   AppImage PWA has the full-screen touchpad, app panel, history strip, composer and HUD
+ok   AppImage binary links the native GPUI stack without GTK, WebKitGTK or AppIndicator
+ok   AppImage desktop entry execs palmpad-desktop
 
 SHA-256
-c90048225c39e238944974309144bf55bf7956f9f71e96551826265b6b7b0ca6  PalmPad_0.1.0_amd64.deb
-d7cc6df2941a560da58a9bfa0d8d4b8890e48965940b1a1f8090cccd63ef8925  PalmPad_0.1.0_amd64.AppImage
+8d06119f86fd3be2b142c94bb9916e7d59131147521146345abf10c073e0a662  palm-pad_0.1.0-1_amd64.deb
+a7c9a5d8e25c53c10ab6ac4088c2a5072169dca4a454a4505ae4bbc488a085fe  PalmPad_0.1.0_amd64.AppImage
 
 all bundle checks passed
 ```
@@ -148,12 +174,12 @@ builds of the same commit only as a smoke test, not as a reproducibility claim.
 
 ```bash
 # Debian/Ubuntu
-sudo apt install ./PalmPad_0.1.0_amd64.deb
+sudo apt install ./target/debian/palm-pad_0.1.0-1_amd64.deb
 palmpad-desktop          # or launch "PalmPad" from the menu
 
 # AppImage, no root
-chmod +x PalmPad_0.1.0_amd64.AppImage
-./PalmPad_0.1.0_amd64.AppImage
+chmod +x target/appimage/PalmPad_0.1.0_amd64.AppImage
+./target/appimage/PalmPad_0.1.0_amd64.AppImage
 ```
 
 `apt install` is the only step needed for input injection: the deb ships the
@@ -161,37 +187,77 @@ udev rule and its `postinst` reloads udev, loads `uinput` and grants the active
 desktop user access. The AppImage cannot install system files, so AppImage
 users still need to run `sudo bash scripts/setup-uinput.sh` once.
 
-Closing or minimising the window hides it to the system tray; the server keeps
-running and the tray menu restores the window or quits. The deb depends on
-`libayatana-appindicator3-1` (the binary loads it at runtime) and recommends
-`gnome-shell-extension-appindicator`, because GNOME does not draw AppIndicator
-icons without that extension; enable it once with `gnome-extensions enable
-<uuid>` (Debian's package uses `ubuntu-appindicators@ubuntu.com`, upstream uses
+Closing the window hides it to the background on X11 (the server and input HUD
+keep running); clicking the PalmPad app icon again wakes the hidden window
+through the single-instance socket. When a StatusNotifier host is available the
+tray menu also restores the window, toggles the desktop input HUD, or quits.
+Without a tray host (GNOME without the AppIndicator extension), the app icon
+is still enough to reopen the console. The deb only *recommends*
+`gnome-shell-extension-appindicator`; enable it once with
+`gnome-extensions enable <uuid>` (Debian's package uses
+`ubuntu-appindicators@ubuntu.com`, upstream uses
 `appindicatorsupport@rgcjonas.gmail.com`; `gnome-extensions list --system`
 prints the right one). A shell restart or re-login is needed if the extension
-was installed after the session started. AppImage users must install both
-packages themselves. `PALMPAD_TRAY=off` disables the tray and restores
-close-to-exit.
+was installed after the session started. AppImage users must install the
+extension themselves. `PALMPAD_TRAY=off` disables the tray and restores
+close-to-exit; bare Wayland (where toplevels cannot be hidden) also exits on
+close.
 
-The shell binds `0.0.0.0:12000` by default (`PALMPAD_PORT` overrides it) and
-prints/serves the pairing QR. Data (device registry, identity key, audit log,
-settings) lives under `$XDG_DATA_HOME/palmpad`; downloads default to
-`~/Downloads/PalmPad`.
+The desktop input HUD stays visible but stays out of the way. With no phone
+preview it is a compact 180×52 pill (about 6% opacity) at the bottom-centre
+anchor; hovering expands it to the full 760×170 translucent card (about 10%
+idle opacity before the collapse timer) and reveals the drag handle and lock
+control, and the opacity rises to about 97% while hovered or dragged. Opacity
+transitions are animated with a critically damped spring (roughly 250 ms) so
+entering/leaving hover, previews and collapsing fade smoothly instead of
+flashing. After the pointer/focus leaves an empty HUD it waits about 5 seconds,
+then collapses back to the compact pill and lowers its opacity; fresh preview
+text expands it again immediately and holds it semi-transparent (about 88%)
+until the preview clears or auto-hides. Drag directly on the desktop to reposition it, then click
+`锁定`/`解锁` to prevent or allow further moves (the lock and position are saved
+in settings.json; the stored origin is the expanded card's top-left and the
+compact pill keeps the same bottom-centre anchor). The XShape input region
+covers only the visible card/pill, so clicks on the transparent margins still
+pass through. Close requests targeting the HUD are ignored; if the window is
+force-destroyed the shell detects the missing X window and recreates it with
+the saved position, lock state, collapsed state and preview text. EWMH
+`_NET_WM_STATE_ABOVE` and `SKIP_TASKBAR` are re-asserted after mapping, layout
+changes and periodically so the HUD stays on top without taking focus.
+
+The shell selects its backend from `PALMPAD_BACKEND` (`x11`, `wayland`,
+`auto`); `auto` picks X11 when `DISPLAY` is set (so it works under
+XWayland), otherwise Wayland. The pure-Rust X11 window surgery (card-sized
+input region, always-on-top HUD, multi-monitor position restore, pointer hover
+polling) is active on the X11 backend; on Wayland the HUD window still renders
+and can be dragged, but keep-above and pointer hover are degraded and reported
+in the settings page.
+
+The shell binds `0.0.0.0:12000` by default (`PALMPAD_PORT` overrides it; if
+occupied it tries 12001–12099 before a temporary port) and prints/serves the
+pairing QR. Data (device registry, identity key, audit log, settings) lives
+under `$XDG_DATA_HOME/palmpad`; downloads default to `~/Downloads/PalmPad`.
 
 Uninstalling the deb (`sudo apt remove palm-pad`) does not delete that data
 directory.
 
+## Legacy Tauri shell
+
+`apps/desktop` (Tauri v2 + GTK3 + WebKitGTK) is kept only as the old shell
+until the GPUI shell passes full field acceptance with a real phone. Its
+`npm run bundle` / `npm run verify` pipeline is deprecated; use
+`scripts/build-bundle.sh` and `scripts/verify-bundle.sh` from the repo root.
+
 ## Other platforms
 
-`tauri.conf.json` lists only `deb` and `appimage`, so a build on Windows or
-macOS would need that list extended (`msi`/`nsis`, `dmg`/`app`) and, for
-signing, the relevant certificates. Nothing in the Rust code is Linux-specific;
-the platform input backends are selected in `palmpad-input`.
+The GPUI shell uses GPUI's cross-platform windowing API, but the HUD X11
+surgery, the ksni tray and the Linux packaging are Linux-specific. Platform
+input backends stay in `palmpad-input`. A Windows/macOS console bundle is not
+configured here.
 
 ## Not done
 
 - Desktop code signing and notarization (no certificates).
-- The Tauri updater (needs a signed update feed and keys).
+- An updater (needs a signed update feed and keys).
 - iOS distribution: no build here (needs macOS + Xcode).
 - Play Store publishing: a signed Android release now exists at
   `apps/mobile/release/PalmPad-0.1.0-arm64.apk` / `.aab` (arm64, minSdk 24,
