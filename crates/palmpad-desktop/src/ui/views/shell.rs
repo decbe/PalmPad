@@ -591,6 +591,7 @@ impl Render for ShellView {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .v_flex()
                     .child(self.render_topbar(&p, cx, &layout))
                     .when(self.input_warning.is_some(), |col| {
@@ -612,6 +613,12 @@ impl Render for ShellView {
                             .id("page-scroll")
                             .flex_1()
                             .min_w_0()
+                            // Flex items default to min-height:auto, which lets
+                            // tall page content grow the row instead of
+                            // scrolling inside it. With min_h_0 the scroll
+                            // container is bounded by the window height, so
+                            // every page scrolls on small screens.
+                            .min_h_0()
                             .overflow_y_scroll()
                             .px(px(28.))
                             .pt(px(18.))
