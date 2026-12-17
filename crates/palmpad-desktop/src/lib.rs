@@ -8,6 +8,7 @@
 pub mod app;
 pub mod bridge;
 pub mod platform;
+pub mod restart;
 pub mod runtime;
 pub mod single_instance;
 pub mod tray;

@@ -219,8 +219,8 @@ fn drain_stdout(mut stdout: impl Read, buffer: Arc<Mutex<VecDeque<i16>>>, stop: 
             Ok(0) => break,
             Ok(read) => {
                 let mut samples = Vec::with_capacity(read / 2);
-                for pair in bytes[..read].chunks_exact(2) {
-                    samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+                for pair in bytes[..read].as_chunks::<2>().0 {
+                    samples.push(i16::from_le_bytes(*pair));
                 }
                 if samples.is_empty() {
                     continue;

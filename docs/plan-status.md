@@ -192,3 +192,46 @@ run on hardware; the tray exists on Linux and is compile-level only on
 Windows/macOS; the iOS shell still needs the missing macOS toolchain. The
 plan's own estimate is 9–13 months for two people; this workspace is not there
 yet.
+
+## M5: WebRTC media plane (v6)
+
+- Added `crates/palmpad-webrtc` (str0m, ICE-lite, DTLS-SRTP, host-only
+  candidates, SDP validation) and `rtc_*` control messages in protocol v6.
+- `palmpad-media` now has a Linux xdg-desktop-portal ScreenCast + PipeWire +
+  OpenH264 backend (`video` feature) and synthetic video/audio backends for
+  tests. `palmpad-server` runs one RTC session per device carrying H.264 video
+  and Opus audio (audio-only sessions do not require screen sharing), gated by
+  `video`/`audio` scopes, the desktop share switch, and the control lease.
+- The GPUI overview page has a Screen Sharing card (plus the per-device `video`
+  scope pill/checkbox); the video pipeline defaults to the monitor's native
+  resolution up to 2560×1440 (2K) at 30 fps with a 10 Mbps initial bitrate, so
+  1080p screens stay 1080p and 2K screens stay 2K without upscaling. The PWA
+  has a `<video>` screen viewer with local
+  pinch zoom (1–4×), bounded pan, double-tap/reset, and a rectangular
+  magnifier picture-in-picture that samples the current video frame. The PiP
+  has a finger-following mode and a pointer-following mode driven by host
+  cursor metadata; the desktop Settings page selects its base size
+  (小/中/大, default 中), and the phone can drag the PiP corner grip to resize
+  it locally (double-click/Home resets). Linux screen capture requests
+  portal cursor metadata and composites the sprite itself, falling back to the
+  embedded cursor when metadata is unavailable. The PipeWire stream subscribes
+  `SPA_META_Cursor` during format negotiation (with a size range that matches
+  Mutter's 384×384 cursor meta) before the producer allocates its shared
+  buffers; subscribing later cannot add the meta because links reuse the
+  producer's existing buffers. AudioController prefers RTC Opus with automatic
+  fallback to the existing `/ws/media` audio lane.
+- Verified with `palmpad-webrtc` loopback tests, `palmpad-media` H.264 encoder
+  and cursor-compositing tests, `palmpad-server` m5_rtc tests (real DTLS-SRTP
+  video/audio RTP over loopback, Opus payload decode to audible samples,
+  scope/sharing gates, cursor config push, share-stop cancellation), web unit
+  tests for the RTC controller, audio bridge and viewer geometry/gesture/size
+  tests, and svelte-check.
+- End-to-end browser verification on this GNOME Wayland host: the real
+  xdg-desktop-portal ScreenCast picker (monitor selected via AT-SPI) fed
+  PipeWire/OpenH264 into a headless Google Chrome PWA; the `<video>` element
+  decoded H.264 and advanced in real time (that run used the then-default
+  1280×720; the current default now targets native 1080p/2K), and RTC Opus audio produced
+  non-silent WebAudio PCM (RMS ~0.17). With UDP dropped at the Chrome process,
+  ICE stayed `checking` until the 8 s timeout and the PWA automatically fell
+  back to legacy `/ws/media` audio (decoded AudioBufferSource frames, server
+  `audio_stream`/`audio_stop` audit counters) without losing the audio intent.

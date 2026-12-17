@@ -37,6 +37,8 @@ pub enum UiEvent {
     ShowMain,
     /// Tray check item toggled the desktop HUD switch.
     ToggleInputHudFromTray,
+    /// Tray menu asked to restart the shell process.
+    RestartApp,
 }
 
 pub struct PairingBridge {

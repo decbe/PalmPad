@@ -1,6 +1,17 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { AudioController, type AudioStatus } from "./lib/audioSession";
+  import {
+    AudioController,
+    type AudioRtcBridge,
+    type AudioStatus,
+    type AudioTransport,
+  } from "./lib/audioSession";
+  import {
+    RtcController,
+    supportsRtc,
+    type RtcPhase,
+    type RtcVideoStats,
+  } from "./lib/rtcSession";
   import {
     PalmpadClient,
     RequestError,
@@ -20,6 +31,14 @@
   import KeyboardDrawer from "./components/KeyboardDrawer.svelte";
   import HistoryStrip from "./components/HistoryStrip.svelte";
   import HistorySheet from "./components/HistorySheet.svelte";
+  import VideoViewer from "./components/VideoViewer.svelte";
+  import {
+    DEFAULT_MAGNIFIER_SIZE,
+    sanitizeMagnifierSize,
+    sanitizeVideoCursor,
+    type MagnifierSize,
+    type VideoCursor,
+  } from "./lib/videoView";
   import {
     DEFAULT_POINTER,
     PointerMotion,
@@ -192,9 +211,66 @@
   let appBusy = $state("");
 
   let audioStatus = $state<AudioStatus>("off");
+  let audioTransport = $state<AudioTransport | null>(null);
+  let rtcStatus = $state<Record<string, unknown> | null>(null);
+  let videoOpen = $state(false);
+  let videoPhase = $state<RtcPhase>("idle");
+  let videoDetail = $state("");
+  let videoStats = $state<RtcVideoStats | null>(null);
+  let videoStream = $state<MediaStream | null>(null);
+  let videoCursor = $state<VideoCursor | null>(null);
+  let magnifierSize = $state<MagnifierSize>(DEFAULT_MAGNIFIER_SIZE);
+  // Single magnifier switch: off by default; when on it follows the PC
+  // pointer, falling back to the touching finger without cursor telemetry.
+  let magnifierOn = $state(false);
+  // Bottom edge of the video frame in viewport px. The pad uses it to keep a
+  // transparent band above its surface so the picture stays readable while
+  // the touch area remains on top.
+  let videoBottom = $state(0);
+  const cursorAvailable = $derived(
+    rtcStatus?.cursor === true || videoCursor?.available === true,
+  );
+  const magnifierMode: "off" | "finger" | "pointer" = $derived(
+    !magnifierOn ? "off" : cursorAvailable ? "pointer" : "finger",
+  );
+
+  // One RTC media session carries every requested track (video and/or audio).
+  // AudioController selects RTC audio first and falls back to the legacy
+  // WebSocket media lane when the bridge fails.
+  let audioRtcDesired = false;
+  let rtcSessionKey = "";
+  let rtcActiveClient: PalmpadClient | null = null;
+  let rtcReconcileEpoch = 0;
+
+  const audioRtcBridge: AudioRtcBridge = {
+    available: () =>
+      connected && client !== null && supportsRtc() && rtcStatus?.audio === true,
+    start: async () => {
+      audioRtcDesired = true;
+      try {
+        await reconcileRtc();
+      } catch (failure) {
+        audioRtcDesired = false;
+        throw failure;
+      }
+    },
+    stop: () => {
+      if (!audioRtcDesired) return;
+      audioRtcDesired = false;
+      void reconcileRtc().catch(() => {
+        // Best-effort teardown/restart; the video panel surfaces failures.
+      });
+    },
+    connected: () => rtc.hasAudio && rtc.currentPhase === "playing",
+  };
+
   const audio = new AudioController({
+    rtc: audioRtcBridge,
     onState: (state) => {
       audioStatus = state;
+    },
+    onTransport: (transport) => {
+      audioTransport = transport;
     },
     onError: (message, automatic) => {
       if (automatic) {
@@ -205,6 +281,209 @@
       }
     },
   });
+
+  const rtc = new RtcController({
+    onPhase: (phase, detail) => {
+      if (videoOpen) {
+        videoPhase = phase;
+        if (detail !== undefined) videoDetail = detail;
+      }
+      if (phase === "playing") audio.onRtcConnected();
+    },
+    onVideoTrack: (track) => {
+      if (videoOpen) {
+        videoCursor = null;
+        videoStream = new MediaStream([track]);
+      }
+    },
+    onAudioTrack: (track) => {
+      audio.attachRtcTrack(new MediaStream([track]));
+    },
+    onStats: (stats) => {
+      if (videoOpen) videoStats = stats;
+    },
+    onStopped: (reason) => {
+      audioRtcDesired = false;
+      rtcReconcileEpoch += 1;
+      rtcSessionKey = "";
+      rtcActiveClient = null;
+      resetVideoView();
+      const message = rtcStopReasonText(reason);
+      notice = message;
+      audio.onRtcFailure(message);
+    },
+    onFailure: (code, message) => {
+      videoCursor = null;
+      if (videoOpen) {
+        videoPhase = "failed";
+        videoDetail = videoFailureText(code, message);
+      }
+      rtcSessionKey = "";
+      rtcActiveClient = null;
+      audio.onRtcFailure(message);
+    },
+  });
+
+  function resetVideoView(): void {
+    videoOpen = false;
+    videoStream = null;
+    videoCursor = null;
+    videoStats = null;
+    videoPhase = "idle";
+    videoDetail = "";
+    magnifierOn = false;
+    videoBottom = 0;
+  }
+
+  function toggleMagnifier(): void {
+    haptic(5);
+    magnifierOn = !magnifierOn;
+  }
+
+  function detachRtcMedia(): void {
+    rtcReconcileEpoch += 1;
+    audioRtcDesired = false;
+    rtcSessionKey = "";
+    rtcActiveClient = null;
+    rtc.abort();
+    resetVideoView();
+  }
+
+  /**
+   * Reconcile the single shared RTC session with the desired video/audio
+   * tracks. Video toggles and the audio RTC bridge both call this.
+   */
+  async function reconcileRtc(): Promise<void> {
+    const attempt = ++rtcReconcileEpoch;
+    const videoWanted = videoOpen;
+    const audioWanted = audioRtcDesired;
+    if (!videoWanted && !audioWanted) {
+      rtc.stop(true);
+      rtcSessionKey = "";
+      rtcActiveClient = null;
+      return;
+    }
+    const current = client;
+    if (!current || !connected) {
+      throw new Error("控制连接未就绪");
+    }
+    if (!supportsRtc()) {
+      throw new Error("当前浏览器不支持 WebRTC 媒体通道");
+    }
+    const key = `${videoWanted ? "v" : ""}${audioWanted ? "a" : ""}`;
+    if (
+      rtcSessionKey === key &&
+      rtcActiveClient === current &&
+      rtc.currentPhase !== "idle" &&
+      rtc.currentPhase !== "closed" &&
+      rtc.currentPhase !== "failed"
+    ) {
+      return;
+    }
+    rtcSessionKey = key;
+    rtcActiveClient = current;
+    if (videoWanted) {
+      videoPhase = "starting";
+      videoDetail = "";
+    }
+    try {
+      await rtc.start(current, {
+        video: videoWanted,
+        audio: audioWanted,
+        options: videoWanted ? { max_fps: 30 } : undefined,
+      });
+    } catch (failure) {
+      if (attempt !== rtcReconcileEpoch) throw failure;
+      if (rtcActiveClient === current && rtcSessionKey === key) {
+        rtcSessionKey = "";
+        rtcActiveClient = null;
+      }
+      if (videoWanted) {
+        videoPhase = "failed";
+        videoDetail = videoFailureDetail(failure);
+      }
+      throw failure;
+    }
+  }
+
+  function videoFailureText(code: string, message: string): string {
+    switch (code) {
+      case "capture_denied":
+        return "电脑端未共享屏幕";
+      case "rtc_unavailable":
+        return "电脑端暂不支持屏幕画面";
+      case "permission":
+        return "这台手机没有屏幕视频权限";
+      case "bad_offer":
+        return "屏幕连接协商失败";
+      default:
+        return message || code || "屏幕连接失败";
+    }
+  }
+
+  function videoFailureDetail(failure: unknown): string {
+    if (failure instanceof RequestError) {
+      return videoFailureText(failure.code, failure.message);
+    }
+    return failure instanceof Error ? failure.message : String(failure);
+  }
+
+  function rtcStopReasonText(reason: string): string {
+    switch (reason) {
+      case "sharing_stopped":
+        return "电脑端已停止屏幕共享";
+      case "capture_denied":
+        return "电脑端未共享屏幕";
+      case "revoked":
+        return "设备已被撤销";
+      case "permission":
+        return "设备缺少屏幕视频权限";
+      case "superseded":
+        return "连接已被新会话替换";
+      case "control_closed":
+        return "控制连接已断开";
+      case "replaced":
+        return "媒体会话已被替换";
+      default:
+        return "电脑端已结束屏幕共享";
+    }
+  }
+
+  async function toggleVideo(): Promise<void> {
+    if (videoOpen) {
+      closeVideo();
+      return;
+    }
+    if (!client || !connected) return;
+    if (!supportsRtc()) {
+      error = "当前浏览器不支持 WebRTC 屏幕视频";
+      return;
+    }
+    error = "";
+    videoOpen = true;
+    videoDetail = "";
+    videoStats = null;
+    videoStream = null;
+    videoCursor = null;
+    videoPhase = "starting";
+    videoBottom = 0;
+    try {
+      await reconcileRtc();
+    } catch (failure) {
+      if (videoOpen) {
+        videoPhase = "failed";
+        videoDetail = videoFailureDetail(failure);
+      }
+    }
+  }
+
+  function closeVideo(): void {
+    resetVideoView();
+    videoStats = null;
+    void reconcileRtc().catch(() => {
+      // Audio fallback remains unaffected if the video-only teardown fails.
+    });
+  }
 
   let hud = $state<HudConfig>(DEFAULT_HUD);
   let hudTick = $state(0);
@@ -318,6 +597,15 @@
       host: serverHost,
       paired,
       pointerSpeed: padSpeed,
+      video:
+        videoOpen && videoPhase === "playing" && videoStats
+          ? {
+              width: videoStats.width,
+              height: videoStats.height,
+              fps: videoStats.fps,
+              bitrateKbps: videoStats.bitrateKbps,
+            }
+          : null,
     };
   });
 
@@ -469,6 +757,7 @@
       window.removeEventListener("pageshow", onVisibility);
       discoveryHandle?.stop();
       releaseDrag(true);
+      detachRtcMedia();
       audio.dispose();
       client?.close();
     };
@@ -742,6 +1031,7 @@
     lastAttemptAt = Date.now();
     clearReconnect();
     if (!background) {
+      detachRtcMedia();
       audio.detach();
       releaseDrag(true);
       currentPk = candidate.pk || null;
@@ -816,7 +1106,8 @@
                 linkDown = true;
                 status = "已断开，正在重连…";
                 notice = "";
-                audio.detach();
+                detachRtcMedia();
+      audio.detach();
                 // The socket is gone; dropping the client keeps every guarded
                 // input from touching a closed lane (releaseDrag included).
                 client = null;
@@ -836,7 +1127,8 @@
               if (client !== current) return;
               manualClose = true;
               clearReconnect();
-              audio.detach();
+              detachRtcMedia();
+      audio.detach();
               releaseDrag(true);
               linkDown = false;
               phase = "closed";
@@ -858,6 +1150,12 @@
             },
             onWarning: (message) => {
               inputWarning = message;
+            },
+            onRtcStop: (reason) => {
+              if (client !== current) return;
+              // RtcController invokes onStopped, which resets the video view
+              // and lets AudioController fall back to the WebSocket lane.
+              rtc.handleHostStop(reason);
             },
             onLease: () => {
               leaseBlocked = true;
@@ -896,6 +1194,12 @@
               } else if (key === "pointer") {
                 pointerConfig = sanitizePointer(value);
                 motion.setConfig(pointerConfig);
+              } else if (key === "rtc" && value && typeof value === "object") {
+                rtcStatus = value as Record<string, unknown>;
+              } else if (key === "magnifier") {
+                magnifierSize = sanitizeMagnifierSize(value);
+              } else if (key === "cursor") {
+                videoCursor = sanitizeVideoCursor(value);
               }
             },
           },
@@ -973,7 +1277,8 @@
           linkDown = false;
           phase = "closed";
           error = describeConnectError(cause, isPaired);
-          audio.detach();
+          detachRtcMedia();
+      audio.detach();
         } else {
           scheduleReconnect();
         }
@@ -982,7 +1287,8 @@
         linkDown = false;
         status = "连接失败";
         error = describeConnectError(cause, isPaired);
-        audio.detach();
+        detachRtcMedia();
+      audio.detach();
         // A first pairing that already showed a SAS must not retry by
         // itself: the PC would get another approval prompt.
         if (!fatal && !sawSasThisAttempt) scheduleReconnect();
@@ -1142,7 +1448,8 @@
   function disconnectSession(): void {
     manualClose = true;
     clearReconnect();
-    audio.detach();
+    detachRtcMedia();
+      audio.detach();
     releaseDrag(true);
     padCancel();
     client?.close();
@@ -1179,7 +1486,8 @@
   function switchComputer(): void {
     manualClose = true;
     clearReconnect();
-    audio.detach();
+    detachRtcMedia();
+      audio.detach();
     releaseDrag(true);
     padCancel();
     client?.close();
@@ -1574,7 +1882,8 @@
   function resetPairing(): void {
     manualClose = true;
     clearReconnect();
-    audio.detach();
+    detachRtcMedia();
+      audio.detach();
     releaseDrag(true);
     client?.close();
     client = null;
@@ -1636,7 +1945,7 @@
 
 <main
   class="app"
-  style={`--composer-h:${composerH}px;--kb-inset:${kbInset}px`}
+  style={`--composer-h:${composerH}px;--kb-inset:${kbInset}px${videoBottom > 0 ? `;--video-bottom:${videoBottom}px` : ""}`}
 >
   {#if connected && hud.mode === "strip"}
     <div class="hud strip" style={`--hud-opacity:${Math.min(1, hud.opacity + 0.52)}`} aria-hidden="true">
@@ -1664,6 +1973,23 @@
         </svg>
       </button>
       <div class="top-actions">
+        {#if rtcStatus?.video === true || videoOpen}
+          <button
+            type="button"
+            class="icon-btn video-toggle"
+            class:on={videoOpen}
+            onclick={() => void toggleVideo()}
+            disabled={linkDown && !videoOpen}
+            aria-pressed={videoOpen}
+            aria-label={videoOpen ? "关闭屏幕画面" : "查看屏幕画面"}
+            title={videoOpen ? "关闭屏幕画面" : "查看屏幕画面"}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="12.5" rx="2.2" />
+              <path d="M8.5 20h7M12 16.5V20" />
+            </svg>
+          </button>
+        {/if}
         <button
           type="button"
           class="icon-btn audio-toggle"
@@ -1673,7 +1999,9 @@
           disabled={linkDown}
           aria-pressed={audioStatus !== "off"}
           aria-label={audioStatus !== "off" ? "关闭电脑声音" : "打开电脑声音"}
-          title={audioStatus !== "off" ? "关闭电脑声音" : "打开电脑声音"}
+          title={audioStatus !== "off"
+            ? `关闭电脑声音${audioTransport === "rtc" ? "（WebRTC）" : audioTransport === "ws" ? "（WebSocket）" : ""}`
+            : "打开电脑声音"}
         >
           {#if audioStatus !== "off"}
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1883,6 +2211,7 @@
       class:touched={padTouched}
       class:drag-locked={dragLocked}
       class:has-rail={prefs.scrollRail}
+      class:video-open={videoOpen}
       bind:this={padEl}
       onpointerdown={padDown}
       onpointermove={padMove}
@@ -1890,6 +2219,20 @@
       onpointercancel={padCancel}
       role="presentation"
     >
+      <div class="pad-grid" aria-hidden="true"></div>
+      {#if videoOpen}
+        <VideoViewer
+          stream={videoStream}
+          phase={videoPhase}
+          detail={videoDetail}
+          magnifierSize={magnifierSize}
+          cursor={videoCursor}
+          cursorAvailable={cursorAvailable}
+          mode={magnifierMode}
+          finger={finger}
+          onFrameBottom={(bottom) => (videoBottom = bottom)}
+        />
+      {/if}
       <HistoryStrip
         entries={historyEntries}
         fontPx={historyFontPx}
@@ -1976,11 +2319,15 @@
     {/if}
 
     <div class="composer-shell" class:kb-open={kbInset > 0} bind:clientHeight={composerH}>
-      <!-- The drag latch is its own control at the card's top-left; the two
-           text keys mirror it at the top-right. The space between the groups
-           stays live touchpad. -->
+      <!-- The drag latch and (while the viewer is open) the magnifier toggle
+           share the left capsule; the two text keys mirror it at the right.
+           The space between the groups stays live touchpad. -->
       <div class="pad-actions">
-        <div class="pad-action-group" role="group" aria-label="拖拽锁">
+        <div
+          class="pad-action-group"
+          role="group"
+          aria-label={videoOpen ? "拖拽与放大镜" : "拖拽锁"}
+        >
           <button
             type="button"
             class="pad-action drag"
@@ -1997,6 +2344,24 @@
               <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
             </svg>
           </button>
+          {#if videoOpen}
+            <span class="pad-action-sep" aria-hidden="true"></span>
+            <button
+              type="button"
+              class="pad-action magnifier"
+              class:on={magnifierOn}
+              aria-pressed={magnifierOn}
+              onclick={toggleMagnifier}
+              aria-label={magnifierOn ? "关闭放大镜" : "开启放大镜"}
+              title={magnifierOn ? "关闭放大镜" : "开启放大镜"}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="6.5" />
+                <path d="m16 16 4.5 4.5" />
+                <path d="M11 8.2v5.6M8.2 11h5.6" />
+              </svg>
+            </button>
+          {/if}
         </div>
 
         <div class="pad-action-group" role="group" aria-label="编辑按键">

@@ -63,6 +63,7 @@ pub mod audio_source;
 #[cfg(feature = "audio")]
 pub mod opus;
 pub mod resample;
+pub mod video;
 
 pub use audio_source::{
     AudioSourceFactory, SyntheticAudio, SyntheticAudioFactory, UnsupportedAudio,

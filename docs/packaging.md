@@ -7,8 +7,8 @@ and icons, and the built PWA (`web/dist`) that the server serves to phones.
 
 There is no GTK or WebKitGTK dependency: the console is drawn by GPUI (wgpu)
 and the phone page is served over HTTP by the in-process server. The only
-system libraries are the X11/Wayland/xkbcommon stack, fontconfig/freetype and
-libopus (audio capture/encode).
+system libraries are the X11/Wayland/xkbcommon stack, fontconfig/freetype,
+libopus (audio encode) and PipeWire (screen capture and system audio).
 
 Windows (MSI/NSIS) and macOS (DMG/app) bundles are not built by this workspace;
 see [Other platforms](#other-platforms).
@@ -21,9 +21,13 @@ On a Debian/Ubuntu host:
 # Rust toolchain + Node 20+
 cargo --version && node --version && npm --version
 
-# Runtime libraries for GPUI's X11/Wayland backends and audio
+# Build libraries for the `video` feature (ScreenCast + PipeWire) and audio
+sudo apt install pkg-config libpipewire-0.3-dev
+
+# Runtime libraries for GPUI's X11/Wayland backends, audio and video
 sudo apt install libxkbcommon-x11-0 libxkbcommon0 libwayland-client0 libxcb1 \
-  libfontconfig1 libfreetype6 libopus0
+  libfontconfig1 libfreetype6 libopus0 libpipewire-0.3-0 \
+  xdg-desktop-portal xdg-desktop-portal-gnome pipewire wireplumber
 
 # Packaging tools
 cargo install cargo-deb --locked
@@ -52,6 +56,28 @@ passes `-L ~/.local/lib-dev` in `RUSTFLAGS` automatically.
 The AppImage build downloads `appimagetool` (plus its bundled `mksquashfs`) into
 `target/tools/` on first use; that step needs network access. The deb-only
 build does not need the download.
+
+### Screen video (WebRTC) runtime notes
+
+- The `palmpad-desktop` build enables `palmpad-server`'s `audio` and `video`
+  features. Video capture needs `xdg-desktop-portal` with a ScreenCast backend
+  (GNOME's `xdg-desktop-portal-gnome` on Wayland) and `pipewire`; enabling
+  Screen Sharing from the console **or opening the screen viewer on the phone**
+  opens the system portal picker so the PC user can approve a monitor. A
+  restore token is stored at `<data dir>/screen_cast_restore_token`
+  (normally `$XDG_DATA_HOME/palmpad/screen_cast_restore_token`).
+- Video is encoded in-process with OpenH264 (compiled from source by Cargo; no
+  system OpenH264 development package is needed). Audio capture still invokes
+  the session's `pw-record` (PipeWire) or `parec` (PulseAudio) command.
+- WebRTC media uses an ephemeral UDP port bound to the concrete host IPv4
+  address that serves the phone; the firewall must allow inbound UDP from the
+  LAN (the TCP port alone is not enough). `PALMPAD_RTC_BIND` can override the
+  bind address when the advertised host is not the right interface.
+- `PALMPAD_VIDEO=off` disables the video backend (video buttons hidden on the
+  phone); `PALMPAD_VIDEO=synthetic` encodes moving colour bars with the same
+  OpenH264 configuration for demos and CI without a portal prompt.
+- On a headless or unsupported host the Screen Sharing card reports "本机不可用"
+  and audio still works over WebRTC (or falls back to `/ws/media`).
 
 ## Build
 
@@ -190,7 +216,11 @@ users still need to run `sudo bash scripts/setup-uinput.sh` once.
 Closing the window hides it to the background on X11 (the server and input HUD
 keep running); clicking the PalmPad app icon again wakes the hidden window
 through the single-instance socket. When a StatusNotifier host is available the
-tray menu also restores the window, toggles the desktop input HUD, or quits.
+tray menu also restores the window, toggles the desktop input HUD, restarts the
+app, or quits. A manual restart launches the replacement in its own systemd
+user scope (when available), waits for its startup acknowledgement, and leaves
+the old process only after the replacement is running; the console's top bar
+exposes the same action.
 Without a tray host (GNOME without the AppIndicator extension), the app icon
 is still enough to reopen the console. The deb only *recommends*
 `gnome-shell-extension-appindicator`; enable it once with

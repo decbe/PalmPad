@@ -53,6 +53,7 @@ impl ksni::Tray for PalmpadTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         let show_commands = self.commands.clone();
         let hud_commands = self.commands.clone();
+        let restart_commands = self.commands.clone();
         let hud_enabled = self.commands.hud_enabled.load(Ordering::SeqCst);
         vec![
             ksni::MenuItem::Standard(ksni::menu::StandardItem {
@@ -73,6 +74,13 @@ impl ksni::Tray for PalmpadTray {
                 ..Default::default()
             }),
             ksni::MenuItem::Separator,
+            ksni::MenuItem::Standard(ksni::menu::StandardItem {
+                label: "重启应用".into(),
+                activate: Box::new(move |_| {
+                    let _ = restart_commands.events.try_send(UiEvent::RestartApp);
+                }),
+                ..Default::default()
+            }),
             ksni::MenuItem::Standard(ksni::menu::StandardItem {
                 label: "退出 PalmPad".into(),
                 activate: Box::new(|_| std::process::exit(0)),

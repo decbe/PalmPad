@@ -68,6 +68,24 @@ describe("hud lines", () => {
     expect(line).toContain("PALMPAD_LATENCY_MS=18");
   });
 
+  it("folds the video stats into the HUD only while playing", () => {
+    const withVideo: TelemetrySnapshot = {
+      ...base,
+      video: { width: 1280, height: 720, fps: 29.97, bitrateKbps: 1199.6 },
+    };
+    expect(formatMain(withVideo)).toContain("画面 1280×720 30fps 1200kbps");
+    expect(formatVars(withVideo)).toContain(
+      "PALMPAD_VIDEO=1280x720@30fps/1200kbps",
+    );
+    expect(formatFields(withVideo)).toContainEqual({
+      label: "画面",
+      value: "1280×720 · 30fps · 1200kbps",
+    });
+    expect(formatMain(base)).not.toContain("画面");
+    expect(formatVars(base)).not.toContain("PALMPAD_VIDEO");
+    expect(formatFields(base).some((field) => field.label === "画面")).toBe(false);
+  });
+
   it("shows how to reconnect while disconnected", () => {
     const line = formatVars({
       ...base,

@@ -152,6 +152,23 @@ impl DesktopApp {
                     tracing::warn!(%error, "cannot toggle the input HUD from the tray");
                 }
             }
+            UiEvent::RestartApp => {
+                // `restart` exits on success; only a failure returns and needs
+                // to be surfaced in the console.
+                if let Err(error) = crate::restart::restart() {
+                    tracing::error!(%error, "cannot restart PalmPad");
+                    let main = cx.try_global::<DesktopApp>().and_then(|d| d.main_window);
+                    if let Some(main) = main {
+                        window_ctl::show_and_focus(main, cx);
+                    }
+                    if let Some(view) = shell_view(cx) {
+                        view.update(cx, |shell, cx| {
+                            shell.error = Some(error);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
             UiEvent::DevicesChanged => {
                 if let Some(view) = shell_view(cx) {
                     view.update(cx, |shell, cx| shell.refresh_devices(cx));
@@ -245,18 +262,36 @@ pub fn set_input_hud_enabled(cx: &mut App, enabled: bool) -> Result<(), String> 
 
 /// Build the platform-selected GPUI application and run the main loop.
 pub fn run() -> anyhow::Result<()> {
+    runtime::init_logging();
+    // A replacement spawned by "重启应用" must acknowledge startup before the
+    // old process exits, then wait for the old process to release the
+    // listening port and the single-instance socket.
+    let replacement = crate::restart::is_replacement();
+    crate::restart::mark_replacement_ready();
+    let predecessor_gone = crate::restart::wait_for_predecessor();
+
     let events = async_channel::unbounded::<UiEvent>();
     let events_tx = events.0.clone();
     let focus = ShellFocus::new();
 
     // Single instance first: a second launch must exit before any server,
-    // HUD window or tray is created.
-    if crate::single_instance::wake_existing() {
+    // HUD window or tray is created. A replacement must not treat a briefly
+    // lingering old listener as a live app; wait for its abstract socket to
+    // disappear instead of sending it a `show` request and exiting.
+    let redirect = if replacement && predecessor_gone {
+        if crate::single_instance::wait_for_release(std::time::Duration::from_secs(2)) {
+            false
+        } else {
+            crate::single_instance::wake_existing()
+        }
+    } else {
+        crate::single_instance::wake_existing()
+    };
+    if redirect {
         tracing::info!("another launch was redirected to the running instance");
         return Ok(());
     }
 
-    runtime::init_logging();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         data = %runtime::data_dir().display(),

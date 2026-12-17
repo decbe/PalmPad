@@ -3,6 +3,7 @@
 //! or tray is created.
 
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name};
@@ -11,6 +12,31 @@ const SOCK_NAME: &str = "palmpad.sock";
 
 fn socket_name() -> anyhow::Result<Name<'static>> {
     Ok(SOCK_NAME.to_ns_name::<GenericNamespaced>()?)
+}
+
+/// True when another instance currently accepts the wake-up socket. Unlike
+/// [`wake_existing`] this only probes the socket; it does not ask the other
+/// instance to show its window.
+pub fn owner_alive() -> bool {
+    let Ok(name) = socket_name() else {
+        return false;
+    };
+    interprocess::local_socket::Stream::connect(name).is_ok()
+}
+
+/// Wait for a previous instance's listener to disappear. Used by the restart
+/// replacement: the old process can be gone from `/proc` for a moment before
+/// its abstract socket stops accepting connections. Returns `true` when the
+/// name is free.
+pub fn wait_for_release(timeout: Duration) -> bool {
+    let started = Instant::now();
+    while owner_alive() {
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// Returns `true` when another instance is alive and has been asked to show

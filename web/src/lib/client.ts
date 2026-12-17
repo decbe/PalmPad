@@ -16,7 +16,7 @@ import { NoiseInitiator, type KeyPair } from "./noise";
 import { decodeMessage, encodeMessage, type WireMessage } from "./wire";
 import { hex, toArrayBuffer } from "./bytes";
 
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 6;
 
 export interface SocketLike {
   binaryType?: string;
@@ -58,6 +58,15 @@ export interface ClientHandlers {
   onAppResult?: (result: { id: string; status: string }) => void;
   /** The host's sent-text history, newest first. */
   onHistory?: (entries: HistoryItem[]) => void;
+  /** The PC pushed `rtc_stop` (sharing stopped, session superseded, revoked). */
+  onRtcStop?: (reason: string) => void;
+}
+
+export interface RtcOptions {
+  max_fps?: number;
+  max_width?: number;
+  max_height?: number;
+  max_bitrate_kbps?: number;
 }
 
 /** Result of one `text_commit`, including the history row it created. */
@@ -198,6 +207,15 @@ export class PalmpadClient {
         timer: ReturnType<typeof setTimeout>;
       }
     | null = null;
+  private rtcRequests = new Map<
+    string,
+    {
+      resolve: (sdp: string) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private rtcSeq = 0;
 
   get deviceId(): string | undefined {
     return this.session?.deviceId;
@@ -252,7 +270,7 @@ export class PalmpadClient {
       device_id: options.deviceId ?? null,
       device_name: options.deviceName ?? "Browser",
       role: "pwa",
-      capabilities: ["text", "pointer", "audio", "files"],
+      capabilities: ["text", "pointer", "audio", "video", "rtc", "files"],
     });
 
     const serverHello = await this.nextPlain();
@@ -312,6 +330,14 @@ export class PalmpadClient {
 
     this.startPing();
     this.lastReceivedAt = Date.now();
+    // Resolve RTC capabilities before announcing `connected`: AudioController
+    // must know whether the host offers RTC audio before choosing a transport,
+    // otherwise the first audio attach would always pick the legacy WS lane.
+    this.sendLane({ type: "config", key: "rtc", value: "status" });
+    const rtcConfig = await this.nextLane();
+    if (rtcConfig.type === "config" && rtcConfig.key === "rtc") {
+      this.handlers.onConfig?.("rtc", rtcConfig.value);
+    }
     // Ask for the read-only HUD facts (input backend, audio backend, HUD look).
     this.sendLane({ type: "config", key: "telemetry", value: "on" });
     // The app shortcut row is a PC-owned list; only ids and names come back.
@@ -527,6 +553,41 @@ export class PalmpadClient {
   }
 
   /**
+   * Send an SDP offer over the encrypted control lane and wait for the host's
+   * sendonly answer. The WebRTC media itself is UDP and never touches this
+   * WebSocket.
+   */
+  requestRtc(offerSdp: string, options?: RtcOptions): Promise<string> {
+    if (!this.tx) return Promise.reject(new Error("not connected"));
+    const requestId = `rtc-${Date.now().toString(36)}-${++this.rtcSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.rtcRequests.delete(requestId);
+        reject(new Error("rtc request timed out"));
+      }, 8_000);
+      this.rtcRequests.set(requestId, { resolve, reject, timer });
+      this.sendLane({
+        type: "rtc_offer",
+        request_id: requestId,
+        sdp: offerSdp,
+        options: options ?? null,
+      });
+    });
+  }
+
+  stopRtc(requestId?: string): void {
+    this.sendRemote({ type: "rtc_stop", request_id: requestId ?? null, reason: null });
+  }
+
+  private rejectRtcRequests(error: Error): void {
+    for (const pending of this.rtcRequests.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.rtcRequests.clear();
+  }
+
+  /**
    * Upload a file in acknowledged chunks. The server resumes from a previous
    * partial file and verifies BLAKE3 before returning the final path.
    */
@@ -734,6 +795,7 @@ export class PalmpadClient {
       consumed = true;
     }
     for (const channel of this.transfers.values()) channel.fail(error);
+    this.rejectRtcRequests(error);
     return consumed;
   }
 
@@ -794,6 +856,31 @@ export class PalmpadClient {
   private dispatch(message: WireMessage): void {
     this.lastReceivedAt = Date.now();
     switch (message.type) {
+      case "rtc_answer": {
+        const id = String(message.request_id ?? "");
+        const pending = this.rtcRequests.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.rtcRequests.delete(id);
+          pending.resolve(String(message.sdp ?? ""));
+        }
+        break;
+      }
+      case "rtc_error": {
+        const id = String(message.request_id ?? "");
+        const pending = this.rtcRequests.get(id);
+        const detail = String(message.message ?? message.code ?? "rtc rejected");
+        const code = String(message.code ?? "");
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.rtcRequests.delete(id);
+          pending.reject(new RequestError(detail, code));
+        }
+        break;
+      }
+      case "rtc_stop":
+        this.handlers.onRtcStop?.(String(message.reason ?? "stopped"));
+        break;
       case "text_result": {
         const id = String(message.id);
         const pending = this.pendingText.get(id);

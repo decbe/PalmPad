@@ -6,11 +6,11 @@ license = "Apache-2.0"
 description = "PalmPad desktop console: pure-Rust GPUI shell owning the in-process server"
 
 [dependencies]
-palmpad-server = { path = "../palmpad-server", features = ["audio"] }
+palmpad-server = { path = "../palmpad-server", features = ["audio", "video"] }
 palmpad-core = { path = "../palmpad-core" }
 palmpad-discovery = { path = "../palmpad-discovery" }
 palmpad-input = { path = "../palmpad-input" }
-palmpad-media = { path = "../palmpad-media" }
+palmpad-media = { path = "../palmpad-media", features = ["video"] }
 
 gpui-kit.workspace = true
 gpui.workspace = true

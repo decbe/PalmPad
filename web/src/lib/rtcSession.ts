@@ -1,0 +1,516 @@
+/**
+ * Browser-side WebRTC media receiver.
+ *
+ * The host sends media only (video H.264 / audio Opus); signaling runs as
+ * `rtc_offer` / `rtc_answer` messages on the existing Noise-encrypted control
+ * lane. No STUN/TURN servers are configured: LAN host candidates only.
+ */
+
+export interface RtcOfferOptions {
+  max_fps?: number;
+  max_width?: number;
+  max_height?: number;
+  max_bitrate_kbps?: number;
+}
+
+export interface RtcSignaling {
+  requestRtc(offerSdp: string, options?: RtcOfferOptions): Promise<string>;
+  stopRtc(requestId?: string): void;
+}
+
+export type RtcPhase = "idle" | "starting" | "connecting" | "playing" | "failed" | "closed";
+
+export interface RtcVideoStats {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  framesDecoded: number;
+  framesDropped: number;
+  packetsLost: number;
+  jitterMs: number;
+}
+
+export interface RtcControllerCallbacks {
+  onPhase?: (phase: RtcPhase, detail?: string) => void;
+  onVideoTrack?: (track: MediaStreamTrack) => void;
+  onAudioTrack?: (track: MediaStreamTrack) => void;
+  onStats?: (stats: RtcVideoStats) => void;
+  onStopped?: (reason: string) => void;
+  onFailure?: (code: string, message: string) => void;
+}
+
+export interface RtcTransceiverLike {
+  setCodecPreferences?(codecs: unknown[]): void;
+  direction?: string;
+  stop?(): void;
+}
+
+export interface RtcPeerLike {
+  addTransceiver(kind: "video" | "audio", init?: { direction?: string }): RtcTransceiverLike;
+  createOffer(): Promise<{ sdp?: string | null }>;
+  setLocalDescription(description: { type: "offer"; sdp: string }): Promise<void>;
+  setRemoteDescription(description: { type: "answer"; sdp: string }): Promise<void>;
+  close(): void;
+  oniceconnectionstatechange: (() => void) | null;
+  ontrack: ((event: { track: MediaStreamTrack }) => void) | null;
+  onicegatheringstatechange?: (() => void) | null;
+  readonly iceGatheringState: string;
+  readonly iceConnectionState: string;
+  readonly localDescription: { sdp?: string | null } | null;
+  getStats?: () => Promise<Map<string, Record<string, unknown>>>;
+}
+
+export type RtcPeerFactory = (config: { iceServers: [] }) => RtcPeerLike;
+
+export interface RtcStartRequest {
+  video: boolean;
+  audio?: boolean;
+  options?: RtcOfferOptions;
+}
+
+/** ICE gathering wait budget; the host is ICE-lite so a short wait is enough. */
+export const ICE_GATHER_TIMEOUT_MS = 2_000;
+/** Upper bound from answer acceptance to first media frame. */
+export const CONNECT_TIMEOUT_MS = 8_000;
+
+/** Put H.264 first for video and Opus first for audio, preserving the rest. */
+export function sortViewerCodecs<T extends { mimeType: string; sdpFmtpLine?: string }>(
+  codecs: T[],
+  kind: "video" | "audio",
+): T[] {
+  const preferred = kind === "video" ? "video/h264" : "audio/opus";
+  const rank = (codec: T): number => {
+    const mime = codec.mimeType.toLowerCase();
+    const primary = mime.includes(preferred) ? 0 : 1;
+    let sub = 0;
+    if (kind === "video" && primary === 0) {
+      // Prefer packetization-mode=1 and a baseline/constrained-baseline
+      // profile-level-id, matching the host encoder's SPS.
+      const fmtp = (codec.sdpFmtpLine ?? "").toLowerCase();
+      const mode = /packetization-mode=(\d+)/.exec(fmtp)?.[1];
+      const profile = /profile-level-id=([0-9a-f]+)/.exec(fmtp)?.[1] ?? "";
+      const modeRank = mode === "1" ? 0 : 1;
+      const profileRank = profile.startsWith("42") ? 0 : 1;
+      sub = modeRank * 10 + profileRank;
+    }
+    return primary * 100 + sub;
+  };
+  return [...codecs].sort((left, right) => rank(left) - rank(right));
+}
+
+/** Apply codec preferences when the browser exposes them; ignore failures. */
+export function applyCodecPreferences(
+  transceiver: RtcTransceiverLike,
+  kind: "video" | "audio",
+): void {
+  if (!transceiver.setCodecPreferences) return;
+  try {
+    const capabilities =
+      kind === "video"
+        ? (globalThis as unknown as { RTCRtpSender?: { getCapabilities?: (k: string) => { codecs?: unknown[] } | null } })
+            .RTCRtpSender?.getCapabilities?.("video")
+        : (globalThis as unknown as { RTCRtpReceiver?: { getCapabilities?: (k: string) => { codecs?: unknown[] } | null } })
+            .RTCRtpReceiver?.getCapabilities?.("audio");
+    const codecs = capabilities?.codecs ?? [];
+    if (!codecs.length) return;
+    const sorted = sortViewerCodecs(
+      codecs as Array<{ mimeType: string; sdpFmtpLine?: string }>,
+      kind,
+    );
+    transceiver.setCodecPreferences(sorted);
+  } catch {
+    // Safari/iOS can throw InvalidModificationError; browser defaults still
+    // negotiate H.264/Opus from the host's sendonly answer.
+  }
+}
+
+export function supportsRtc(): boolean {
+  return (
+    typeof globalThis !== "undefined" &&
+    typeof (globalThis as unknown as { RTCPeerConnection?: unknown }).RTCPeerConnection === "function"
+  );
+}
+
+interface StatsSample {
+  at: number;
+  bytesReceived: number;
+  framesDecoded: number;
+}
+
+export function statsFromReport(
+  report: Map<string, Record<string, unknown>>,
+  previous: StatsSample | null,
+  now: number,
+): { stats: RtcVideoStats; sample: StatsSample } | null {
+  let selected: Record<string, unknown> | null = null;
+  for (const entry of report.values()) {
+    if (entry.type !== "inbound-rtp") continue;
+    const kind = entry.kind ?? entry.mediaType;
+    if (kind !== "video") continue;
+    // Prefer the entry with decoded frames when multiple streams exist.
+    if (!selected || Number(entry.framesDecoded ?? 0) > Number(selected.framesDecoded ?? 0)) {
+      selected = entry;
+    }
+  }
+  if (!selected) return null;
+
+  const bytesReceived = Number(selected.bytesReceived ?? 0);
+  const framesDecoded = Number(selected.framesDecoded ?? 0);
+  const sample: StatsSample = { at: now, bytesReceived, framesDecoded };
+  let bitrateKbps = 0;
+  let fps = Number(selected.framesPerSecond ?? 0);
+  if (previous && now > previous.at) {
+    const seconds = (now - previous.at) / 1000;
+    if (seconds > 0) {
+      bitrateKbps = Math.max(
+        0,
+        Math.round(((bytesReceived - previous.bytesReceived) * 8) / seconds / 1000),
+      );
+      if (framesDecoded >= previous.framesDecoded) {
+        fps = Math.round((framesDecoded - previous.framesDecoded) / seconds);
+      }
+    }
+  }
+  if (!Number.isFinite(fps) || fps < 0) fps = 0;
+
+  return {
+    stats: {
+      width: Number(selected.frameWidth ?? 0),
+      height: Number(selected.frameHeight ?? 0),
+      fps,
+      bitrateKbps,
+      framesDecoded,
+      framesDropped: Number(selected.framesDropped ?? 0),
+      packetsLost: Number(selected.packetsLost ?? 0),
+      jitterMs: Math.round(Number(selected.jitter ?? 0) * 1000),
+    },
+    sample,
+  };
+}
+
+export interface RtcControllerOptions {
+  createPeer?: RtcPeerFactory;
+}
+
+export class RtcController {
+  private peer: RtcPeerLike | null = null;
+  private signaling: RtcSignaling | null = null;
+  private phase: RtcPhase = "idle";
+  private epoch = 0;
+  private wantVideo = false;
+  private wantAudio = false;
+  private videoTrack: MediaStreamTrack | null = null;
+  private audioTrack: MediaStreamTrack | null = null;
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private previousSample: StatsSample | null = null;
+  private activeOptions: RtcOfferOptions | undefined;
+  /** True once the host has accepted an offer and may hold a media session. */
+  private hostSession = false;
+  private readonly createPeer: RtcPeerFactory;
+  private readonly hasPeerFactory: boolean;
+
+  constructor(
+    private callbacks: RtcControllerCallbacks = {},
+    options: RtcControllerOptions = {},
+  ) {
+    this.hasPeerFactory = Boolean(options.createPeer);
+    this.createPeer =
+      options.createPeer ??
+      ((config) => new RTCPeerConnection(config) as unknown as RtcPeerLike);
+  }
+
+  get currentPhase(): RtcPhase {
+    return this.phase;
+  }
+
+  get hasVideo(): boolean {
+    return this.wantVideo;
+  }
+
+  get hasAudio(): boolean {
+    return this.wantAudio;
+  }
+
+  get currentOptions(): RtcOfferOptions | undefined {
+    return this.activeOptions;
+  }
+
+  /**
+   * Start (or restart) the single RTC media session with the requested
+   * tracks. Resolves once the remote answer is applied; connection/playback
+   * progress and failures are reported through callbacks.
+   */
+  start(signaling: RtcSignaling, request: RtcStartRequest): Promise<void> {
+    const video = request.video === true;
+    const audio = request.audio === true;
+    if (!video && !audio) {
+      this.stop(true);
+      return Promise.resolve();
+    }
+    const epoch = ++this.epoch;
+    this.cleanupPeer();
+    this.hostSession = false;
+    this.signaling = signaling;
+    this.wantVideo = video;
+    this.wantAudio = audio;
+    this.activeOptions = request.options;
+    this.setPhase("starting");
+
+    if (!this.hasPeerFactory && !supportsRtc()) {
+      return Promise.reject(this.fail(epoch, "unsupported", "当前浏览器不支持 WebRTC"));
+    }
+
+    let peer: RtcPeerLike;
+    try {
+      peer = this.createPeer({ iceServers: [] });
+    } catch (error) {
+      return Promise.reject(
+        this.fail(epoch, "unsupported", error instanceof Error ? error.message : String(error)),
+      );
+    }
+    this.peer = peer;
+
+    return this.negotiate(epoch, peer, signaling, video, audio, request.options);
+  }
+
+  private async negotiate(
+    epoch: number,
+    peer: RtcPeerLike,
+    signaling: RtcSignaling,
+    video: boolean,
+    audio: boolean,
+    options: RtcOfferOptions | undefined,
+  ): Promise<void> {
+    try {
+      if (video) {
+        const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
+        applyCodecPreferences(transceiver, "video");
+      }
+      if (audio) {
+        const transceiver = peer.addTransceiver("audio", { direction: "recvonly" });
+        applyCodecPreferences(transceiver, "audio");
+      }
+
+      peer.ontrack = (event) => {
+        if (epoch !== this.epoch) return;
+        const track = event.track;
+        if (track.kind === "video") {
+          this.videoTrack = track;
+          this.callbacks.onVideoTrack?.(track);
+          if (this.isIceConnected(peer)) this.setPhase("playing");
+        } else if (track.kind === "audio") {
+          this.audioTrack = track;
+          this.callbacks.onAudioTrack?.(track);
+          if (this.isIceConnected(peer)) this.setPhase("playing");
+        }
+      };
+      peer.oniceconnectionstatechange = () => {
+        if (epoch !== this.epoch) return;
+        this.onIceState(peer.iceConnectionState);
+      };
+
+      const offer = await peer.createOffer();
+      if (epoch !== this.epoch) return;
+      const initialSdp = offer.sdp;
+      if (!initialSdp) throw new Error("createOffer returned no SDP");
+      await peer.setLocalDescription({ type: "offer", sdp: initialSdp });
+      if (epoch !== this.epoch) return;
+      const offerSdp = await waitForIceGathering(peer, ICE_GATHER_TIMEOUT_MS);
+      if (epoch !== this.epoch) return;
+      this.setPhase("connecting");
+      const answerSdp = await signaling.requestRtc(offerSdp, options);
+      if (epoch !== this.epoch) return;
+      this.hostSession = true;
+      await peer.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      if (epoch !== this.epoch) return;
+      this.connectTimer = setTimeout(() => {
+        if (epoch !== this.epoch) return;
+        if (this.phase !== "playing") {
+          this.fail(epoch, "timeout", "连接超时，当前网络可能无法建立 WebRTC 通道");
+        }
+      }, CONNECT_TIMEOUT_MS);
+      this.startStats(epoch, peer);
+    } catch (error) {
+      if (epoch === this.epoch) {
+        const code = (error as { code?: unknown })?.code;
+        const message = error instanceof Error ? error.message : String(error);
+        this.fail(epoch, typeof code === "string" && code ? code : "negotiation_failed", message);
+        throw error;
+      }
+    }
+  }
+
+  private isIceConnected(peer: RtcPeerLike): boolean {
+    return peer.iceConnectionState === "connected" || peer.iceConnectionState === "completed";
+  }
+
+  private onIceState(state: string): void {
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+    if (state === "connected" || state === "completed") {
+      if (this.connectTimer) {
+        clearTimeout(this.connectTimer);
+        this.connectTimer = null;
+      }
+      if (this.videoTrack || this.audioTrack) {
+        this.setPhase("playing");
+      }
+    } else if (state === "failed") {
+      this.fail(this.epoch, "ice_failed", "WebRTC 连接失败，当前网络可能阻断了 UDP");
+    } else if (state === "disconnected") {
+      const epoch = this.epoch;
+      this.disconnectTimer = setTimeout(() => {
+        if (epoch !== this.epoch) return;
+        if (this.peer && this.peer.iceConnectionState === "disconnected") {
+          this.fail(epoch, "ice_failed", "WebRTC 连接中断");
+        }
+      }, 3_000);
+    }
+  }
+
+  private startStats(epoch: number, peer: RtcPeerLike): void {
+    if (this.statsTimer) clearInterval(this.statsTimer);
+    if (!peer.getStats) return;
+    const tick = async () => {
+      if (epoch !== this.epoch || !this.peer) return;
+      try {
+        const report = await peer.getStats!();
+        if (epoch !== this.epoch) return;
+        const parsed = statsFromReport(report, this.previousSample, Date.now());
+        if (parsed) {
+          this.previousSample = parsed.sample;
+          this.callbacks.onStats?.(parsed.stats);
+        }
+      } catch {
+        // getStats is best-effort; playback continues without HUD numbers.
+      }
+    };
+    this.statsTimer = setInterval(() => void tick(), 1_000);
+  }
+
+  private setPhase(phase: RtcPhase, detail?: string): void {
+    this.phase = phase;
+    this.callbacks.onPhase?.(phase, detail);
+  }
+
+  private cleanupPeer(): void {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+    this.previousSample = null;
+    this.videoTrack = null;
+    this.audioTrack = null;
+    if (this.peer) {
+      try {
+        this.peer.close();
+      } catch {
+        // Already closed.
+      }
+      this.peer = null;
+    }
+  }
+
+  private fail(epoch: number, code: string, message: string): Error {
+    if (epoch !== this.epoch) {
+      return new Error(message);
+    }
+    if (this.hostSession) {
+      this.hostSession = false;
+      try {
+        this.signaling?.stopRtc();
+      } catch {
+        // Control lane may already be closed.
+      }
+    }
+    this.cleanupPeer();
+    this.setPhase("failed", message);
+    this.callbacks.onFailure?.(code, message);
+    return new Error(message);
+  }
+
+  /** Stop the session and tell the host to release the media session. */
+  stop(notifyHost = true): void {
+    const hadSession =
+      this.hostSession ||
+      this.peer !== null ||
+      this.phase === "starting" ||
+      this.phase === "connecting" ||
+      this.phase === "playing";
+    this.hostSession = false;
+    this.epoch += 1;
+    this.cleanupPeer();
+    this.wantVideo = false;
+    this.wantAudio = false;
+    if (notifyHost && hadSession) {
+      try {
+        this.signaling?.stopRtc();
+      } catch {
+        // Control lane may already be closed.
+      }
+    }
+    this.signaling = null;
+    if (hadSession || this.phase !== "idle") this.setPhase("closed");
+  }
+
+  /** The PC pushed `rtc_stop` (sharing stopped, revoked, superseded). */
+  handleHostStop(reason: string): void {
+    if (this.phase === "idle" || this.phase === "closed") return;
+    this.hostSession = false;
+    this.epoch += 1;
+    this.cleanupPeer();
+    this.wantVideo = false;
+    this.wantAudio = false;
+    this.signaling = null;
+    this.setPhase("closed", reason);
+    this.callbacks.onStopped?.(reason);
+  }
+
+  /** Detach after the control lane dropped without sending rtc_stop. */
+  abort(): void {
+    if (this.phase === "idle" && !this.peer) return;
+    this.hostSession = false;
+    this.epoch += 1;
+    this.cleanupPeer();
+    this.wantVideo = false;
+    this.wantAudio = false;
+    this.signaling = null;
+    this.setPhase("closed");
+  }
+}
+
+async function waitForIceGathering(peer: RtcPeerLike, timeoutMs: number): Promise<string> {
+  let sdp = peer.localDescription?.sdp ?? "";
+  if (peer.iceGatheringState === "complete") return sdp;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    const previous = peer.onicegatheringstatechange;
+    peer.onicegatheringstatechange = () => {
+      previous?.();
+      if (peer.iceGatheringState === "complete") finish();
+    };
+    if (peer.iceGatheringState === "complete") finish();
+  });
+  sdp = peer.localDescription?.sdp ?? sdp;
+  return sdp;
+}

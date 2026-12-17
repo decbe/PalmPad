@@ -41,6 +41,8 @@ const POINTER_PRESETS = {
 
 const $ = (id) => document.getElementById(id);
 
+let pairingAddresses = [];
+let pairingIndex = 0;
 let pairingUrl = "";
 let devices = [];
 let apps = { selected: [], discovered: [] };
@@ -127,10 +129,7 @@ function updateTtlDisplay() {
 async function refreshPairing() {
   try {
     const info = await invoke("pairing_info");
-    pairingUrl = info.url;
-    $("qr").innerHTML = info.qr_svg || "二维码生成失败";
-    $("pair-url").textContent = info.url;
-    renderPairingUrls(info.addresses);
+    renderPairingAddresses(info.addresses, info.url, info.qr_svg);
     $("bind").textContent = info.bind;
     $("paths").textContent = `下载：${info.downloads} ｜ 共享：${info.share} ｜ 审计：${info.audit}`;
     const inputText = `${info.input || "未知"}${info.input_detail ? `（${info.input_detail}）` : ""}`;
@@ -161,39 +160,49 @@ async function refreshDiscovery() {
   }
 }
 
-function renderPairingUrls(addresses) {
-  const host = $("pair-urls");
-  host.innerHTML = "";
-  const list = Array.isArray(addresses) ? addresses : [];
-  if (list.length <= 1) {
-    host.hidden = true;
+function renderPairingAddresses(addresses, fallbackUrl, fallbackQr) {
+  const previousHost = pairingAddresses[pairingIndex]?.host;
+  const list = (Array.isArray(addresses) ? addresses : []).filter(
+    (address) => address && typeof address.url === "string" && address.url,
+  );
+  if (!list.length && fallbackUrl) {
+    list.push({ host: "", port: "", url: fallbackUrl, qr_svg: fallbackQr || "" });
+  }
+  pairingAddresses = list;
+  const preserved = previousHost ? list.findIndex((address) => address.host === previousHost) : -1;
+  pairingIndex = preserved >= 0 ? preserved : 0;
+
+  const wrap = $("pair-address-wrap");
+  const select = $("pair-address");
+  select.innerHTML = "";
+  if (list.length > 1) {
+    for (const [index, address] of list.entries()) {
+      const option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = address.port
+        ? `${address.host}:${address.port}`
+        : address.host || address.url;
+      select.append(option);
+    }
+    wrap.hidden = false;
+  } else {
+    wrap.hidden = true;
+  }
+  applyPairingAddress(pairingIndex);
+}
+
+function applyPairingAddress(index) {
+  if (!pairingAddresses.length) {
+    pairingUrl = "";
+    $("qr").textContent = "二维码生成失败";
     return;
   }
-  host.hidden = false;
-  const label = document.createElement("p");
-  label.className = "muted";
-  label.textContent = "检测到多个网卡地址（点击任意一条即可复制）：";
-  host.append(label);
-  for (const url of list) {
-    const line = document.createElement("button");
-    line.type = "button";
-    line.className = "pair-url";
-    line.textContent = url;
-    line.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(url);
-        line.classList.add("copied");
-        const prev = line.textContent;
-        line.textContent = `已复制 · ${prev}`;
-        setTimeout(() => {
-          line.classList.remove("copied");
-          line.textContent = prev;
-        }, 1200);
-      } catch {
-        // Ignore clipboard failure.
-      }
-    });
-    host.append(line);
+  pairingIndex = Math.max(0, Math.min(index, pairingAddresses.length - 1));
+  const address = pairingAddresses[pairingIndex];
+  pairingUrl = address.url;
+  $("qr").innerHTML = address.qr_svg || "二维码生成失败";
+  if (pairingAddresses.length > 1) {
+    $("pair-address").value = String(pairingIndex);
   }
 }
 
@@ -913,19 +922,9 @@ try {
   applyTheme("auto");
 }
 
-$("copy-main-url").addEventListener("click", async () => {
-  if (!pairingUrl) return;
-  try {
-    await navigator.clipboard.writeText(pairingUrl);
-    $("copy-main-url").textContent = "已复制 ✓";
-    setTimeout(() => {
-      $("copy-main-url").textContent = "复制";
-    }, 1200);
-  } catch {
-    // Clipboard unavailable.
-  }
+$("pair-address").addEventListener("change", (event) => {
+  applyPairingAddress(Number(event.target.value));
 });
-
 $("refresh-pairing").addEventListener("click", refreshPairing);
 $("refresh-devices").addEventListener("click", refreshDevices);
 $("device-filter").addEventListener("input", renderDevices);

@@ -1,9 +1,12 @@
-# PalmPad Wire Protocol v4
+# PalmPad Wire Protocol v6
 
 Status: implemented. v2 removed the ASR, window-preview, clipboard-control and
 panel messages, and added app switching. v4 drops the audio source choice:
-`audio_start` always streams the PC's system audio, never its microphone. The
-Rust server, the PWA and the native host share this document.
+`audio_start` always streams the PC's system audio, never its microphone. v6
+adds the WebRTC media plane (`rtc_*` signaling, `video` scope, H.264 screen
+video and Opus audio over the same peer connection) while keeping the v4
+WebSocket audio lane as the fallback. The Rust server, the PWA and the native
+host share this document.
 
 This document is the single alignment source for the Rust server, the native
 mobile host, and the PWA. The TypeScript types are generated from the Rust
@@ -32,7 +35,8 @@ mobile host, and the PWA. The TypeScript types are generated from the Rust
 | Lane | URL | Framing | Delivery |
 |---|---|---|---|
 | control | `ws://host:port/ws/control` (or `wss`) | MessagePack maps + fast binary frames | reliable, ordered |
-| media | `ws://host:port/ws/media?ticket=...` | media header + payload | audio may drop late frames |
+| media (legacy audio fallback) | `ws://host:port/ws/media?ticket=...` | media header + payload | audio may drop late frames |
+| rtc | UDP (ephemeral host port, browser→host) | DTLS-SRTP / RTP / RTCP | unreliable datagrams; loss/Drop tolerated |
 
 File messages (`file_*`) travel on the control lane. A separate bulk lane is
 not routed; the `bulk` key label is reserved for a future split.
@@ -42,11 +46,14 @@ not routed; the `bulk` key label is reserved for a future split.
 - The control lane authenticates with the Noise handshake (plus an optional
   one-time token for first pairing); the media lane opens with a short-lived
   ticket issued on the control lane.
-- Lane keys: HKDF-SHA256 over the Noise handshake hash with labels
+- Lane keys are derived from the Noise handshake hash with labels
   `b"control"` and `b"media"` (`b"bulk"` reserved), each suffixed `/i2r` or
   `/r2i` for the frame direction.
 - Every lane frame is AEAD-protected; a frame from one lane or direction cannot
   be opened by another.
+- RTC signaling (`rtc_offer` / `rtc_answer` / `rtc_error` / `rtc_stop`) rides
+  on the control lane, so it inherits Noise encryption and authentication. RTC
+  media itself is DTLS-SRTP over UDP with host-only ICE candidates.
 
 ### Reconnect
 
@@ -155,16 +162,30 @@ backend cannot reach the current desktop session (Wayland without
 `/dev/uinput`); the phone displays it as a warning but still allows input.
 Scope edits on the PC take effect on the next frame, without a reconnect.
 
-The phone then subscribes to the read-only HUD facts with
-`config {key: "telemetry", value: "on"}`. The PC answers with three configs:
-`input {backend, detail?}`, `audio` (capture backend name, when configured) and
-`hud {mode: "off"|"watermark"|"strip", opacity: 0.1–0.6}`. `watermark` (the
-default) draws the field panel in the touchpad's top-right corner; `strip` is
-the top bar with the full `PALMPAD_*` line; `off` hides both, and `opacity` is
-the text transparency. The same keys are pushed
-again when the PC user changes them. A `config {key: "pointer"}` carries
+The phone resolves the RTC capability before announcing `connected` with
+`config {key: "rtc", value: "status"}`; the PC answers with the `rtc` config
+object described below. The phone then subscribes to the read-only HUD facts
+with `config {key: "telemetry", value: "on"}`. The PC answers with configs:
+`input {backend, detail?}`, `audio` (capture backend name, when configured),
+`hud {mode: "off"|"watermark"|"strip", opacity: 0.1–0.6}`,
+`magnifier {size: "small"|"medium"|"large"}`, `rtc` and `pointer`. `watermark`
+(the default) draws the field panel in the touchpad's top-right corner; `strip`
+is the top bar with the full `PALMPAD_*` line; `off` hides both, and `opacity`
+is the text transparency. The same keys are pushed again when the PC user
+changes them. A `config {key: "pointer"}` carries
 `{sensitivity, acceleration, inertia, gestures}` so the phone can apply the
-touchpad feel without a settings screen of its own.
+touchpad feel without a settings screen of its own. `magnifier` selects the
+phone screen-viewer PiP base size (default `medium`); the phone may locally
+resize the rectangular PiP on top of that preset.
+
+While an RTC video session is active, the host may push
+`config {key: "cursor", value: {available, x, y, visible}}`. `x` and `y` are
+the PC pointer hotspot normalized to the captured video (`0..1`), and
+`visible` is false when the pointer leaves the shared monitor or the cursor is
+hidden. The initial message carries `available: false` when the capture backend
+cannot expose cursor metadata; the phone then disables the pointer-following
+magnifier mode. Cursor positions are sent at most once per video frame and only
+when they change.
 
 ### Apps
 
@@ -223,9 +244,12 @@ not extracted there yet). `status` is `launched` or a readable failure.
   deletes the `.part` file and returns `failed`. Names are reduced to their
   final path component, sanitised, and made unique before the atomic rename.
 
-### Audio
+### Audio (legacy WebSocket fallback)
 
-The PC → phone stream uses a one-time ticket:
+RTC audio is the preferred path when both sides support v6; the ticket lane
+below remains fully supported and is the automatic fallback when RTC signaling,
+ICE, or the host audio capture fails. The PC → phone stream uses a one-time
+ticket:
 
 | type | direction | fields |
 |---|---|---|
@@ -254,6 +278,81 @@ If audio cannot start, `audio_start` answers with one of:
 - `audio_not_ready`: the control session is not current (usually a reconnect
   race); the phone may retry after reconnecting;
 - `permission`: the device lacks the `audio` scope.
+
+### WebRTC media plane (v6)
+
+The RTC media plane carries screen video and PC system audio in one
+`RTCPeerConnection`; the legacy `/ws/media` audio lane stays as a fallback.
+
+| type | direction | fields |
+|---|---|---|
+| `rtc_offer` | phone → PC | `request_id?`, `sdp`, `options? {max_fps?, max_width?, max_height?, max_bitrate_kbps?}` |
+| `rtc_answer` | PC → phone | `request_id?`, `sdp` |
+| `rtc_error` | PC → phone | `request_id?`, `code`, `message` |
+| `rtc_stop` | both | `request_id?`, `reason?` |
+
+- **Offer validation.** The SDP is capped at 32 KiB (a 32 KiB limit protects
+  the control lane from junk). Only `video` and `audio` m-lines are accepted;
+  the phone offers them `recvonly` (or `inactive`), the PC answers
+  `sendonly`/`inactive`. Any `application`/SCTP m-line (DataChannel) is
+  rejected. Video uses H.264 Constrained Baseline with packetization-mode 1;
+  the profile-level-id follows the host capture cap: `42c01f` for ≤720p,
+  `42c028` for 1080p, and `42c032` for 2K/1440p. The host defaults to the
+  monitor's native resolution capped at 2560×1440 @ 30 fps, so a 1080p screen
+  stays 1080p and a 2K screen stays 2K (never upscaled). Audio uses Opus
+  48 kHz mono. No STUN/TURN servers are configured: the PC answers with a
+  single host IPv4 UDP candidate and runs ICE-lite; the browser gathers its
+  own host candidate too.
+- **Authorization.** A video m-line needs the `video` scope. Opening the phone's
+  screen viewer while sharing is off is the passive share request: the host
+  starts the capture backend (on Linux this opens the system ScreenCast picker),
+  answers the offer, and begins sending frames once the PC user approves. A
+  cancelled or failed prompt ends the session with `capture_denied`. An audio
+  m-line needs the `audio` scope and a configured audio capture backend
+  (`audio_unavailable` otherwise). Audio-only sessions work without screen
+  sharing being on. `rtc_offer` requires the current control session
+  (`not_ready` otherwise). Permission denials, share prompts, starts and stops
+  are audited (`rtc_denied`, `rtc_share_requested`, `rtc_start`, `rtc_stop`,
+  `rtc_stop_request`).
+- **Lease and lifecycle.** A device has one active RTC session; a new offer
+  replaces the old one (`reason: "replaced"`). Closing/replacing the control
+  session, revoking the device, removing the required scope, or stopping
+  screen sharing (video sessions only) cancels the session and pushes
+  `rtc_stop {reason}` to the phone. A session cancels on client `rtc_stop`
+  without a server push. The host binds a concrete host IPv4 address
+  (`state.host`, then `PALMPAD_RTC_BIND`, then a route lookup) on an ephemeral
+  UDP port; the same address is advertised as the host candidate.
+- **Media.** The PC encodes H.264 (OpenH264 software, Annex-B access units,
+  SPS/PPS prepended to IDR) and Opus 20 ms frames (`audio` feature). The
+  default capture cap is 2560×1440 @ 30 fps with a 10 000 kbps initial
+  bitrate; the actual resolution is the monitor's native size up to that cap
+  (no upscaling). RTCP PLI/FIR requests trigger an IDR; TWCC/REMB estimates
+  adapt the video encoder bitrate within the offer's cap (clamped
+  300–12000 kbps). On Linux capture uses xdg-desktop-portal ScreenCast +
+  PipeWire (monitor source, restore token under the data dir) for video and the
+  existing `pw-record`/`parec` sink monitor for audio.
+- **Transport preference.** The PWA opens the RTC session first for audio when
+  `rtc.audio` is true; if negotiation, ICE, timeout, or the host rejects it,
+  the controller falls back automatically to the legacy `audio_start` ticket +
+  `/ws/media` lane for that control session and does not retry RTC audio on the
+  same connection. Video always uses RTC; a failed video toggle leaves touch,
+  text and audio working.
+- **`config {key: "rtc"}` status object.** Fields: `available` (video backend
+  usable), `video` (video capability), `audio` (audio backend + feature
+  configured), `codecs` (`["h264","opus"]`), `sharing` (desktop share switch),
+  `capturing` (frames flowing), `active` (any RTC session), `video_active`
+  (a video RTC session), `viewers` (session count), `viewer` (device name),
+  `width`, `height`, `max_width`, `max_height`, `fps`, `bitrate_kbps`,
+  `detail`, `cursor`, `connected`,
+  `frames_sent`, `bytes_sent`. `cursor` reports whether the capture backend can
+  expose pointer positions for the pointer-following magnifier. The PC pushes
+  this object when sharing state, session state, or cap changes.
+- **Errors.** `bad_offer` (invalid/oversized/forbidden SDP or codec),
+  `permission` (missing scope), `capture_denied` (the share prompt was
+  cancelled/failed or sharing stayed off), `rtc_unavailable` (no video
+  backend/UDP bind), `audio_unavailable` (no audio capture/encoder),
+  `not_ready` (stale control session). The phone treats all of them as a
+  media-path failure and falls back to legacy WS audio for audio.
 
 ---
 
@@ -308,7 +407,7 @@ handshake still proves the server's static key.
 | key | value |
 |---|---|
 | `v` | advert schema, `1` |
-| `proto` | `PROTOCOL_VERSION` (`5`) |
+| `proto` | `PROTOCOL_VERSION` (`6`) |
 | `fp` | 16 uppercase hex chars: first 8 bytes of SHA-256(server static key) |
 | `pk` | base64url (unpadded) 32-byte X25519 static public key |
 | `name` | display name (`PALMPAD_NAME`, default hostname) |
@@ -326,7 +425,7 @@ handshake still proves the server's static key.
 
 ```json
 {"v":"1","service":"palmpad","name":"Desk","fp":"0123456789ABCDEF",
- "pk":"<base64url>","port":12007,"protocol":4}
+ "pk":"<base64url>","port":12007,"protocol":6}
 ```
 
 The responder ignores non-matching datagrams, rate-limits one reply per source
@@ -338,7 +437,7 @@ the real TCP port, so a 12000–12099 fallback is invisible to the phone.
 `GET /health` is unauthenticated and returns the identity discovery matches on:
 
 ```json
-{"status":"ok","protocol":4,"service":"palmpad","name":"Desk",
+{"status":"ok","protocol":6,"service":"palmpad","name":"Desk",
  "fp":"0123456789ABCDEF","pk":"<base64url>","port":12000,
  "input":"linux-uinput","input_detail":null}
 ```
@@ -385,6 +484,11 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `unsupported` | platform/engine unavailable | fall back to the documented alternative |
 | `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
 | `audio_not_ready` | control session was replaced (reconnect race) | keep the intent and retry after reconnect |
+| `bad_offer` | invalid/oversized/unsupported RTC SDP | fall back to legacy audio; close/share UI shows error |
+| `capture_denied` | the share prompt was cancelled/failed or sharing stayed off | show the reason; let the user retry from the phone |
+| `rtc_unavailable` | RTC video backend/UDP bind unavailable | hide/disable video; keep audio fallback |
+| `not_ready` | RTC offer arrived for a stale control session | reconnect the phone |
+| `rtc_failed` | ICE/media connection failed or timed out (client-side) | fall back to WS audio; let the user retry video |
 | `superseded` | another control session took over | stop auto-reconnecting; reconnect only on user action |
 | `ratelimit` | too many pairing attempts | back off |
 
@@ -392,7 +496,7 @@ used for the QR URI, mDNS SRV and beacon reply.
 
 ## 8. Versioning
 
-- `hello.protocol` carries `PROTOCOL_VERSION` (currently 5).
+- `hello.protocol` carries `PROTOCOL_VERSION` (currently 6).
 - A mismatch is rejected with `error(code:"unsupported")` before any feature
   negotiation. The PWA and the native shell are bundled with the same version
   as the server they connect to, so this only matters for stale pages.

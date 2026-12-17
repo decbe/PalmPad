@@ -155,6 +155,8 @@ pub struct ShellView {
     /// Phone HUD preview state mirror.
     pub hud_mode: palmpad_server::HudMode,
     pub hud_opacity_value: f32,
+    /// Phone screen magnifier size (small/medium/large).
+    pub magnifier_size: palmpad_server::MagnifierSize,
     /// Apps page cache: discovered entries + current selection.
     pub apps: Option<AppPageState>,
     /// Audit page: pending "clear history" confirmation.
@@ -195,6 +197,25 @@ pub fn store_pointer(
                 "acceleration": settings.pointer.acceleration,
                 "inertia": settings.pointer.inertia,
                 "gestures": settings.pointer.gestures,
+            }),
+        }));
+    Ok(())
+}
+
+/// Persist the phone magnifier size and push it to every live phone.
+pub fn store_magnifier_size(
+    shell: &crate::runtime::Shell,
+    size: palmpad_server::MagnifierSize,
+) -> Result<(), String> {
+    let mut settings = shell.settings();
+    settings.magnifier.size = size;
+    let settings = shell.store_settings(settings)?;
+    shell
+        .app_state
+        .broadcast(palmpad_core::ControlMessage::Config(palmpad_core::Config {
+            key: "magnifier".into(),
+            value: serde_json::json!({
+                "size": settings.magnifier.size,
             }),
         }));
     Ok(())
@@ -262,6 +283,7 @@ impl ShellView {
             saved_until: None,
             hud_mode: settings.hud.mode,
             hud_opacity_value: settings.hud.opacity,
+            magnifier_size: settings.magnifier.size,
             apps: None,
             history_clear_pending: false,
             audit_note: None,
@@ -850,6 +872,28 @@ impl ShellView {
                                 crate::app::control_owner_label(cx)
                                     .unwrap_or_else(|| "控制权：空闲".into()),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("restart-app")
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(10.))
+                            .bg(p.fill)
+                            .text_color(p.ink_2)
+                            .text_size(px(12.))
+                            .hover(|s| s.bg(p.surface_3))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    if let Err(error) = crate::restart::restart() {
+                                        shell.error = Some(error);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("重启应用"),
                     )
                     .child(
                         div()

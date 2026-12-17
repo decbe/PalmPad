@@ -184,6 +184,12 @@ button {
   display: flex;
   flex-direction: column;
   background: var(--surface);
+  /* Video backdrop sizing: responsive gutters, top gap, radius and the
+     fade back into the pad surface. The pad band is measured from the
+     frame bottom; these tokens also drive the CSS fallback. */
+  --video-gutter: clamp(12px, 3vw, 24px);
+  --video-top-gap: clamp(54px, 7vh, 64px);
+  --video-fade: clamp(16px, 3vh, 32px);
   /* `clip` (not `hidden`) so a translated drawer below the fold can never be
      scrolled into view; WebView 83 falls back to `hidden`. */
   overflow: hidden;
@@ -236,7 +242,8 @@ button {
 
 .top-actions {
   height: 40px;
-  padding: 0 3px;
+  padding: 0 4px;
+  gap: 4px;
   border-radius: 999px;
 }
 .top-actions .icon-btn { width: 36px; height: 36px; }
@@ -603,13 +610,52 @@ button {
   z-index: 1;
   background:
     radial-gradient(120% 80% at 28% 0%, var(--pad-glow), transparent 62%),
-    radial-gradient(circle, var(--pad-dot) 1px, transparent 1.25px) 0 0 / 18px 18px,
     var(--pad);
   overflow: hidden;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
+}
+
+/* The dot grid lives in its own layer so the screen viewer can mask it out
+   over the video while the touch surface still covers the whole screen. */
+.pad-grid {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(circle, var(--pad-dot) 1px, transparent 1.25px) 0 0 / 18px 18px;
+}
+
+/* While the screen viewer is open its frame sits above the pad background:
+   keep the band down to the measured frame bottom clear, then fade back to
+   the normal pad surface. The dot grid follows the same band. */
+.pad.video-open {
+  --video-band: var(--video-bottom, calc(env(safe-area-inset-top, 0px) + var(--video-top-gap) + 55vh));
+  background: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent var(--video-band),
+    var(--pad) calc(var(--video-band) + var(--video-fade))
+  );
+}
+.pad.video-open .pad-grid {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent var(--video-band),
+    #000 calc(var(--video-band) + var(--video-fade))
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent var(--video-band),
+    #000 calc(var(--video-band) + var(--video-fade))
+  );
+}
+.pad.video-open .hud-panel {
+  text-shadow: 0 1px 3px var(--surface);
 }
 
 /* 首次连接的 3 秒操作提示，之后不再出现 */
@@ -764,19 +810,22 @@ button {
   color: var(--muted);
 }
 
-/* Touchpad quick keys: the drag latch sits alone at the card's top-left, the
-   backspace/enter pair mirrors it at the top-right. Only the two glass groups
-   take pointer events; the space between them stays live pad. */
+/* Touchpad quick keys: the drag latch and the magnifier toggle share the
+   left capsule, the backspace/enter pair mirrors it at the right. Only the
+   two glass groups take pointer events; the space between them stays live
+   pad. */
 .pad-actions {
   align-self: stretch;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 .composer-shell > .pad-actions { pointer-events: none; }
 .pad-action-group {
   pointer-events: auto;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -802,9 +851,24 @@ button {
   transform: scale(0.92);
   background: var(--fill);
 }
+.pad-action:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
 .pad-action.drag.on {
   background: var(--accent);
   color: var(--accent-ink);
+}
+.pad-action.magnifier.on {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.pad-action-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: var(--line);
 }
 .pad-action svg { display: block; }
 
@@ -1533,6 +1597,7 @@ button {
 /* ---------- Android WebView 83: flex `gap` fallback ---------- */
 
 .no-flex-gap .top-pill > * + * { margin-left: 8px; }
+.no-flex-gap .top-actions > * + * { margin-left: 4px; }
 .no-flex-gap .notice-bar > * + * { margin-left: 10px; }
 .no-flex-gap .composer-shell > * + * { margin-top: 8px; }
 .no-flex-gap .composer-card > * + * { margin-top: 6px; }
@@ -1586,7 +1651,9 @@ button {
   left: 0;
   right: 0;
   bottom: calc(var(--composer-h, 198px) + var(--kb-inset, 0px) + 10px);
-  z-index: 20;
+  /* Ambient layer above the pad grid, below the screen viewer so the
+     computer picture always covers it. */
+  z-index: 1;
   padding: 26px 16px 6px;
   /* Ambient only: the list never takes a touch, so the pad stays whole. */
   pointer-events: none;
@@ -1760,6 +1827,89 @@ button {
   display: flex;
   gap: 10px;
   margin-top: auto;
+}
+
+
+/* WebRTC screen viewer: a bare video layer inside the pad stack, above the
+   ambient history strip and below the HUD/finger feedback. The old glass
+   panel, header and close/mode controls are gone; the pad above it keeps
+   the whole screen touchable. */
+.video-backdrop {
+  position: absolute;
+  z-index: 2;
+  top: calc(env(safe-area-inset-top, 0px) + var(--video-top-gap));
+  left: 0;
+  right: 0;
+  padding-left: max(var(--video-gutter), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--video-gutter), env(safe-area-inset-right, 0px));
+  pointer-events: none;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.video-frame {
+  position: relative;
+  width: min(100%, 720px);
+  margin: 0 auto;
+  max-height: 55vh;
+  max-height: 55dvh;
+  overflow: hidden;
+  background: #000;
+}
+.video-stage {
+  position: absolute;
+  inset: 0;
+  background: #000;
+}
+.video-stage video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  background: #000;
+  pointer-events: none;
+}
+.video-loupe {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  left: 0;
+  display: none;
+  opacity: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  background: #000;
+  box-shadow:
+    0 10px 24px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  transition: opacity 120ms ease;
+  will-change: transform;
+}
+.video-status {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: min(80%, 420px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: center;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .video-loupe { transition: none; }
 }
 
 @keyframes fade-in {

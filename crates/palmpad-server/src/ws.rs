@@ -328,7 +328,7 @@ async fn handle_frame(
             // The first frames plus a periodic sample carry the raw deltas, so
             // "events arrive but nothing moves" can be told apart from "the
             // deltas are all zero".
-            if total <= 10 || total % 200 == 0 {
+            if total <= 10 || total.is_multiple_of(200) {
                 tracing::info!(
                     total,
                     dx = pointer.dx,
@@ -540,6 +540,10 @@ async fn handle_frame(
             })])
         }
         ControlMessage::AudioStop(_) => Ok(Vec::new()),
+        ControlMessage::RtcOffer(offer) => Ok(vec![
+            crate::rtc::handle_offer(state.clone(), device, session_generation, offer).await,
+        ]),
+        ControlMessage::RtcStop(stop) => Ok(vec![crate::rtc::handle_stop(state, device, &stop)]),
         ControlMessage::FileOffer(offer) => {
             if !device.has_scope("files") {
                 return Ok(denied(state, device, "files"));
@@ -750,6 +754,16 @@ async fn handle_frame(
                     }),
                 }));
                 replies.push(ControlMessage::Config(Config {
+                    key: "magnifier".into(),
+                    value: serde_json::json!({
+                        "size": settings.magnifier.size,
+                    }),
+                }));
+                replies.push(ControlMessage::Config(Config {
+                    key: "rtc".into(),
+                    value: state.rtc_config_json(),
+                }));
+                replies.push(ControlMessage::Config(Config {
                     key: "pointer".into(),
                     value: serde_json::json!({
                         "sensitivity": settings.pointer.sensitivity,
@@ -759,6 +773,12 @@ async fn handle_frame(
                     }),
                 }));
                 return Ok(replies);
+            }
+            if config.key == "rtc" {
+                return Ok(vec![ControlMessage::Config(Config {
+                    key: "rtc".into(),
+                    value: state.rtc_config_json(),
+                })]);
             }
             if config.key == "apps" {
                 return Ok(vec![ControlMessage::AppList(AppList {

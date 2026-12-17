@@ -163,6 +163,31 @@ pub const APP_SHORTCUT_MAX: usize = 12;
 pub const HUD_OPACITY_MIN: f32 = 0.1;
 pub const HUD_OPACITY_MAX: f32 = 0.6;
 
+/// Phone-side screen magnifier size. The phone maps these to relative lens
+/// diameters so the same choice works on small and large phone screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MagnifierSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MagnifierSettings {
+    pub size: MagnifierSize,
+}
+
+impl Default for MagnifierSettings {
+    fn default() -> Self {
+        Self {
+            size: MagnifierSize::Medium,
+        }
+    }
+}
+
 /// Touchpad feel, applied on the phone (the pointer deltas are computed there
 /// so the PC only sees whole pixels).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +259,7 @@ pub struct Settings {
     pub quick_actions: Vec<QuickAction>,
     pub hud: HudSettings,
     pub input_hud: InputHudSettings,
+    pub magnifier: MagnifierSettings,
     pub pointer: PointerSettings,
     /// Selected app ids (desktop-file ids). Display names live on the PC.
     pub apps: Vec<String>,
@@ -255,6 +281,7 @@ impl Default for Settings {
             quick_actions: default_quick_actions(),
             hud: HudSettings::default(),
             input_hud: InputHudSettings::default(),
+            magnifier: MagnifierSettings::default(),
             pointer: PointerSettings::default(),
             apps: Vec::new(),
             extra: Map::new(),
@@ -417,6 +444,7 @@ mod tests {
         assert!(settings.input_hud.enabled);
         assert_eq!(settings.input_hud.position, None);
         assert!(!settings.input_hud.locked);
+        assert_eq!(settings.magnifier.size, MagnifierSize::Medium);
         assert!((settings.pointer.sensitivity - 1.6).abs() < f32::EPSILON);
         assert!(settings.pointer.gestures);
     }
@@ -457,6 +485,18 @@ mod tests {
         assert_eq!(pointer.acceleration, 0.0);
         assert!((pointer.inertia - 1.5).abs() < f32::EPSILON);
         assert!(!pointer.gestures);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn magnifier_size_defaults_to_medium_and_round_trips() {
+        let path = temp_path("magnifier");
+        std::fs::write(&path, r#"{"magnifier":{"size":"large"}}"#).unwrap();
+        assert_eq!(Settings::load(&path).magnifier.size, MagnifierSize::Large);
+        std::fs::write(&path, r#"{"magnifier":{"size":"small"}}"#).unwrap();
+        assert_eq!(Settings::load(&path).magnifier.size, MagnifierSize::Small);
+        std::fs::write(&path, r#"{"magnifier":{"size":"bogus"}}"#).unwrap();
+        assert_eq!(Settings::load(&path).magnifier.size, MagnifierSize::Medium);
         let _ = std::fs::remove_file(&path);
     }
 

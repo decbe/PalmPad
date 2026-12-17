@@ -21,4 +21,4 @@ pub use protocol::*;
 /// 5: live text (`text_bind`/`text_target`/`text_sync`/fields scope) was
 /// removed wholesale, along with `live_id`/`force`/`composing`/`seq` fields on
 /// the text messages.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;

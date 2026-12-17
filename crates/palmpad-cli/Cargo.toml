@@ -19,3 +19,9 @@ axum.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 qrcode = { version = "0.14", default-features = false }
+
+[features]
+# Optional media capabilities for headless/CLI runs. The desktop shell always
+# enables these through palmpad-desktop.
+audio = ["palmpad-server/audio"]
+video = ["palmpad-server/video", "palmpad-media/video"]

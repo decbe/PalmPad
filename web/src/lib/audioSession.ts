@@ -63,8 +63,23 @@ export interface GestureTarget {
   ): void;
 }
 
+/** Optional WebRTC audio path; the legacy WebSocket lane stays as fallback. */
+export interface AudioRtcBridge {
+  /** True when the host advertises RTC audio and the browser supports it. */
+  available(): boolean;
+  /** Ask the shared RTC session to carry audio; resolves once negotiated. */
+  start(): Promise<void>;
+  /** Remove audio from the shared RTC session. */
+  stop(): void;
+  /** Whether the RTC audio track is connected and flowing. */
+  connected(): boolean;
+}
+
+export type AudioTransport = "rtc" | "ws";
+
 export interface AudioControllerOptions {
   createStream?: (options: AudioStreamOptions) => AudioStreamLike;
+  rtc?: AudioRtcBridge;
   createContext?: () => AudioContext;
   storage?: StorageLike;
   isVisible?: () => boolean;
@@ -74,6 +89,7 @@ export interface AudioControllerOptions {
   /** Whether an event belongs to the topbar audio toggle (ignored there). */
   isAudioControlEvent?: (event: Event) => boolean;
   onState?: (status: AudioStatus) => void;
+  onTransport?: (transport: AudioTransport | null) => void;
   onError?: (message: string, automatic: boolean) => void;
 }
 
@@ -95,6 +111,13 @@ export class AudioController {
   private blocked = false;
   private gestureArmed = false;
   private disposed = false;
+  private rtcActive = false;
+  private rtcPending = false;
+  private rtcFallback = new WeakSet<AudioClient>();
+  private rtcSource: MediaStreamAudioSourceNode | null = null;
+  private rtcAudioEl: HTMLAudioElement | null = null;
+  private pendingRtcStream: MediaStream | null = null;
+  private transport: AudioTransport | null = null;
   private readonly options: AudioControllerOptions;
 
   constructor(options: AudioControllerOptions = {}) {
@@ -107,6 +130,15 @@ export class AudioController {
 
   get wanted(): boolean {
     return this.intent;
+  }
+
+  /** Which transport is carrying audio right now, if any. */
+  get currentTransport(): AudioTransport | null {
+    return this.transport;
+  }
+
+  get usingRtc(): boolean {
+    return this.rtcActive;
   }
 
   get frameCount(): number {
@@ -215,6 +247,10 @@ export class AudioController {
   /** Visible again: restart a dead/stale stream without any prompt. */
   onVisible(): void {
     if (this.disposed || !this.intent) return;
+    if (this.rtcActive) {
+      if (this.options.rtc?.connected()) return;
+      this.stopStream();
+    }
     const context = this.context;
     const stream = this.stream;
     if (stream && context && (context.state as string) === "running") {
@@ -322,6 +358,38 @@ export class AudioController {
       const hash = client.handshakeHash();
       if (!hash) return;
       this.setStatus("starting");
+      const rtc = this.options.rtc;
+      if (rtc && !this.rtcFallback.has(client) && rtc.available()) {
+        this.rtcPending = true;
+        try {
+          await rtc.start();
+          if (!this.isCurrent(epoch, client)) return;
+          this.rtcActive = true;
+          this.setTransport("rtc");
+          this.setStatus(rtc.connected() ? "playing" : "starting");
+          if (this.pendingRtcStream) this.playRtcStream(this.pendingRtcStream);
+          return;
+        } catch (error) {
+          if (!this.isCurrent(epoch, client)) return;
+          this.rtcFallback.add(client);
+          this.rtcActive = false;
+          this.pendingRtcStream = null;
+          this.stopRtcPlayback();
+          this.setTransport(null);
+          try {
+            rtc.stop();
+          } catch {
+            // Control lane may be closing.
+          }
+          this.options.onError?.(
+            error instanceof Error ? error.message : String(error),
+            true,
+          );
+          // Fall through to the existing WebSocket audio lane.
+        } finally {
+          this.rtcPending = false;
+        }
+      }
       const ticket = await client.requestAudio(48_000);
       if (!this.isCurrent(epoch, client)) return;
 
@@ -349,6 +417,7 @@ export class AudioController {
         stream.stop();
         return;
       }
+      this.setTransport("ws");
       this.setStatus("playing");
     } catch (error) {
       if (!this.isCurrent(epoch, client)) return;
@@ -366,6 +435,51 @@ export class AudioController {
           void this.begin();
         }
       }
+    }
+  }
+
+  /** Called by the shared RTC controller when the remote audio track arrives. */
+  attachRtcTrack(stream: MediaStream): void {
+    if (this.disposed || !this.intent) return;
+    this.pendingRtcStream = stream;
+    if (!this.rtcActive) return;
+    this.playRtcStream(stream);
+  }
+
+  /** Called when the shared RTC connection reaches connected/playing. */
+  onRtcConnected(): void {
+    if (this.disposed || !this.intent || !this.rtcActive) return;
+    if (this.status === "starting") this.setStatus("playing");
+  }
+
+  /**
+   * The RTC audio path failed after it was selected (ICE failure, host stop,
+   * timeout). Keep the intent and fall back to the legacy WebSocket lane.
+   */
+  onRtcFailure(message: string): void {
+    if (!this.rtcActive && !this.rtcPending) return;
+    const wasPending = this.rtcPending;
+    this.rtcPending = false;
+    const client = this.client;
+    this.rtcActive = false;
+    this.pendingRtcStream = null;
+    this.stopRtcPlayback();
+    this.setTransport(null);
+    if (client) this.rtcFallback.add(client);
+    // Invalidate an in-flight begin() that is still awaiting rtc.start(); its
+    // finally block will see `restartRequested` and use the WS fallback.
+    if (wasPending) this.epoch += 1;
+    try {
+      this.options.rtc?.stop();
+    } catch {
+      // Control lane may already be gone.
+    }
+    if (this.disposed) return;
+    if (this.intent && this.client) {
+      this.options.onError?.(message, true);
+      void this.begin();
+    } else {
+      this.setStatus(this.intent ? "waiting" : "off");
     }
   }
 
@@ -433,6 +547,110 @@ export class AudioController {
         // Already closed.
       }
     }
+    this.rtcActive = false;
+    this.pendingRtcStream = null;
+    this.stopRtcPlayback();
+    this.setTransport(null);
+    try {
+      // Also cancels an RTC start still in flight; the bridge ignores a stop
+      // when audio was never desired.
+      this.options.rtc?.stop();
+    } catch {
+      // Control lane may already be gone.
+    }
+  }
+
+  private playRtcStream(stream: MediaStream): void {
+    this.stopRtcPlayback();
+    const context = this.context;
+    if (!context) {
+      this.markBlocked();
+      return;
+    }
+    try {
+      if (typeof context.createMediaStreamSource !== "function") {
+        throw new Error("AudioContext cannot play a media stream");
+      }
+      // Chromium does not feed a remote WebRTC audio track into WebAudio
+      // until something plays the MediaStream as a media resource. Prime the
+      // receiver with a muted, hidden audio element; the audible path stays
+      // the AudioContext source below so autoplay and gesture handling are
+      // unchanged.
+      this.primeRtcAudioElement(stream);
+      const source = context.createMediaStreamSource(stream);
+      source.connect(context.destination);
+      this.rtcSource = source;
+      this.pendingRtcStream = null;
+      if ((context.state as string) === "running") {
+        this.setStatus("playing");
+      } else {
+        this.setStatus("starting");
+        try {
+          void context.resume().catch(() => {
+            // Autoplay policy; the gesture handler will retry.
+          });
+        } catch {
+          // Older engines.
+        }
+      }
+    } catch (error) {
+      this.onRtcFailure(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private primeRtcAudioElement(stream: MediaStream): void {
+    if (typeof Audio === "undefined") return;
+    try {
+      const el = new Audio();
+      el.muted = true;
+      el.autoplay = true;
+      el.style.display = "none";
+      el.srcObject = stream;
+      try {
+        document.body?.appendChild(el);
+      } catch {
+        // Detached playback is enough in most engines.
+      }
+      this.rtcAudioEl = el;
+      const started = el.play();
+      if (started && typeof started.catch === "function") {
+        void started.catch(() => {
+          // Muted autoplay should be allowed; WebAudio still gets the track
+          // once a gesture unlocks the context.
+        });
+      }
+    } catch {
+      // Best-effort priming; WebAudio remains the playback path.
+    }
+  }
+
+  private stopRtcPlayback(): void {
+    const source = this.rtcSource;
+    this.rtcSource = null;
+    if (source) {
+      try {
+        source.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
+    const el = this.rtcAudioEl;
+    this.rtcAudioEl = null;
+    if (el) {
+      try {
+        el.pause();
+        el.srcObject = null;
+        el.remove();
+      } catch {
+        // Already detached.
+      }
+    }
+  }
+
+  private setTransport(transport: AudioTransport | null): void {
+    if (this.transport === transport) return;
+    this.transport = transport;
+    this.options.onTransport?.(transport);
   }
 
   private ensureContext(): AudioContext | null {

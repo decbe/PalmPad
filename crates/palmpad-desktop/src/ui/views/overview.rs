@@ -4,6 +4,7 @@
 use gpui::prelude::*;
 use gpui::{div, px, Context, Window};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
@@ -335,6 +336,7 @@ fn overview_side(
                 ))
                 .child(stat_tile(discovery, "局域网发现", p)),
         )
+        .child(screen_share_card(p, cx))
         .child(
             card(p)
                 .v_flex()
@@ -356,6 +358,120 @@ fn overview_side(
                     p,
                 )),
         )
+        .into_any_element()
+}
+
+fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyElement {
+    let (status, rtc) = {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        let state = &desktop.shell.app_state;
+        (state.video_status(), state.rtc_config_json())
+    };
+    let available = status.available;
+    let enabled = status.enabled;
+    let capturing = status.capturing;
+    let active = rtc["video_active"]
+        .as_bool()
+        .unwrap_or_else(|| rtc["active"].as_bool().unwrap_or(false));
+    let viewer = rtc["viewer"].as_str().map(str::to_owned);
+    let detail = status.detail.clone();
+
+    let headline = if !available {
+        "本机不可用".to_string()
+    } else if !enabled {
+        "已关闭".to_string()
+    } else if !capturing {
+        detail.unwrap_or_else(|| "等待选择要共享的屏幕…".to_string())
+    } else {
+        format!(
+            "共享中 · {}×{} @ {}fps · {} kbps",
+            status.width, status.height, status.fps, status.bitrate_kbps
+        )
+    };
+    let subline = if !available {
+        "需要 Linux xdg-desktop-portal ScreenCast + PipeWire，且以 video 特性构建".to_string()
+    } else if active {
+        match viewer {
+            Some(name) => format!("有设备正在观看：{name}"),
+            None => "有设备正在观看".to_string(),
+        }
+    } else if enabled && capturing {
+        "等待手机端「查看屏幕」连接".to_string()
+    } else if enabled {
+        "请在系统弹出的对话框中选择要共享的屏幕".to_string()
+    } else {
+        "手机点「查看屏幕」会弹出系统共享授权；也可在此手动开启".to_string()
+    };
+
+    let button = if available {
+        Button::new("toggle-screen-share")
+            .label(if enabled {
+                "停止屏幕共享"
+            } else {
+                "开启屏幕共享"
+            })
+            .on_click(cx.listener(|_shell, _, _, cx| {
+                let (state, backend) = {
+                    let desktop = cx.global::<crate::app::DesktopApp>();
+                    let state = desktop.shell.app_state.clone();
+                    let backend = state.video_backend();
+                    (state, backend)
+                };
+                if let Some(backend) = backend {
+                    let next = !backend.status().enabled;
+                    backend.set_enabled(next);
+                    palmpad_server::rtc::on_sharing_changed(&state, next);
+                    cx.notify();
+                }
+            }))
+    } else {
+        Button::new("toggle-screen-share")
+            .label("不可用")
+            .disabled(true)
+    };
+
+    card(p)
+        .v_flex()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(card_title("屏幕共享", p))
+                .child(pill(
+                    if active {
+                        "观看中"
+                    } else if capturing {
+                        "共享中"
+                    } else if enabled {
+                        "准备中"
+                    } else {
+                        "关闭"
+                    },
+                    if active || capturing {
+                        p.accent_soft
+                    } else {
+                        p.fill
+                    },
+                    if active || capturing {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.ink)
+                .child(headline),
+        )
+        .child(div().text_size(px(12.)).text_color(p.muted).child(subline))
+        .child(div().flex().flex_row().justify_end().child(button))
         .into_any_element()
 }
 

@@ -2,7 +2,9 @@
 
 Status: the contracts from M0 are now partly implemented. Linux X11 input,
 clipboard and audio capture are wired; window capture was removed in protocol
-v2. Windows (`SendInput`
+v2. Protocol v6 adds WebRTC screen video (Linux GNOME Wayland portal + PipeWire
++ software H.264) and makes RTC Opus audio the default with the v4 WebSocket
+audio lane as fallback. Windows (`SendInput`
 + Win32 clipboard) and macOS (`CGEvent` + `arboard`) are implemented and
 type-check clean but have not been run on those systems. The table keeps the
 honest distinction between "implemented and exercised" and "implemented, needs
@@ -22,7 +24,8 @@ hardware".
 | Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context |
 | Clipboard image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ |
 | Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames |
-| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | plays frames |
+| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | RTC Opus (legacy WS fallback) |
+| Screen video (RTC) | ❌ not wired | ❌ not wired | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 |
 | Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a |
 | Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` |
 | HUD click-through | ✅ | ✅ | ⚠️ | ⚠️ | n/a | n/a | n/a |
@@ -94,8 +97,17 @@ supported.
   permission, typically a udev rule).
 - Focus detection is intentionally restricted; direct typing cannot reliably
   verify the target. Fall back to paste mode.
-- Window capture requires the desktop portal (PipeWire). Automatic "current
-  window" capture may show a picker or be unavailable; the UI must say so.
+- Screen video uses xdg-desktop-portal ScreenCast (Monitor source, embedded
+  cursor) + PipeWire; enabling it in the console or opening the viewer on the
+  phone opens the portal screen picker (the local user must approve).
+  Capture defaults to the monitor's native resolution up to 2560×1440 (2K) at
+  30 fps, with 10 Mbps initial bitrate and TWCC adaptation. A 1080p monitor
+  therefore sends 1080p and a 2K monitor sends 2K; small screens are never
+  upscaled. OpenH264 Constrained Baseline uses SPS profile-level-id `42c01f`
+  for ≤720p, `42c028` for 1080p, and `42c032` for 2K, matching the WebRTC
+  answer. Automatic "current window" capture is intentionally not attempted;
+  the UI explains when the portal or PipeWire is unavailable
+  (`PALMPAD_VIDEO=off|synthetic` override for demos/CI).
 - Clipboard: `wl-clipboard`.
 - Tray: AppIndicator via `libayatana-appindicator3-1` (dlopen'd at
   runtime; the Tauri bundler additionally needs
@@ -105,8 +117,8 @@ supported.
   `ubuntu-appindicators@ubuntu.com`; upstream
   `appindicatorsupport@rgcjonas.gmail.com`); KDE shows it natively. Closing or
   minimising hides the window, the server keeps running, and the tray menu
-  restores it or quits. If the icon cannot be created, closing the window
-  falls back to exiting.
+  restores it, restarts the app, or quits. If the icon cannot be created,
+  closing the window falls back to exiting.
 - HUD click-through depends on the compositor. The desktop shell maps the
   input HUD once, after its page loads, and keeps it mapped: GNOME/Wayland
   gives a newly mapped `always_on_top` toplevel keyboard focus even with

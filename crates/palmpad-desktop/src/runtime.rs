@@ -277,6 +277,27 @@ fn configure_audio(state: &Arc<AppState>) {
     }
 }
 
+/// PC → phone screen video. `PALMPAD_VIDEO=off` disables it, `synthetic` uses
+/// test frames, otherwise the Linux portal/PipeWire/H.264 backend is selected.
+fn configure_video(state: &Arc<AppState>, runtime: &ServerRuntime, data_dir: &Path) {
+    let config = palmpad_media::video::VideoConfig::default();
+    let restore = data_dir.join("screen_cast_restore_token");
+    let backend =
+        palmpad_media::video::platform_video_backend(config, runtime.handle(), Some(restore));
+    let status = backend.status();
+    if status.available {
+        tracing::info!(
+            width = status.width,
+            height = status.height,
+            fps = status.fps,
+            "video backend ready"
+        );
+    } else {
+        tracing::info!("video sharing unavailable on this build/platform");
+    }
+    state.configure_video(backend);
+}
+
 /// One shared Tokio runtime for the server task and any async command work.
 /// GPUI runs its own executor, so nothing here ever `tokio::spawn`s from the
 /// UI thread — the UI talks to this runtime through channels only.
@@ -395,6 +416,7 @@ pub fn start_server(
         .configure_audit(&audit)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     configure_audio(&app_state);
+    configure_video(&app_state, &runtime, &data_dir);
 
     let server_name = std::env::var("PALMPAD_NAME")
         .ok()

@@ -205,6 +205,38 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    let video_status = {
+        let config = palmpad_media::video::VideoConfig::default();
+        let backend = palmpad_media::video::platform_video_backend(
+            config,
+            tokio::runtime::Handle::current(),
+            Some(data_dir().join("screen_cast_restore_token")),
+        );
+        let status = backend.status();
+        let label = match std::env::var("PALMPAD_VIDEO").as_deref() {
+            Ok("synthetic") => "synthetic frames (PALMPAD_VIDEO=synthetic)".to_string(),
+            Ok("off") | Ok("0") => "off (PALMPAD_VIDEO=off)".to_string(),
+            _ if status.available => format!(
+                "ScreenCast portal + PipeWire + H.264 ({}x{}@{} {} kbps)",
+                status.width, status.height, status.fps, status.bitrate_kbps
+            ),
+            _ => "unavailable (build with --features video on Linux)".to_string(),
+        };
+        let share_on_start = matches!(
+            std::env::var("PALMPAD_VIDEO_SHARE").as_deref(),
+            Ok("1" | "on" | "true" | "yes")
+        );
+        if share_on_start {
+            backend.set_enabled(true);
+        }
+        state.configure_video(backend);
+        if share_on_start {
+            format!("{label} [sharing requested at startup]")
+        } else {
+            label
+        }
+    };
+
     let share_dir = share_dir();
     let share_status = match state.configure_share(&share_dir) {
         Ok(()) => share_dir.display().to_string(),
@@ -288,6 +320,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("audit:   {audit_status}");
     println!("share:   {share_status}");
     println!("audio:   {audio_status}");
+    println!("video:   {video_status}");
     println!(
         "web:     {}",
         web_dir

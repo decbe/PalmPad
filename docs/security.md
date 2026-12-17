@@ -9,7 +9,7 @@ registry, scopes, and audit are M1/M2.
 
 **Goals**
 
-- Passive LAN observers cannot read text, keys, files or audio.
+- Passive LAN observers cannot read text, keys, files, audio or screen video.
 - An active attacker cannot impersonate the PC without the QR static key, and
   cannot MITM first pairing without the 6-digit SAS being noticed.
 - Every device is individually identified and revocable.
@@ -29,11 +29,11 @@ registry, scopes, and audit are M1/M2.
 
 | Threat | Mitigation |
 |---|---|
-| Same-Wi-Fi passive sniffing | Noise `IK`/`XX` + AEAD on every lane |
+| Same-Wi-Fi passive sniffing | Noise `IK`/`XX` + AEAD on every lane; RTC media is DTLS-SRTP |
 | Active LAN attacker without QR key | Noise `IK` authentication; `XX` + SAS for first pairing |
 | Attacker records and replays frames | Noise transport nonces + lane sequence numbers |
 | Stolen phone / device key | Device revoke, per-device scopes, control lease, audit |
-| Malicious paired device | Scope checks; commands are PC-defined IDs; no remote arbitrary exec |
+| Malicious paired device | Scope checks (including explicit `video` scope); commands are PC-defined IDs; no remote arbitrary exec; RTC offers validated and media-only |
 | Compromised PC | Out of scope; the PC is the trust anchor |
 | Malicious relay | Relay only forwards opaque ciphertext; E2EE terminates at the peer |
 | Tampered PWA page | Documented E2EE ceiling; native shell bundles its own UI; optional HTTPS |
@@ -113,13 +113,15 @@ Each paired phone has a static X25519 keypair and a device record:
 | `device_id` | random stable id |
 | `name` | user-editable label |
 | `public_key` | Noise static public key |
-| `scopes` | `text`, `pointer`, `files`, `audio`, `apps`, `commands` |
+| `scopes` | `text`, `pointer`, `files`, `audio`, `video`, `apps`, `commands` |
 | `created_at`, `last_seen` | audit |
 | `revoked` | immediately rejected at handshake |
 
-- New devices get the scopes the single-screen phone uses. The `files` scope is
-  retained for the hidden transfer feature; the `apps` scope only allows
-  activating ids the PC user selected, so it grants no new capability on its own.
+- New devices get the scopes the single-screen phone uses; `video` is **not**
+  granted by default and must be enabled explicitly per device. The `files`
+  scope is retained for the hidden transfer feature; the `apps` scope only
+  allows activating ids the PC user selected, so it grants no new capability on
+  its own.
 - The phone never gets the ability to create or modify commands. It can execute
   a PC-defined command ID only.
 - The `commands` scope gates text-command matching; a device without it gets
@@ -156,6 +158,20 @@ demo.
 - Media lanes are authorized by one-time tickets (60 s, single use, bound to the
   session transcript); a revoked device is refused on its next frame, including
   mid-stream audio.
+- WebRTC media is gated by the `video`/`audio` scopes, the desktop screen-share
+  switch, the current control session, and the device's lease. A paired phone
+  with the `video` scope may open the share prompt by requesting the screen,
+  but capture only starts after the local user approves the system portal
+  dialog; the screen-share switch still stops any running video session. SDP
+  signaling travels on the Noise-encrypted control lane; RTC offers are capped
+  at 32 KiB, must be video/audio only (no `application`/DataChannel m-lines),
+  and answers are `sendonly`/`inactive`. Media uses DTLS-SRTP over UDP with
+  host-only ICE candidates (no STUN/TURN, no relay). Stopping sharing cancels
+  video sessions without cancelling audio-only RTC sessions; revoking a device,
+  removing the scope, or replacing/closing the control session cancels the RTC
+  session on the next 500 ms lease check and via immediate cancellation. RTC
+  start/stop, share prompts and denials are audited (`rtc_start`, `rtc_stop`,
+  `rtc_stop_request`, `rtc_share_requested`, `rtc_denied`).
 - The log is local-only; export is explicit. The panic hotkey/tray actions are
   part of the desktop shell (not yet built).
 

@@ -507,6 +507,72 @@ pub struct AudioLevel {
     pub rms: f32,
 }
 
+/// Optional request limits for a WebRTC media session. Values are clamped by
+/// the host to what its capture/encoder supports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcOptions {
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_fps: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_bitrate_kbps: Option<u32>,
+}
+
+/// Browser → PC: start or replace the WebRTC media session. The SDP is
+/// standard WebRTC offer SDP carried inside the Noise-encrypted control lane;
+/// the host answers with `rtc_answer` or `rtc_error`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcOffer {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub sdp: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub options: Option<RtcOptions>,
+}
+
+/// PC → browser: the host's sendonly answer SDP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcAnswer {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub sdp: String,
+}
+
+/// PC → browser: the offer was rejected. `code` is one of `permission`,
+/// `rtc_unavailable`, `audio_unavailable`, `capture_denied`, `bad_offer`,
+/// `not_ready`, or `superseded`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcError {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Stop the WebRTC media session. The phone sends this to close a viewer; the
+/// host pushes it with a `reason` when the desktop stops sharing, the control
+/// session is superseded, or the device is revoked/changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcStop {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Ping {
     pub t: u64,
@@ -556,6 +622,10 @@ pub enum ControlMessage {
     AudioStop(AudioStop),
     AudioTicket(AudioTicket),
     AudioLevel(AudioLevel),
+    RtcOffer(RtcOffer),
+    RtcAnswer(RtcAnswer),
+    RtcError(RtcError),
+    RtcStop(RtcStop),
     Ping(Ping),
     Pong(Pong),
     Error(ErrorMessage),

@@ -6,7 +6,7 @@ Rust core + native mobile shell + PWA fallback for PalmPad. This workspace is
 independent of the existing Python PhoneMic app; it does not modify or replace
 it.
 
-## Status: phone client reduced to one screen; protocol v5
+## Status: phone client reduced to one screen; protocol v6 with WebRTC media plane
 
 The phone client is now **one home screen plus a full-screen touchpad**. The
 home screen is the IME text box with a row of PC-selected app shortcuts and a
@@ -35,16 +35,25 @@ What the phone does today:
   drag, two-finger scroll (vertical *and* horizontal), pinch = Ctrl+wheel,
   three-finger tap = middle click, three/four-finger swipes = Alt+Tab /
   Alt+Shift+Tab / Alt+← / Alt+→. Palm-sized contacts are ignored.
-- **PC audio**: the PC streams its system audio (the default sink's monitor,
-  never the microphone) as Opus, paced against an absolute 20 ms deadline (no
-  slow drift), over TCP with `TCP_NODELAY`; the phone plays it with a 3-frame
-  prebuffer, an adaptive 20–120 ms jitter cushion, fade-in after underruns, and
-  coverage/underrun counters in the HUD. One top-bar button turns it on or off.
+- **PC audio**: WebRTC is the default transport: Opus travels on the same
+  `RTCPeerConnection` as video with DTLS-SRTP, and the phone picks it first when
+  the host advertises audio. If negotiation, ICE, or capture fails, playback
+  falls back automatically to the legacy encrypted `/ws/media` Opus lane
+  (one-time ticket, 20 ms deadline pacing, 3-frame prebuffer, adaptive jitter
+  cushion) without losing the audio intent. One top-bar button turns it on or off.
   The on/off choice is remembered per PC and restored after a reconnect,
   reload, or lock screen; when the browser refuses to resume without a gesture,
   the phone waits silently and resumes on the next touch/key press. A device
   has at most one audio stream: a newer session or ticket retires the old one,
   and a replaced tab receives `superseded` instead of reconnecting in a loop.
+- **Screen video (WebRTC)**: the PC's desktop shell has a Screen Sharing card
+  (scope `video` per device, explicit on/off switch, portal screen picker on
+  GNOME Wayland). Capture uses xdg-desktop-portal ScreenCast + PipeWire and
+  software H.264 (OpenH264, Constrained Baseline) encoded per-device; the phone
+  opens a media-only WebRTC session over Noise-encrypted signaling, renders
+  H.264 in a native `<video>` element with live stats, and handles
+  PLI/FIR keyframe requests and TWCC/REMB bitrate adaptation. No DataChannel,
+  no TURN/STUN, no relay. Failed video never blocks touch, text, or audio.
 
 Removed from the phone (and from the protocol): speech recognition (ASR),
 window preview/video capture, the clipboard control plane, declarative panels,
@@ -56,10 +65,12 @@ them.
 messages, the `files` scope and their tests all remain; the phone simply has no
 entry point for them yet, so they can be re-exposed without protocol work.
 
-`PROTOCOL_VERSION` is **5**: v5 removes live text (the `text_live_v1`
-capability, the `text_bind`/`text_target`/`text_sync` message family and the
-`fields` scope) along with the `live_id`/`force`/`composing`/`seq` fields on
-the text messages.
+`PROTOCOL_VERSION` is **6**: v6 adds the WebRTC media plane (`rtc_offer`,
+`rtc_answer`, `rtc_error`, `rtc_stop`), the `video` device scope, H.264 screen
+video and RTC Opus audio with the v4 `/ws/media` audio lane as fallback. v5
+removed live text (the `text_live_v1` capability, the `text_bind`/`text_target`/
+`text_sync` message family and the `fields` scope) along with the
+`live_id`/`force`/`composing`/`seq` fields on the text messages.
 
 What is implemented:
 
@@ -73,16 +84,19 @@ What is implemented:
   activation (`AppControl`) for Linux and Windows. The Windows/macOS backends
   are compile-checked for their targets; runtime verification needs those
   systems.
-- `palmpad-media`: Opus encode/decode and PipeWire/PulseAudio audio capture,
-  plus synthetic audio for tests. Window/JPEG capture is gone.
+- `palmpad-media`: Opus encode/decode, PipeWire/PulseAudio audio capture,
+  xdg-desktop-portal ScreenCast + PipeWire + OpenH264 screen video encoding
+  (synthetic video/audio backends for tests), and audio/video traits.
+- `palmpad-webrtc`: sans-IO WebRTC host engine built on `str0m` (ICE-lite,
+  DTLS-SRTP, RTP/RTCP, H.264/Opus), SDP validation and loopback tests.
 - `palmpad-discovery`: DNS-SD advertisement/browsing, a UDP broadcast beacon,
   a `/health` probe and /24 deep scan, plus the candidate ranking rules.
 - `palmpad-server`: pairing tokens, device registry with scopes
-  (`text/pointer/files/audio/apps/commands`), idempotent text pipeline,
+  (`text/pointer/files/audio/video/apps/commands`), idempotent text pipeline,
   resumable BLAKE3-verified file receive, shared-folder downloads, one-time
-  media tickets, `/ws/control` and `/ws/media` loops, dictionary/commands,
-  app registry, audit log, SQLite device store, PWA hosting, HUD/pointer
-  settings pushed to the phone.
+  media tickets, `/ws/control` and `/ws/media` loops, WebRTC signaling and
+  session tasks (`rtc` module), dictionary/commands, app registry, audit log,
+  SQLite device store, PWA hosting, HUD/pointer settings pushed to the phone.
 - `palmpad`: prints the pairing URI/URL and a terminal QR, prompts for SAS
   approval, serves, persists pairings under `$XDG_DATA_HOME/palmpad`, has a
   `migrate` subcommand that imports the Python app's config, a `diagnose`
@@ -98,8 +112,8 @@ What is implemented:
   HUD overlay (compact idle pill that auto-collapses about 5 s after focus/
   hover leaves, expanding on hover or preview) with desktop hover-drag/lock
   controls, close recovery and
-  focus-guarded commit, tray integration, single-instance wake-up and
-  close-to-hide. `scripts/build-bundle.sh` produces the Linux deb and
+  focus-guarded commit, screen-sharing control/status card, tray integration,
+  single-instance wake-up and close-to-hide. `scripts/build-bundle.sh` produces the Linux deb and
   AppImage with the PWA bundled; `scripts/verify-bundle.sh` checks them
   (`docs/packaging.md`).
 - `apps/desktop`: legacy Tauri v2 shell kept until the GPUI shell passes full
@@ -107,11 +121,11 @@ What is implemented:
   pipeline is deprecated.
 - `web/`: Svelte 5 PWA with a TypeScript Noise/IK implementation, lane cipher,
   MessagePack client, SAS display, one home screen, the full-screen touchpad,
-  the HUD, the app row and the system-audio toggle. Cross-language tests cover
-  pairing, text, upload, download and the audio lane; unit tests cover the
-  touchpad
-  gesture model, pointer acceleration/inertia, the HUD formatter and the
-  keyboard model.
+  the HUD, the app row, the system-audio toggle and the screen-video panel.
+  RTC signaling rides the encrypted client; unit tests cover the RTC
+  controller, audio RTC-first/fallback state machine, touchpad gesture model,
+  pointer acceleration/inertia, the HUD formatter and keyboard model;
+  cross-language tests cover pairing, text, upload, download and audio.
 
 ## Layout
 
@@ -121,7 +135,8 @@ crates/
   palmpad-crypto/      Noise handshake + lane AEAD
   palmpad-protocol/    fast pointer + media framing
   palmpad-input/       InputBackend + app discovery: Linux, Windows, macOS
-  palmpad-media/       Opus, PipeWire/PulseAudio capture, synthetic audio
+  palmpad-webrtc/      str0m host WebRTC engine (ICE-lite/DTLS-SRTP/RTP)
+  palmpad-media/       Opus, PipeWire/PulseAudio capture, ScreenCast/H.264
   palmpad-server/      axum server: pairing, devices, lanes, files, apps, HUD
   palmpad-host/        host transport contract
   palmpad-desktop/      pure-Rust GPUI PC shell: QR, approval, scopes, apps, HUD
@@ -130,7 +145,7 @@ apps/
   mobile/               Tauri v2 Android/iOS shell (M1/M2)
 web/                    Svelte 5 PWA: home screen, full-screen touchpad, HUD
 docs/
-  protocol.md           wire protocol v5
+  protocol.md           wire protocol v6 (RTC media plane + legacy WS audio)
   security.md           threat model + handshake + scopes
   platform-matrix.md    per-OS capability matrix and fallbacks
   m0-status.md          toolchain and spike status
@@ -196,11 +211,10 @@ apps and the phone shows a warning. See `docs/linux-input.md`.
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                      # 292 passed, 4 ignored live tests
-cargo test --workspace --all-features       # same (live audio tests need pw-record or parec)
-cargo clippy --target x86_64-pc-windows-gnu -p palmpad-desktop -p palmpad-input --all-targets -- -D warnings
-cd web && npm run check && npm test && npm run build           # 58 tests
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --exclude palmpad-desktop   # live audio tests need pw-record or parec
+cargo test --workspace --exclude palmpad-desktop --all-features  # includes H.264/Opus RTC tests
+cd web && npm run check && npm test && npm run build           # 117 tests
 
 # Discovery smoke test: start the server in one terminal, then
 cargo run -p palmpad-cli -- 0.0.0.0:12000
@@ -211,12 +225,14 @@ scripts/build-bundle.sh
 scripts/verify-bundle.sh
 ```
 
-292 Rust tests pass today (4 live audio tests are ignored without
-pw-record/parec), including 22 unit tests in the GPUI desktop shell, and 58 web
-tests run. See `docs/m1-status.md`, `docs/m2-status.md` and
-`docs/m3-status.md` for usage, limits and what is still missing;
-`docs/packaging.md` covers the installers and `docs/plan-status.md` audits every
-milestone.
+The workspace test suite passes today (a few live audio tests are ignored
+without `pw-record`/`parec`; linking `palmpad-desktop` needs the
+`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 117 web
+tests run. See `docs/m1-status.md`, `docs/m2-status.md`, `docs/m3-status.md`
+and `docs/protocol.md` for usage and limits; `docs/packaging.md` covers the
+installers and `docs/plan-status.md` audits every milestone. Live GNOME portal
+screen capture must be checked manually on a desktop session (it prompts for a
+screen to share).
 
 ## Scope guard
 

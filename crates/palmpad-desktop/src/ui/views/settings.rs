@@ -11,6 +11,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
+use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
 use crate::ui::components::{card, card_hint, card_title};
@@ -31,6 +32,7 @@ pub fn render(
         .gap(px(18.))
         .child(text_card(shell, cx, p))
         .child(touchpad_card(shell, cx, p))
+        .child(magnifier_card(shell, cx, p))
         .child(input_hud_card(shell, cx, p))
         .child(phone_hud_card(shell, cx, p))
         .into_any_element()
@@ -302,6 +304,44 @@ fn touchpad_card(
                     )
                 }),
         )
+        .into_any_element()
+}
+
+fn magnifier_card(
+    shell: &mut ShellView,
+    cx: &mut Context<ShellView>,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let size = shell.magnifier_size;
+    let control = segmented(
+        "magnifier-size",
+        &[
+            ("small", "小", size == palmpad_server::MagnifierSize::Small),
+            (
+                "medium",
+                "中",
+                size == palmpad_server::MagnifierSize::Medium,
+            ),
+            ("large", "大", size == palmpad_server::MagnifierSize::Large),
+        ],
+        p,
+        cx,
+        set_magnifier_size,
+    );
+    card(p)
+        .v_flex()
+        .gap(px(12.))
+        .child(card_title("屏幕放大镜", p))
+        .child(card_hint(
+            "手机查看电脑屏幕时的放大镜尺寸，默认“中”；改动即时同步到在线设备",
+            p,
+        ))
+        .child(setting_row(
+            "放大镜尺寸",
+            "同时影响手指放大镜与跟随电脑鼠标指针的放大镜",
+            control,
+            p,
+        ))
         .into_any_element()
 }
 
@@ -664,6 +704,23 @@ fn set_send_mode(shell: &mut ShellView, key: &'static str, cx: &mut Context<Shel
             value: serde_json::json!(settings.send_mode == palmpad_server::SendMode::Auto),
         }));
     shell.saved_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+    cx.notify();
+}
+
+fn set_magnifier_size(shell: &mut ShellView, key: &'static str, cx: &mut Context<ShellView>) {
+    let size = match key {
+        "small" => palmpad_server::MagnifierSize::Small,
+        "large" => palmpad_server::MagnifierSize::Large,
+        _ => palmpad_server::MagnifierSize::Medium,
+    };
+    shell.magnifier_size = size;
+    let desktop = cx.global_mut::<crate::app::DesktopApp>();
+    if let Err(error) = store_magnifier_size(&desktop.shell, size) {
+        shell.error = Some(error);
+    } else {
+        shell.saved_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+    }
     cx.notify();
 }
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 use palmpad_core::{ControlMessage, ErrorMessage, TextResult};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
+use palmpad_media::video::{VideoBackend, VideoStatus};
 use palmpad_media::{AudioFormat, AudioSourceFactory};
 
 use crate::audit::{AuditExport, AuditLog, RotationPolicy};
@@ -83,6 +85,26 @@ struct SessionEntry {
     audio_epoch: u64,
 }
 
+/// Shared counters for one active RTC media session, read by the desktop UI
+/// and the `rtc` config message.
+#[derive(Clone, Default)]
+pub struct RtcMetrics {
+    pub connected: Arc<AtomicBool>,
+    pub frames_sent: Arc<std::sync::atomic::AtomicU64>,
+    pub bytes_sent: Arc<std::sync::atomic::AtomicU64>,
+    pub keyframes_sent: Arc<std::sync::atomic::AtomicU64>,
+    pub bitrate_kbps: Arc<std::sync::atomic::AtomicU32>,
+}
+
+struct ActiveRtc {
+    session_generation: u64,
+    rtc_id: u64,
+    /// Whether the negotiated session carries the screen video track.
+    has_video: bool,
+    cancel: Option<tokio::sync::oneshot::Sender<String>>,
+    metrics: RtcMetrics,
+}
+
 /// Warning text for an input backend name and session type. Extracted from
 /// `AppState::input_warning` so the Wayland fallback rules can be tested.
 fn input_warning_for(name: &str, wayland: bool) -> Option<String> {
@@ -140,6 +162,11 @@ pub struct AppState {
     pointer_errors: AtomicU64,
     /// Where audio comes from. `None` disables audio.
     audio: Mutex<Option<Arc<dyn AudioSourceFactory>>>,
+    /// Where screen video comes from. `None` disables the WebRTC video track.
+    video: Mutex<Option<Arc<dyn VideoBackend>>>,
+    /// Active WebRTC media sessions keyed by device id.
+    rtc: Mutex<HashMap<String, ActiveRtc>>,
+    rtc_ids: AtomicU64,
     /// PC settings (`settings.json`): insertion mode, phone defaults.
     settings: Mutex<Settings>,
     /// Apps the phone may activate. `None` means the shortcut row is empty.
@@ -198,6 +225,9 @@ impl AppState {
             pointer_frames: AtomicU64::new(0),
             pointer_errors: AtomicU64::new(0),
             audio: Mutex::new(None),
+            video: Mutex::new(None),
+            rtc: Mutex::new(HashMap::new()),
+            rtc_ids: AtomicU64::new(1),
             settings: Mutex::new(Settings::default()),
             apps: Mutex::new(None),
             history: Mutex::new(None),
@@ -335,6 +365,9 @@ impl AppState {
     /// authenticated with until they reconnect.
     pub fn set_scopes(&self, id: &str, scopes: &[String]) -> Option<Device> {
         let device = self.devices.update_scopes(id, scopes)?;
+        if !device.has_scope("video") {
+            self.cancel_rtc(id, "permission");
+        }
         self.audit(
             "device_scopes",
             Some(&device),
@@ -350,6 +383,7 @@ impl AppState {
             return false;
         }
         self.revoked_now.lock().unwrap().insert(id.to_owned());
+        self.cancel_rtc(id, "revoked");
         if let Some(device) = device {
             self.audit("device_revoked", Some(&device), serde_json::json!({}));
         }
@@ -409,6 +443,8 @@ impl AppState {
             },
         );
         drop(sessions);
+        // A replacement control session retires the old media planes.
+        self.cancel_rtc(device_id, "superseded");
         (rx, generation)
     }
 
@@ -417,16 +453,22 @@ impl AppState {
     /// replaced session cannot release the new session's control lease or live
     /// text mirror.
     pub fn unregister_session(&self, device_id: &str, generation: u64) -> bool {
-        let mut sessions = self.sessions.lock().unwrap();
-        if sessions
-            .get(device_id)
-            .is_some_and(|entry| entry.generation == generation)
-        {
-            sessions.remove(device_id);
-            true
-        } else {
-            false
+        let removed = {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions
+                .get(device_id)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                sessions.remove(device_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.cancel_rtc(device_id, "control_closed");
         }
+        removed
     }
 
     /// Queue a message for one device; false when it has no live session.
@@ -724,6 +766,200 @@ impl AppState {
         Some(ticket)
     }
 
+    /// Install the screen-video backend.
+    pub fn configure_video(&self, backend: Arc<dyn VideoBackend>) {
+        *self.video.lock().unwrap() = Some(backend);
+    }
+
+    pub fn video_backend(&self) -> Option<Arc<dyn VideoBackend>> {
+        self.video.lock().unwrap().clone()
+    }
+
+    pub fn video_status(&self) -> VideoStatus {
+        self.video_backend()
+            .map(|backend| backend.status())
+            .unwrap_or_default()
+    }
+
+    /// True while `generation` is still the device's current control session.
+    pub fn session_current(&self, device_id: &str, generation: u64) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .is_some_and(|entry| entry.generation == generation)
+    }
+
+    pub fn next_rtc_id(&self) -> u64 {
+        self.rtc_ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Register a new RTC media session for a device, cancelling any previous
+    /// one. Returns false when the control session is no longer current.
+    pub fn begin_rtc(
+        &self,
+        device_id: &str,
+        generation: u64,
+        rtc_id: u64,
+        has_video: bool,
+        cancel: tokio::sync::oneshot::Sender<String>,
+        metrics: RtcMetrics,
+    ) -> bool {
+        let old = {
+            let sessions = self.sessions.lock().unwrap();
+            match sessions.get(device_id) {
+                Some(entry) if entry.generation == generation => {}
+                _ => return false,
+            }
+            let mut rtc = self.rtc.lock().unwrap();
+            let previous = rtc.insert(
+                device_id.to_owned(),
+                ActiveRtc {
+                    session_generation: generation,
+                    rtc_id,
+                    has_video,
+                    cancel: Some(cancel),
+                    metrics,
+                },
+            );
+            previous.and_then(|mut old| old.cancel.take())
+        };
+        if let Some(sender) = old {
+            let _ = sender.send("replaced".to_owned());
+        }
+        true
+    }
+
+    /// Stop the device's active RTC session, if any.
+    pub fn cancel_rtc(&self, device_id: &str, reason: &str) -> bool {
+        let sender = {
+            let mut rtc = self.rtc.lock().unwrap();
+            rtc.get_mut(device_id).and_then(|entry| entry.cancel.take())
+        };
+        match sender {
+            Some(sender) => {
+                let _ = sender.send(reason.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop every active RTC session (device/session lifecycle changes).
+    pub fn cancel_rtc_all(&self, reason: &str) -> usize {
+        let senders: Vec<tokio::sync::oneshot::Sender<String>> = {
+            let mut rtc = self.rtc.lock().unwrap();
+            rtc.values_mut()
+                .filter_map(|entry| entry.cancel.take())
+                .collect()
+        };
+        let count = senders.len();
+        for sender in senders {
+            let _ = sender.send(reason.to_owned());
+        }
+        count
+    }
+
+    /// Stop only sessions that carry the screen video track; audio-only RTC
+    /// sessions keep running when the desktop turns screen sharing off.
+    pub fn cancel_rtc_video(&self, reason: &str) -> usize {
+        let senders: Vec<tokio::sync::oneshot::Sender<String>> = {
+            let mut rtc = self.rtc.lock().unwrap();
+            rtc.values_mut()
+                .filter(|entry| entry.has_video)
+                .filter_map(|entry| entry.cancel.take())
+                .collect()
+        };
+        let count = senders.len();
+        for sender in senders {
+            let _ = sender.send(reason.to_owned());
+        }
+        count
+    }
+
+    /// Remove the session entry only when it still belongs to `rtc_id`.
+    pub fn finish_rtc(&self, device_id: &str, rtc_id: u64) {
+        let mut rtc = self.rtc.lock().unwrap();
+        if rtc
+            .get(device_id)
+            .is_some_and(|entry| entry.rtc_id == rtc_id)
+        {
+            rtc.remove(device_id);
+        }
+    }
+
+    /// True while this RTC session is still the current one for the device
+    /// and its control session has not been replaced.
+    pub fn rtc_session_current(&self, device_id: &str, generation: u64, rtc_id: u64) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        if !sessions
+            .get(device_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            return false;
+        }
+        let rtc = self.rtc.lock().unwrap();
+        rtc.get(device_id)
+            .is_some_and(|entry| entry.rtc_id == rtc_id && entry.session_generation == generation)
+    }
+
+    /// Snapshot of the RTC capability/status sent as `config {key: "rtc"}`.
+    pub fn rtc_config_json(&self) -> serde_json::Value {
+        let status = self.video_status();
+        let rtc = self.rtc.lock().unwrap();
+        let video_active = rtc.values().any(|entry| entry.has_video);
+        let latest_video = rtc
+            .iter()
+            .filter(|(_, entry)| entry.has_video)
+            .last()
+            .or_else(|| rtc.iter().last());
+        let (active_flag, viewer, metrics) = match latest_video {
+            Some((device_id, entry)) => (
+                true,
+                self.devices.find_by_id(device_id).map(|device| device.name),
+                Some(entry.metrics.clone()),
+            ),
+            None => (false, None, None),
+        };
+        let audio_available = cfg!(feature = "audio") && self.audio_factory().is_some();
+        let cursor_available = self
+            .video_backend()
+            .map(|backend| backend.cursor().is_some())
+            .unwrap_or(false);
+        serde_json::json!({
+            "available": status.available,
+            "video": status.available,
+            "audio": audio_available,
+            "cursor": cursor_available,
+            "codecs": ["h264", "opus"],
+            "sharing": status.enabled,
+            "capturing": status.capturing,
+            "active": active_flag,
+            "video_active": video_active,
+            "viewers": rtc.len(),
+            "viewer": viewer,
+            "width": status.width,
+            "height": status.height,
+            "max_width": status.max_width,
+            "max_height": status.max_height,
+            "fps": status.fps,
+            "bitrate_kbps": status.bitrate_kbps,
+            "detail": status.detail,
+            "connected": metrics.as_ref().map(|m| m.connected.load(Ordering::Relaxed)).unwrap_or(false),
+            "frames_sent": metrics.as_ref().map(|m| m.frames_sent.load(Ordering::Relaxed)).unwrap_or(0),
+            "bytes_sent": metrics.as_ref().map(|m| m.bytes_sent.load(Ordering::Relaxed)).unwrap_or(0),
+        })
+    }
+
+    /// Push the current `rtc` status config to every live control session.
+    pub fn broadcast_rtc_config(&self) {
+        let config = ControlMessage::Config(palmpad_core::Config {
+            key: "rtc".into(),
+            value: self.rtc_config_json(),
+        });
+        self.broadcast(config);
+    }
+
     pub fn result_for(&self, device_id: &str, id: &str) -> Option<TextResult> {
         self.committed
             .lock()
@@ -798,7 +1034,7 @@ mod tests {
             info.uri.split("v=").nth(1).unwrap().chars().next(),
             Some('1')
         );
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
         let pong = || ControlMessage::Pong(palmpad_core::Pong { t: 1 });
         assert!(!state.push_to_device("missing", pong()));
     }

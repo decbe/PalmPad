@@ -105,7 +105,7 @@ fn json_mode_is_machine_readable() {
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
 
     assert_eq!(value["app"]["name"], "palmpad");
-    assert_eq!(value["app"]["protocol"], 5);
+    assert_eq!(value["app"]["protocol"], 6);
     assert!(value["platform"]["os"].is_string());
     assert_eq!(value["config"]["dictionary"], 1);
     assert_eq!(value["config"]["commands"], 1);

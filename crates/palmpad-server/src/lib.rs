@@ -14,6 +14,7 @@ pub mod media;
 pub mod migrate;
 pub mod net;
 pub mod pairing;
+pub mod rtc;
 pub mod settings;
 pub mod share;
 pub mod state;
@@ -49,8 +50,8 @@ pub use migrate::{read_legacy, write_imported, Fate, ImportNote, Imported};
 pub use pairing::{AutoApprover, PairingApprover, PairingInfo};
 pub use palmpad_crypto::Identity;
 pub use settings::{
-    HudMode, HudPosition, HudSettings, InputHudSettings, InsertMode, QuickAction, SendMode,
-    Settings,
+    HudMode, HudPosition, HudSettings, InputHudSettings, InsertMode, MagnifierSettings,
+    MagnifierSize, QuickAction, SendMode, Settings,
 };
 pub use share::ShareFolder;
 pub use state::AppState;
