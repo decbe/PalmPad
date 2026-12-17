@@ -9,3 +9,6 @@ rust-version.workspace = true
 str0m.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+palmpad-media = { path = "../palmpad-media", features = ["audio"] }

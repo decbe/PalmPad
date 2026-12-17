@@ -1,8 +1,10 @@
 //! Sans-IO host WebRTC engine built on `str0m`.
 //!
 //! PalmPad uses WebRTC only as the media plane: the browser offers recvonly
-//! video/audio transceivers on the existing Noise-encrypted control channel
-//! and the host answers sendonly. This crate wraps the standard stack
+//! video/audio transceivers for the PC → phone streams (plus an optional
+//! sendonly audio transceiver for the phone microphone) on the existing
+//! Noise-encrypted control channel. The host answers sendonly for the former and
+//! recvonly for the latter. This crate wraps the standard stack
 //! (ICE/DTLS-SRTP/RTP/RTCP), validates the offered SDP, and exposes a small
 //! event/datagram API that the server drives from its own UDP socket.
 
@@ -56,12 +58,18 @@ pub enum RtcHostError {
 }
 
 /// What the browser offered, after validation.
+///
+/// `has_video` / `has_audio` are the PC → phone streams (browser offered
+/// recvonly, host sends). `has_mic` is the phone → PC microphone stream
+/// (browser offered sendonly, host receives).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferSummary {
     pub has_video: bool,
     pub has_audio: bool,
+    pub has_mic: bool,
     pub video_mid: Option<Mid>,
     pub audio_mid: Option<Mid>,
+    pub mic_mid: Option<Mid>,
 }
 
 /// Encoded H.264 access unit or Opus packet handed to the media writer.
@@ -77,6 +85,7 @@ pub struct RtcHost {
     rtc: Rtc,
     video: Option<Track>,
     audio: Option<Track>,
+    mic: Option<Track>,
     connected: bool,
     closed: bool,
 }
@@ -98,6 +107,9 @@ pub enum HostOutput {
     Timeout(Instant),
     /// A media keyframe request (PLI/FIR) arrived for the browser.
     KeyframeRequest { kind: MediaKind },
+    /// An encoded media packet arrived from the browser (the phone mic Opus
+    /// stream). `mid` and `pt` identify the negotiated m-line/payload type.
+    MediaData { mid: Mid, pt: Pt, data: Vec<u8> },
     /// Estimated available bandwidth changed.
     BitrateEstimate { bps: u64 },
     /// ICE/DTLS state transitioned.
@@ -165,6 +177,9 @@ impl RtcHost {
         let audio = summary
             .audio_mid
             .and_then(|mid| select_track(&mut rtc, mid, MediaKind::Audio));
+        let mic = summary
+            .mic_mid
+            .and_then(|mid| select_track(&mut rtc, mid, MediaKind::Audio));
         if summary.has_video && video.is_none() {
             return Err(RtcHostError::UnsupportedMedia(
                 "offer has no compatible H.264 video".into(),
@@ -175,12 +190,18 @@ impl RtcHost {
                 "offer has no compatible Opus audio".into(),
             ));
         }
+        if summary.has_mic && mic.is_none() {
+            return Err(RtcHostError::UnsupportedMedia(
+                "offer has no compatible Opus mic audio".into(),
+            ));
+        }
 
         Ok((
             Self {
                 rtc,
                 video,
                 audio,
+                mic,
                 connected: false,
                 closed: false,
             },
@@ -260,6 +281,17 @@ impl RtcHost {
                 }
                 HostOutput::None
             }
+            Event::MediaData(data) => {
+                if self.mic.as_ref().is_some_and(|mic| mic.mid == data.mid) {
+                    HostOutput::MediaData {
+                        mid: data.mid,
+                        pt: data.pt,
+                        data: data.data.to_vec(),
+                    }
+                } else {
+                    HostOutput::None
+                }
+            }
             Event::EgressBitrateEstimate(estimate) => {
                 if let Some(bps) = bwe_bps(estimate) {
                     HostOutput::BitrateEstimate { bps }
@@ -289,6 +321,10 @@ impl RtcHost {
 
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn has_mic(&self) -> bool {
+        self.mic.is_some()
     }
 
     /// Write an encoded H.264 Annex-B access unit (video) to the browser.
@@ -377,8 +413,10 @@ pub fn validate_offer(offer: &SdpOffer) -> Result<OfferSummary, RtcHostError> {
     let mut summary = OfferSummary {
         has_video: false,
         has_audio: false,
+        has_mic: false,
         video_mid: None,
         audio_mid: None,
+        mic_mid: None,
     };
     for line in &offer.media_lines {
         use str0m::media::Direction;
@@ -396,18 +434,8 @@ pub fn validate_offer(offer: &SdpOffer) -> Result<OfferSummary, RtcHostError> {
             continue;
         }
         let direction = line.direction();
-        if !matches!(direction, Direction::RecvOnly) {
-            return Err(RtcHostError::UnsupportedMedia(format!(
-                "{kind} must be recvonly (got {direction:?})"
-            )));
-        }
-        if line.pts.is_empty() {
-            return Err(RtcHostError::InvalidSdp(format!(
-                "{kind} has no payload types"
-            )));
-        }
-        match kind {
-            "video" => {
+        let slot = match (kind, direction) {
+            ("video", Direction::RecvOnly) => {
                 if summary.has_video {
                     return Err(RtcHostError::UnsupportedMedia(
                         "duplicate video m-line".into(),
@@ -415,8 +443,9 @@ pub fn validate_offer(offer: &SdpOffer) -> Result<OfferSummary, RtcHostError> {
                 }
                 summary.has_video = true;
                 summary.video_mid = Some(line.mid());
+                "video"
             }
-            _ => {
+            ("audio", Direction::RecvOnly) => {
                 if summary.has_audio {
                     return Err(RtcHostError::UnsupportedMedia(
                         "duplicate audio m-line".into(),
@@ -424,17 +453,43 @@ pub fn validate_offer(offer: &SdpOffer) -> Result<OfferSummary, RtcHostError> {
                 }
                 summary.has_audio = true;
                 summary.audio_mid = Some(line.mid());
+                "audio"
             }
+            ("audio", Direction::SendOnly) => {
+                if summary.has_mic {
+                    return Err(RtcHostError::UnsupportedMedia(
+                        "duplicate audio sendonly (mic) m-line".into(),
+                    ));
+                }
+                summary.has_mic = true;
+                summary.mic_mid = Some(line.mid());
+                "audio sendonly (mic)"
+            }
+            ("video", other) => {
+                return Err(RtcHostError::UnsupportedMedia(format!(
+                    "video must be recvonly (got {other:?})"
+                )))
+            }
+            (_, other) => {
+                return Err(RtcHostError::UnsupportedMedia(format!(
+                    "audio must be recvonly (host playback) or sendonly (phone mic) (got {other:?})"
+                )))
+            }
+        };
+        if line.pts.is_empty() {
+            return Err(RtcHostError::InvalidSdp(format!(
+                "{slot} has no payload types"
+            )));
         }
     }
-    if !summary.has_video && !summary.has_audio {
+    if !summary.has_video && !summary.has_audio && !summary.has_mic {
         return Err(RtcHostError::InvalidSdp("offer has no active media".into()));
     }
     Ok(summary)
 }
 
-/// Validate that the generated answer is sendonly/inactive media and has no
-/// data channel.
+/// Validate that the generated answer is sendonly/recvonly/inactive media and
+/// has no data channel.
 pub fn validate_answer(answer_sdp: &str) -> Result<(), RtcHostError> {
     let answer = SdpAnswer::from_sdp_string(answer_sdp)
         .map_err(|e| RtcHostError::InvalidSdp(e.to_string()))?;
@@ -446,10 +501,14 @@ pub fn validate_answer(answer_sdp: &str) -> Result<(), RtcHostError> {
                 "answer must not contain {typ}"
             )));
         }
-        if !line.disabled && !matches!(line.direction(), Direction::SendOnly | Direction::Inactive)
+        if !line.disabled
+            && !matches!(
+                line.direction(),
+                Direction::SendOnly | Direction::RecvOnly | Direction::Inactive
+            )
         {
             return Err(RtcHostError::UnsupportedMedia(format!(
-                "answer media must be sendonly/inactive (got {:?})",
+                "answer media must be sendonly/recvonly/inactive (got {:?})",
                 line.direction()
             )));
         }
@@ -565,6 +624,348 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, RtcHostError::UnsupportedMedia(_)));
+    }
+
+    fn offer_with(
+        media: &[(MediaKind, Direction)],
+    ) -> (String, Vec<Mid>, Rtc, str0m::change::SdpPendingOffer) {
+        let mut offerer = Rtc::new(Instant::now());
+        let mut change = offerer.sdp_api();
+        let mids: Vec<Mid> = media
+            .iter()
+            .map(|&(kind, direction)| change.add_media(kind, direction, None, None, None))
+            .collect();
+        let (offer, pending) = change.apply().unwrap();
+        (offer.to_sdp_string(), mids, offerer, pending)
+    }
+
+    fn goertzel_magnitude(samples: &[i16], freq: f32, rate: f32) -> f32 {
+        let n = samples.len() as f32;
+        let k = (freq * n / rate).round();
+        let w = 2.0 * std::f32::consts::PI * k / n;
+        let coeff = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for &sample in samples {
+            let s0 = sample as f32 + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt()
+    }
+
+    #[test]
+    fn accepts_three_m_lines_video_audio_and_mic() {
+        let (sdp, mids, mut offerer, pending) = offer_with(&[
+            (MediaKind::Video, Direction::RecvOnly),
+            (MediaKind::Audio, Direction::RecvOnly),
+            (MediaKind::Audio, Direction::SendOnly),
+        ]);
+        let (vmid, amid, mic_mid) = (mids[0], mids[1], mids[2]);
+        let inspected = inspect_offer(&sdp).unwrap();
+        assert!(inspected.has_video && inspected.has_audio && inspected.has_mic);
+        let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, 9999))];
+        let (host, answer, summary) = RtcHost::accept_offer(&sdp, &addrs).unwrap();
+        assert_eq!(inspected, summary);
+
+        assert!(summary.has_video && summary.has_audio && summary.has_mic);
+        assert_eq!(summary.video_mid, Some(vmid));
+        assert_eq!(summary.audio_mid, Some(amid));
+        assert_eq!(summary.mic_mid, Some(mic_mid));
+        assert!(host.has_video() && host.has_audio() && host.has_mic());
+
+        let answer_sdp = answer.to_sdp_string();
+        validate_answer(&answer_sdp).unwrap();
+        let parsed = SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+        let direction_of = |mid: Mid| {
+            parsed
+                .media_lines
+                .iter()
+                .find(|line| line.mid() == mid)
+                .map(|line| line.direction())
+                .unwrap()
+        };
+        assert_eq!(direction_of(vmid), Direction::SendOnly, "{answer_sdp}");
+        assert_eq!(direction_of(amid), Direction::SendOnly, "{answer_sdp}");
+        assert_eq!(direction_of(mic_mid), Direction::RecvOnly, "{answer_sdp}");
+
+        // The offering phone must be able to apply the answer too.
+        offerer.sdp_api().accept_answer(pending, answer).unwrap();
+    }
+
+    #[test]
+    fn receives_phone_microphone_opus_and_decodes_tone() {
+        use palmpad_media::{AudioFormat, OpusDecoder, OpusEncoder};
+
+        let now = Instant::now();
+        let (offer_sdp, mids, mut offerer, pending) =
+            offer_with(&[(MediaKind::Audio, Direction::SendOnly)]);
+        let mic_mid = mids[0];
+
+        let host_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        host_socket.set_nonblocking(true).unwrap();
+        let host_addr = host_socket.local_addr().unwrap();
+        let phone_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone_socket.set_nonblocking(true).unwrap();
+        let phone_addr = phone_socket.local_addr().unwrap();
+        offerer.add_local_candidate(Candidate::host(phone_addr, "udp").unwrap());
+
+        let (mut host, answer, summary) = RtcHost::accept_offer(&offer_sdp, &[host_addr]).unwrap();
+        assert!(summary.has_mic && !summary.has_audio && !summary.has_video);
+        assert_eq!(summary.mic_mid, Some(mic_mid));
+        assert!(host.has_mic());
+        let answer_sdp = answer.to_sdp_string();
+        let parsed = SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+        let mic_line = parsed
+            .media_lines
+            .iter()
+            .find(|line| line.mid() == mic_mid)
+            .expect("answer has the mic m-line");
+        assert_eq!(mic_line.direction(), Direction::RecvOnly, "{answer_sdp}");
+        offerer.sdp_api().accept_answer(pending, answer).unwrap();
+
+        // Encode 25 x 20 ms frames of a 440 Hz mono tone with the real Opus encoder.
+        let format = AudioFormat::VOICE;
+        let frame_samples = format.samples_per_frame();
+        let mut encoder = OpusEncoder::new(format, 32_000).unwrap();
+        let packet_count = 25;
+        let mut packets = Vec::with_capacity(packet_count);
+        let mut phase = 0.0f32;
+        let step = 440.0 * 2.0 * std::f32::consts::PI / format.sample_rate as f32;
+        for _ in 0..packet_count {
+            let samples: Vec<i16> = (0..frame_samples)
+                .map(|_| {
+                    let sample = (phase.sin() * 12_000.0) as i16;
+                    phase = (phase + step) % (2.0 * std::f32::consts::PI);
+                    sample
+                })
+                .collect();
+            let packet = encoder.encode(&samples).unwrap();
+            assert!(!packet.is_empty());
+            packets.push(packet);
+        }
+
+        let opus_pt = offerer
+            .writer(mic_mid)
+            .expect("phone writer for mic m-line")
+            .payload_params()
+            .find(|params| params.spec().codec == Codec::Opus)
+            .map(|params| params.pt())
+            .expect("phone negotiated Opus");
+        assert_eq!(host.mic.as_ref().map(|track| track.pt), Some(opus_pt));
+
+        let mut buf = [0u8; 2000];
+        let deadline = now + std::time::Duration::from_secs(10);
+        let mut phone_connected = false;
+        let mut sent = 0usize;
+        let mut pts_us = 0u64;
+        let mut next_send = Instant::now();
+        let mut received: Vec<(Mid, Pt, Vec<u8>)> = Vec::new();
+        while Instant::now() < deadline && received.len() < packets.len() {
+            // Host -> phone socket.
+            while let Ok((n, src)) = phone_socket.recv_from(&mut buf) {
+                let now = Instant::now();
+                let input = Input::Receive(
+                    now,
+                    str0m::net::Receive {
+                        proto: str0m::net::Protocol::Udp,
+                        source: src,
+                        destination: phone_addr,
+                        contents: buf[..n].try_into().unwrap(),
+                    },
+                );
+                if offerer.accepts(&input) {
+                    let _ = offerer.handle_input(input);
+                }
+            }
+            // Pump host outputs.
+            loop {
+                match host.poll_output() {
+                    HostOutput::Transmit {
+                        contents,
+                        destination,
+                    } => {
+                        let _ = host_socket.send_to(&contents, destination);
+                    }
+                    HostOutput::Timeout(t) => {
+                        if t <= Instant::now() {
+                            let _ = host.handle_timeout(Instant::now());
+                        }
+                        break;
+                    }
+                    HostOutput::MediaData { mid, pt, data } => {
+                        received.push((mid, pt, data));
+                    }
+                    HostOutput::Closed => break,
+                    _ => {}
+                }
+            }
+            // Phone -> host socket.
+            while let Ok((n, src)) = host_socket.recv_from(&mut buf) {
+                let now = Instant::now();
+                let _ = host.handle_datagram(now, &buf[..n], src, host_addr);
+            }
+            // Pump phone outputs.
+            loop {
+                match offerer.poll_output() {
+                    Ok(Output::Transmit(t)) => {
+                        let _ = phone_socket.send_to(&t.contents, t.destination);
+                    }
+                    Ok(Output::Timeout(t)) => {
+                        if t <= Instant::now() {
+                            let _ = offerer.handle_input(Input::Timeout(Instant::now()));
+                        }
+                        break;
+                    }
+                    Ok(Output::Event(Event::IceConnectionStateChange(
+                        IceConnectionState::Connected | IceConnectionState::Completed,
+                    ))) => {
+                        phone_connected = true;
+                    }
+                    Err(_) => break,
+                    _ => {}
+                }
+            }
+            if offerer.is_connected() {
+                phone_connected = true;
+            }
+            if phone_connected
+                && host.is_connected()
+                && sent < packets.len()
+                && Instant::now() >= next_send
+            {
+                let writer = offerer.writer(mic_mid).unwrap();
+                writer
+                    .write(
+                        opus_pt,
+                        Instant::now(),
+                        MediaTime::from_micros(pts_us),
+                        packets[sent].clone(),
+                    )
+                    .unwrap();
+                sent += 1;
+                pts_us += 20_000;
+                next_send = Instant::now() + std::time::Duration::from_millis(20);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = offerer.handle_input(Input::Timeout(Instant::now()));
+        }
+
+        assert!(host.is_connected(), "ICE should connect over loopback");
+        assert!(phone_connected, "phone ICE should connect");
+        assert_eq!(sent, packet_count, "phone should have written every packet");
+        assert!(
+            received.len() >= 20,
+            "expected at least 20 mic packets, got {}",
+            received.len()
+        );
+        for (mid, pt, data) in &received {
+            assert_eq!(*mid, mic_mid);
+            assert_eq!(*pt, opus_pt);
+            assert!(!data.is_empty());
+        }
+
+        let mut decoder = OpusDecoder::new(format).unwrap();
+        let mut pcm = Vec::new();
+        let mut frame = vec![0i16; frame_samples * 3];
+        for (_, _, packet) in &received {
+            let decoded = decoder.decode(packet, &mut frame).unwrap();
+            assert!(decoded >= frame_samples, "short Opus frame: {decoded}");
+            pcm.extend_from_slice(&frame[..frame_samples]);
+        }
+        assert!(
+            pcm.iter().any(|&sample| sample != 0),
+            "decoded PCM is silent"
+        );
+        let rms = (pcm
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / pcm.len() as f64)
+            .sqrt();
+        assert!(
+            (3_000.0..15_000.0).contains(&rms),
+            "decoded PCM RMS {rms:.1} outside expected tone range"
+        );
+        let tone = goertzel_magnitude(&pcm, 440.0, format.sample_rate as f32);
+        let off_tone = goertzel_magnitude(&pcm, 1_000.0, format.sample_rate as f32);
+        assert!(
+            tone > off_tone * 5.0,
+            "decoded tone not dominant at 440 Hz (440={tone:.0}, 1000={off_tone:.0})"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_directions_and_duplicates() {
+        let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, 9999))];
+
+        let (sdp, _, _, _) = offer_with(&[
+            (MediaKind::Audio, Direction::RecvOnly),
+            (MediaKind::Audio, Direction::RecvOnly),
+        ]);
+        let err = RtcHost::accept_offer(&sdp, &addrs).err().unwrap();
+        assert!(
+            matches!(&err, RtcHostError::UnsupportedMedia(message) if message.contains("duplicate audio")),
+            "{err}"
+        );
+
+        let (sdp, _, _, _) = offer_with(&[
+            (MediaKind::Audio, Direction::SendOnly),
+            (MediaKind::Audio, Direction::SendOnly),
+        ]);
+        let err = RtcHost::accept_offer(&sdp, &addrs).err().unwrap();
+        assert!(
+            matches!(&err, RtcHostError::UnsupportedMedia(message) if message.contains("duplicate audio sendonly")),
+            "{err}"
+        );
+
+        let (sdp, _, _, _) = offer_with(&[(MediaKind::Video, Direction::SendOnly)]);
+        assert!(matches!(
+            RtcHost::accept_offer(&sdp, &addrs),
+            Err(RtcHostError::UnsupportedMedia(_))
+        ));
+
+        let (sdp, _, _, _) = offer_with(&[(MediaKind::Audio, Direction::SendRecv)]);
+        assert!(matches!(
+            RtcHost::accept_offer(&sdp, &addrs),
+            Err(RtcHostError::UnsupportedMedia(_))
+        ));
+
+        let (sdp, _, _, _) = offer_with(&[(MediaKind::Audio, Direction::RecvOnly)]);
+        let no_pts: String = sdp
+            .lines()
+            .map(|line| {
+                if line.starts_with("m=audio ") {
+                    let mut parts: Vec<&str> = line.split_whitespace().collect();
+                    parts.truncate(3);
+                    format!("{}\r\n", parts.join(" "))
+                } else {
+                    format!("{line}\r\n")
+                }
+            })
+            .collect();
+        assert!(matches!(
+            RtcHost::accept_offer(&no_pts, &addrs),
+            Err(RtcHostError::InvalidSdp(_) | RtcHostError::UnsupportedMedia(_))
+        ));
+    }
+
+    #[test]
+    fn validate_answer_rejects_sendrecv_and_application() {
+        let (sdp, _, _, _) = offer_with(&[(MediaKind::Audio, Direction::RecvOnly)]);
+        let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, 9999))];
+        let (_, answer, _) = RtcHost::accept_offer(&sdp, &addrs).unwrap();
+        let answer_sdp = answer.to_sdp_string();
+        let bad_direction = answer_sdp.replace("a=sendonly", "a=sendrecv");
+        assert!(matches!(
+            validate_answer(&bad_direction),
+            Err(RtcHostError::UnsupportedMedia(_))
+        ));
+        let bad_application =
+            format!("{answer_sdp}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:9\r\n");
+        assert!(matches!(
+            validate_answer(&bad_application),
+            Err(RtcHostError::InvalidSdp(_) | RtcHostError::UnsupportedMedia(_))
+        ));
     }
 
     #[test]
