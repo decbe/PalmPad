@@ -29,6 +29,7 @@ hardware".
 | Screen video (RTC) | ❌ not wired | ❌ not wired | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 |
 | Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a |
 | Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` |
+| Phone mic as PC virtual microphone | ❌ backend unsupported | ❌ backend unsupported | ✅ PipeWire `pw-loopback`/`pw-cat` | ✅ PipeWire `pw-loopback`/`pw-cat` | n/a (phone is sender) | n/a | ⚠️ HTTPS + Linux PipeWire host |
 | HUD click-through | ✅ | ✅ | ⚠️ | ⚠️ | n/a | n/a | n/a |
 | Tray / minimize-to-tray | ✅ notification area (compile-checked) | ✅ menu bar (compile-checked) | ✅ AppIndicator (verified) | ✅ AppIndicator (verified; GNOME needs the extension) | n/a | n/a | n/a |
 | Background audio | n/a | n/a | n/a | n/a | ⚠️ audio session + review | ✅ foreground service | ❌ |
@@ -91,6 +92,14 @@ supported.
   the X11 `GetImage` path returns `BadMatch`, so end-to-end preview was verified
   with `PALMPAD_PREVIEW=synthetic`; system-audio capture was verified against
   the live PipeWire sink (see the ignored `live_*` tests).
+- Virtual microphone: `palmpad-media/src/linux/virtual_mic.rs` creates a
+  persistent PipeWire `Audio/Source` (`palmpad_mic`, description
+  `PalmPad 手机麦克风`) with `pw-loopback` and feeds it per RTC session through
+  `pw-cat --playback --raw ... -` (raw PCM must use stdin on PipeWire 1.4).
+  Writes are queued and drop the oldest frames instead of blocking; stop,
+  drop, replacement and parent death (`PR_SET_PDEATHSIG`) kill the helpers.
+  Requires `pw-loopback` and `pw-cat`; `PALMPAD_MIC=off` disables the source.
+  Other platforms report `mic_unavailable`.
 
 ### Linux Wayland
 
@@ -154,10 +163,17 @@ supported.
 
 ### PWA
 
-- Over HTTP: text/remote/files/preview/PC→phone audio playback work; microphone,
-  clipboard read, Wake Lock, and Service Worker do not (secure context).
+- Over HTTP: text/remote/files/preview/PC→phone audio playback work; microphone
+  (dictation and phone-as-PC-microphone), clipboard read, Wake Lock, and Service
+  Worker do not (secure context). The top-bar phone-microphone button is still
+  visible when the host advertises `rtc.mic`, but tapping it explains that HTTPS
+  (`https://…:12443`) or the native app is required.
 - Over HTTPS with a local CA: all web APIs become available, but the CA install
-  is a manual step.
+  is a manual step. On a Linux host with PipeWire, the phone microphone button
+  captures through `getUserMedia` and feeds the `palmpad_mic` virtual source;
+  the device also needs the explicit `mic` scope on the PC and the host's
+  `audio`/PipeWire backend. It is off by default and never re-opens on reload
+  or reconnect. PC system audio playback is independent and keeps its fallback.
 - The native shell is the recommended full-featured client.
 
 ---
@@ -219,6 +235,7 @@ full audio client.
 | Window preview | removed | removed | removed | removed | n/a | n/a |
 | System audio | CI | manual | CI | manual | n/a | n/a |
 | Mic → PC ASR | n/a | n/a | n/a | n/a | emulator + device | simulator + device |
+| Phone mic → PC virtual source | n/a | n/a | session + ignored live PipeWire test | session + ignored live PipeWire test | n/a | n/a | manual HTTPS browser + Linux host |
 | Background audio | n/a | n/a | n/a | n/a | device | device |
 | PWA | Playwright | Playwright | Playwright | Playwright | Chrome | Safari |
 

@@ -12,7 +12,7 @@ use palmpad_core::{ControlMessage, ErrorMessage, TextResult};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
 use palmpad_media::video::{VideoBackend, VideoStatus};
-use palmpad_media::{AudioFormat, AudioSourceFactory};
+use palmpad_media::{AudioFormat, AudioSourceFactory, VirtualMic};
 
 use crate::audit::{AuditExport, AuditLog, RotationPolicy};
 use crate::devices::{Device, DeviceStore};
@@ -112,6 +112,8 @@ pub struct RtcMetrics {
     pub bytes_sent: Arc<std::sync::atomic::AtomicU64>,
     pub keyframes_sent: Arc<std::sync::atomic::AtomicU64>,
     pub bitrate_kbps: Arc<std::sync::atomic::AtomicU32>,
+    pub mic_packets_received: Arc<std::sync::atomic::AtomicU64>,
+    pub mic_bytes_received: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct ActiveRtc {
@@ -119,6 +121,8 @@ struct ActiveRtc {
     rtc_id: u64,
     /// Whether the negotiated session carries the screen video track.
     has_video: bool,
+    /// Whether the negotiated session carries the phone microphone track.
+    has_mic: bool,
     cancel: Option<tokio::sync::oneshot::Sender<String>>,
     metrics: RtcMetrics,
 }
@@ -186,6 +190,8 @@ pub struct AppState {
     audio: Mutex<Option<Arc<dyn AudioSourceFactory>>>,
     /// Where screen video comes from. `None` disables the WebRTC video track.
     video: Mutex<Option<Arc<dyn VideoBackend>>>,
+    /// Persistent virtual microphone for the phone mic RTC track.
+    virtual_mic: Mutex<Option<Arc<dyn VirtualMic>>>,
     /// Local speech-to-text engine. `None` means voice transcription is not
     /// configured on this host.
     asr: Mutex<Option<Arc<dyn AsrEngine>>>,
@@ -257,6 +263,7 @@ impl AppState {
             pointer_errors: AtomicU64::new(0),
             audio: Mutex::new(None),
             video: Mutex::new(None),
+            virtual_mic: Mutex::new(None),
             asr: Mutex::new(None),
             asr_captures: Mutex::new(HashMap::new()),
             asr_jobs: Mutex::new(HashMap::new()),
@@ -844,6 +851,21 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// Install the persistent virtual microphone backend (Linux: PipeWire).
+    pub fn configure_virtual_mic(&self, backend: Arc<dyn VirtualMic>) {
+        *self.virtual_mic.lock().unwrap() = Some(backend);
+    }
+
+    pub fn virtual_mic(&self) -> Option<Arc<dyn VirtualMic>> {
+        self.virtual_mic.lock().unwrap().clone()
+    }
+
+    /// Whether the host can receive the phone microphone: the build needs
+    /// Opus decoding and a healthy persistent virtual microphone source.
+    pub fn mic_available(&self) -> bool {
+        cfg!(feature = "audio") && self.virtual_mic().is_some_and(|mic| mic.available())
+    }
+
     /// True while `generation` is still the device's current control session.
     pub fn session_current(&self, device_id: &str, generation: u64) -> bool {
         self.sessions
@@ -859,12 +881,14 @@ impl AppState {
 
     /// Register a new RTC media session for a device, cancelling any previous
     /// one. Returns false when the control session is no longer current.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_rtc(
         &self,
         device_id: &str,
         generation: u64,
         rtc_id: u64,
         has_video: bool,
+        has_mic: bool,
         cancel: tokio::sync::oneshot::Sender<String>,
         metrics: RtcMetrics,
     ) -> bool {
@@ -881,6 +905,7 @@ impl AppState {
                     session_generation: generation,
                     rtc_id,
                     has_video,
+                    has_mic,
                     cancel: Some(cancel),
                     metrics,
                 },
@@ -971,6 +996,7 @@ impl AppState {
         let status = self.video_status();
         let rtc = self.rtc.lock().unwrap();
         let video_active = rtc.values().any(|entry| entry.has_video);
+        let mic_active = rtc.values().any(|entry| entry.has_mic);
         let latest_video = rtc
             .iter()
             .filter(|(_, entry)| entry.has_video)
@@ -985,6 +1011,7 @@ impl AppState {
             None => (false, None, None),
         };
         let audio_available = cfg!(feature = "audio") && self.audio_factory().is_some();
+        let mic_available = self.mic_available();
         let cursor_available = self
             .video_backend()
             .map(|backend| backend.cursor().is_some())
@@ -993,12 +1020,14 @@ impl AppState {
             "available": status.available,
             "video": status.available,
             "audio": audio_available,
+            "mic": mic_available,
             "cursor": cursor_available,
             "codecs": ["h264", "opus"],
             "sharing": status.enabled,
             "capturing": status.capturing,
             "active": active_flag,
             "video_active": video_active,
+            "mic_active": mic_active,
             "viewers": rtc.len(),
             "viewer": viewer,
             "width": status.width,
@@ -1011,6 +1040,8 @@ impl AppState {
             "connected": metrics.as_ref().map(|m| m.connected.load(Ordering::Relaxed)).unwrap_or(false),
             "frames_sent": metrics.as_ref().map(|m| m.frames_sent.load(Ordering::Relaxed)).unwrap_or(0),
             "bytes_sent": metrics.as_ref().map(|m| m.bytes_sent.load(Ordering::Relaxed)).unwrap_or(0),
+            "mic_packets_received": metrics.as_ref().map(|m| m.mic_packets_received.load(Ordering::Relaxed)).unwrap_or(0),
+            "mic_bytes_received": metrics.as_ref().map(|m| m.mic_bytes_received.load(Ordering::Relaxed)).unwrap_or(0),
         })
     }
 

@@ -205,6 +205,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    #[cfg(feature = "audio")]
+    let mic_status = match std::env::var("PALMPAD_MIC").as_deref() {
+        Ok("off") | Ok("0") => "off (PALMPAD_MIC=off)".to_string(),
+        _ => match palmpad_media::platform_virtual_mic() {
+            Ok(mic) => {
+                let name = mic.name();
+                state.configure_virtual_mic(mic);
+                format!("{name} (palmpad_mic)")
+            }
+            Err(error) => format!("unavailable ({error})"),
+        },
+    };
+    #[cfg(not(feature = "audio"))]
+    let mic_status = "unavailable (rebuild with --features audio)".to_string();
+
     let asr_status = match std::env::var("PALMPAD_ASR").as_deref() {
         Ok("off") | Ok("0") => {
             state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(
@@ -389,6 +404,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("audit:   {audit_status}");
     println!("share:   {share_status}");
     println!("audio:   {audio_status}");
+    println!("mic:     {mic_status}");
     println!("asr:     {asr_status}");
     println!("video:   {video_status}");
     println!(

@@ -113,7 +113,7 @@ async fn run(
             device_id: None,
             device_name: Some("PalmPad PC".into()),
             role: ClientRole::Desktop,
-            capabilities: vec!["text".into(), "pointer".into(), "asr".into()],
+            capabilities: vec!["text".into(), "pointer".into(), "asr".into(), "mic".into()],
         }),
     )
     .await?;

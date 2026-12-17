@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "audio"), allow(dead_code))]
 //! WebRTC media plane: signaling over the Noise control lane, host-only ICE,
 //! DTLS-SRTP and real H.264 RTP output from the configured video backend.
 

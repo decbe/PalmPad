@@ -21,7 +21,21 @@ function deferred<T>() {
 }
 
 class FakeTrack {
+  stopped = 0;
   constructor(readonly kind: "video" | "audio") {}
+  stop() {
+    this.stopped += 1;
+  }
+}
+
+class FakeStream {
+  constructor(readonly tracks: FakeTrack[]) {}
+  getTracks() {
+    return this.tracks;
+  }
+  getAudioTracks() {
+    return this.tracks.filter((track) => track.kind === "audio");
+  }
 }
 
 class FakePeer implements RtcPeerLike {
@@ -30,13 +44,28 @@ class FakePeer implements RtcPeerLike {
   localDescription: { sdp?: string | null } | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
   ontrack: ((event: { track: MediaStreamTrack }) => void) | null = null;
-  transceivers: Array<{ kind: string; direction?: string; codecs?: unknown[] }> = [];
+  transceivers: Array<{
+    kind: string;
+    direction?: string;
+    codecs?: unknown[];
+    track?: FakeTrack;
+  }> = [];
   closed = false;
   offerSdp = "v=0 offer";
   answerSdp = "v=0 answer";
 
-  addTransceiver(kind: "video" | "audio", init?: { direction?: string }): RtcTransceiverLike {
-    const entry = { kind, direction: init?.direction, codecs: [] as unknown[] };
+  addTransceiver(
+    kindOrTrack: "video" | "audio" | { kind?: string; stop(): void },
+    init?: { direction?: string },
+  ): RtcTransceiverLike {
+    const track = typeof kindOrTrack === "string" ? undefined : (kindOrTrack as FakeTrack);
+    const kind = typeof kindOrTrack === "string" ? kindOrTrack : (track?.kind ?? "track");
+    const entry = {
+      kind,
+      direction: init?.direction,
+      codecs: [] as unknown[],
+      ...(track ? { track } : {}),
+    };
     this.transceivers.push(entry);
     return {
       direction: entry.direction,
@@ -291,4 +320,213 @@ describe("RtcController", () => {
       vi.useRealTimers();
     }
   });
+
+  it("sends the phone microphone as a sendonly Opus track and stops it on stop()", async () => {
+    (globalThis as { RTCRtpSender?: unknown }).RTCRtpSender = {
+      getCapabilities: () => ({
+        codecs: [{ mimeType: "audio/PCMU" }, { mimeType: "audio/opus" }],
+      }),
+    };
+    const peer = new FakePeer();
+    const track = new FakeTrack("audio");
+    const stream = new FakeStream([track]);
+    const constraints: unknown[] = [];
+    const controller = new RtcController(
+      {},
+      {
+        createPeer: () => peer,
+        isSecureContext: () => true,
+        mediaDevices: {
+          async getUserMedia(value) {
+            constraints.push(value);
+            return stream;
+          },
+        },
+      },
+    );
+    const sig = signaling();
+    await controller.start(sig, { video: false, audio: false, mic: true });
+    expect(constraints).toEqual([
+      {
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      },
+    ]);
+    expect(peer.transceivers).toHaveLength(1);
+    expect(peer.transceivers[0].direction).toBe("sendonly");
+    expect(peer.transceivers[0].track).toBe(track);
+    expect((peer.transceivers[0].codecs as Array<{ mimeType: string }>)[0].mimeType).toBe(
+      "audio/opus",
+    );
+    expect(controller.hasMic).toBe(true);
+    expect(controller.hasAudio).toBe(false);
+    expect(controller.hasVideo).toBe(false);
+    expect(controller.currentPhase).toBe("connecting");
+
+    // A mic-only session has no remote track to wait for; ICE connected is
+    // enough to report playback.
+    peer.setIce("connected");
+    expect(controller.currentPhase).toBe("playing");
+
+    controller.stop(true);
+    expect(track.stopped).toBe(1);
+    expect(controller.hasMic).toBe(false);
+    expect(peer.closed).toBe(true);
+    expect(sig.stops).toBe(1);
+    delete (globalThis as { RTCRtpSender?: unknown }).RTCRtpSender;
+  });
+
+  it("keeps the phone microphone sendonly while receiving PC audio", async () => {
+    const peer = new FakePeer();
+    const track = new FakeTrack("audio");
+    const stream = new FakeStream([track]);
+    const audios: unknown[] = [];
+    const controller = new RtcController(
+      { onAudioTrack: (value) => audios.push(value) },
+      {
+        createPeer: () => peer,
+        isSecureContext: () => true,
+        mediaDevices: { getUserMedia: async () => stream },
+      },
+    );
+    await controller.start(signaling(), { video: false, audio: true, mic: true });
+    expect(peer.transceivers.map((entry) => [entry.kind, entry.direction])).toEqual([
+      ["audio", "recvonly"],
+      ["audio", "sendonly"],
+    ]);
+    expect(peer.transceivers[1].track).toBe(track);
+    peer.emitTrack("audio");
+    peer.setIce("connected");
+    expect(audios).toHaveLength(1);
+    expect(controller.currentPhase).toBe("playing");
+    controller.stop(true);
+    expect(track.stopped).toBe(1);
+  });
+
+  it("requires a secure context and reports microphone permission/device errors", async () => {
+    const peer = new FakePeer();
+    const insecureFailures: Array<{ code: string; message: string }> = [];
+    const insecure = new RtcController(
+      { onFailure: (code, message) => insecureFailures.push({ code, message }) },
+      {
+        createPeer: () => peer,
+        isSecureContext: () => false,
+        mediaDevices: {
+          getUserMedia: async () => {
+            throw new Error("must not be called");
+          },
+        },
+      },
+    );
+    await expect(
+      insecure.start(signaling(), { video: false, audio: false, mic: true }),
+    ).rejects.toThrow();
+    expect(insecureFailures).toEqual([
+      {
+        code: "mic_insecure",
+        message: "当前页面不是安全环境，请使用 HTTPS 或 PalmPad 手机应用打开",
+      },
+    ]);
+    expect(insecure.currentPhase).toBe("failed");
+    expect(peer.closed).toBe(false);
+
+    for (const [name, code, message] of [
+      ["NotAllowedError", "mic_permission", "麦克风权限被拒绝，请在系统或浏览器设置中允许使用麦克风"],
+      ["NotFoundError", "mic_no_device", "没有找到麦克风，请确认手机已连接麦克风"],
+    ] as const) {
+      const deniedPeer = new FakePeer();
+      const failures: Array<{ code: string; message: string }> = [];
+      const controller = new RtcController(
+        { onFailure: (failureCode, failureMessage) => failures.push({ code: failureCode, message: failureMessage }) },
+        {
+          createPeer: () => deniedPeer,
+          isSecureContext: () => true,
+          mediaDevices: {
+            getUserMedia: async () => {
+              throw { name };
+            },
+          },
+        },
+      );
+      await expect(
+        controller.start(signaling(), { video: false, audio: false, mic: true }),
+      ).rejects.toThrow();
+      expect(failures).toEqual([{ code, message }]);
+      expect(deniedPeer.closed).toBe(true);
+    }
+  });
+
+  it("stops the microphone track when replaced, aborted, or stopped mid-prompt", async () => {
+    const stream1 = new FakeStream([new FakeTrack("audio")]);
+    const stream2 = new FakeStream([new FakeTrack("audio")]);
+    const streams = [stream1, stream2];
+    const peer1 = new FakePeer();
+    const peer2 = new FakePeer();
+    const peers = [peer1, peer2];
+    const controller = new RtcController(
+      {},
+      {
+        createPeer: () => peers.shift()!,
+        isSecureContext: () => true,
+        mediaDevices: { getUserMedia: async () => streams.shift()! },
+      },
+    );
+    const sig = signaling();
+    await controller.start(sig, { video: false, audio: false, mic: true });
+    expect(stream1.tracks[0].stopped).toBe(0);
+    await controller.start(sig, { video: false, audio: false, mic: true });
+    expect(stream1.tracks[0].stopped).toBe(1);
+    expect(peer1.closed).toBe(true);
+    expect(stream2.tracks[0].stopped).toBe(0);
+    controller.abort();
+    expect(stream2.tracks[0].stopped).toBe(1);
+    expect(peer2.closed).toBe(true);
+    expect(controller.hasMic).toBe(false);
+
+    // stop() while getUserMedia is pending must stop the late stream.
+    const gate = deferred<FakeStream>();
+    const late = new FakeStream([new FakeTrack("audio")]);
+    const latePeer = new FakePeer();
+    const lateController = new RtcController(
+      {},
+      {
+        createPeer: () => latePeer,
+        isSecureContext: () => true,
+        mediaDevices: { getUserMedia: () => gate.promise },
+      },
+    );
+    const pending = lateController.start(signaling(), {
+      video: false,
+      audio: false,
+      mic: true,
+    });
+    lateController.stop(true);
+    gate.resolve(late);
+    await pending;
+    expect(late.tracks[0].stopped).toBe(1);
+    expect(latePeer.closed).toBe(true);
+    expect(lateController.hasMic).toBe(false);
+
+    // Host-side stop also stops capture.
+    const hostStream = new FakeStream([new FakeTrack("audio")]);
+    const hostPeer = new FakePeer();
+    const hostController = new RtcController(
+      {},
+      {
+        createPeer: () => hostPeer,
+        isSecureContext: () => true,
+        mediaDevices: { getUserMedia: async () => hostStream },
+      },
+    );
+    await hostController.start(signaling(), { video: false, audio: false, mic: true });
+    hostController.handleHostStop("permission");
+    expect(hostStream.tracks[0].stopped).toBe(1);
+    expect(hostPeer.closed).toBe(true);
+    expect(hostController.hasMic).toBe(false);
+  });
+
 });

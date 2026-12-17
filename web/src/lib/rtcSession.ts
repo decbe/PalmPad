@@ -6,6 +6,12 @@
  * lane. No STUN/TURN servers are configured: LAN host candidates only.
  */
 
+import {
+  MIC_INSECURE_MESSAGE,
+  MIC_UNSUPPORTED_MESSAGE,
+  describeMicCaptureError,
+} from "./micSession";
+
 export interface RtcOfferOptions {
   max_fps?: number;
   max_width?: number;
@@ -46,8 +52,25 @@ export interface RtcTransceiverLike {
   stop?(): void;
 }
 
+export interface RtcMediaTrackLike {
+  kind?: string;
+  stop(): void;
+}
+
+export interface RtcMediaStreamLike {
+  getTracks(): RtcMediaTrackLike[];
+  getAudioTracks?(): RtcMediaTrackLike[];
+}
+
+export interface RtcMediaDevicesLike {
+  getUserMedia(constraints: Record<string, unknown>): Promise<RtcMediaStreamLike>;
+}
+
 export interface RtcPeerLike {
-  addTransceiver(kind: "video" | "audio", init?: { direction?: string }): RtcTransceiverLike;
+  addTransceiver(
+    kindOrTrack: "video" | "audio" | RtcMediaTrackLike,
+    init?: { direction?: string },
+  ): RtcTransceiverLike;
   createOffer(): Promise<{ sdp?: string | null }>;
   setLocalDescription(description: { type: "offer"; sdp: string }): Promise<void>;
   setRemoteDescription(description: { type: "answer"; sdp: string }): Promise<void>;
@@ -66,6 +89,7 @@ export type RtcPeerFactory = (config: { iceServers: [] }) => RtcPeerLike;
 export interface RtcStartRequest {
   video: boolean;
   audio?: boolean;
+  mic?: boolean;
   options?: RtcOfferOptions;
 }
 
@@ -103,15 +127,24 @@ export function sortViewerCodecs<T extends { mimeType: string; sdpFmtpLine?: str
 export function applyCodecPreferences(
   transceiver: RtcTransceiverLike,
   kind: "video" | "audio",
+  direction: "send" | "recv" = "recv",
 ): void {
   if (!transceiver.setCodecPreferences) return;
   try {
+    const globals = globalThis as unknown as {
+      RTCRtpSender?: { getCapabilities?: (k: string) => { codecs?: unknown[] } | null };
+      RTCRtpReceiver?: { getCapabilities?: (k: string) => { codecs?: unknown[] } | null };
+    };
+    const senderCapabilities = (media: string) =>
+      globals.RTCRtpSender?.getCapabilities?.(media);
+    const receiverCapabilities = (media: string) =>
+      globals.RTCRtpReceiver?.getCapabilities?.(media);
     const capabilities =
       kind === "video"
-        ? (globalThis as unknown as { RTCRtpSender?: { getCapabilities?: (k: string) => { codecs?: unknown[] } | null } })
-            .RTCRtpSender?.getCapabilities?.("video")
-        : (globalThis as unknown as { RTCRtpReceiver?: { getCapabilities?: (k: string) => { codecs?: unknown[] } | null } })
-            .RTCRtpReceiver?.getCapabilities?.("audio");
+        ? senderCapabilities("video")
+        : direction === "send"
+          ? senderCapabilities("audio") ?? receiverCapabilities("audio")
+          : receiverCapabilities("audio");
     const codecs = capabilities?.codecs ?? [];
     if (!codecs.length) return;
     const sorted = sortViewerCodecs(
@@ -191,6 +224,8 @@ export function statsFromReport(
 
 export interface RtcControllerOptions {
   createPeer?: RtcPeerFactory;
+  mediaDevices?: RtcMediaDevicesLike;
+  isSecureContext?: () => boolean;
 }
 
 export class RtcController {
@@ -200,8 +235,11 @@ export class RtcController {
   private epoch = 0;
   private wantVideo = false;
   private wantAudio = false;
+  private wantMic = false;
   private videoTrack: MediaStreamTrack | null = null;
   private audioTrack: MediaStreamTrack | null = null;
+  private micStream: RtcMediaStreamLike | null = null;
+  private micTrack: RtcMediaTrackLike | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -211,6 +249,8 @@ export class RtcController {
   private hostSession = false;
   private readonly createPeer: RtcPeerFactory;
   private readonly hasPeerFactory: boolean;
+  private readonly mediaDevices: RtcMediaDevicesLike | undefined;
+  private readonly isSecureContext: (() => boolean) | undefined;
 
   constructor(
     private callbacks: RtcControllerCallbacks = {},
@@ -220,6 +260,8 @@ export class RtcController {
     this.createPeer =
       options.createPeer ??
       ((config) => new RTCPeerConnection(config) as unknown as RtcPeerLike);
+    this.mediaDevices = options.mediaDevices;
+    this.isSecureContext = options.isSecureContext;
   }
 
   get currentPhase(): RtcPhase {
@@ -234,6 +276,10 @@ export class RtcController {
     return this.wantAudio;
   }
 
+  get hasMic(): boolean {
+    return this.wantMic;
+  }
+
   get currentOptions(): RtcOfferOptions | undefined {
     return this.activeOptions;
   }
@@ -246,7 +292,8 @@ export class RtcController {
   start(signaling: RtcSignaling, request: RtcStartRequest): Promise<void> {
     const video = request.video === true;
     const audio = request.audio === true;
-    if (!video && !audio) {
+    const mic = request.mic === true;
+    if (!video && !audio && !mic) {
       this.stop(true);
       return Promise.resolve();
     }
@@ -256,11 +303,21 @@ export class RtcController {
     this.signaling = signaling;
     this.wantVideo = video;
     this.wantAudio = audio;
+    this.wantMic = mic;
     this.activeOptions = request.options;
     this.setPhase("starting");
 
     if (!this.hasPeerFactory && !supportsRtc()) {
       return Promise.reject(this.fail(epoch, "unsupported", "当前浏览器不支持 WebRTC"));
+    }
+    if (mic) {
+      if (!this.resolveSecureContext()) {
+        return Promise.reject(this.fail(epoch, "mic_insecure", MIC_INSECURE_MESSAGE));
+      }
+      const devices = this.resolveMediaDevices();
+      if (!devices || typeof devices.getUserMedia !== "function") {
+        return Promise.reject(this.fail(epoch, "mic_unsupported", MIC_UNSUPPORTED_MESSAGE));
+      }
     }
 
     let peer: RtcPeerLike;
@@ -273,18 +330,28 @@ export class RtcController {
     }
     this.peer = peer;
 
-    return this.negotiate(epoch, peer, signaling, video, audio, request.options);
+    return this.negotiate(
+      epoch,
+      peer,
+      signaling,
+      { video, audio, mic },
+      request.options,
+    );
   }
 
   private async negotiate(
     epoch: number,
     peer: RtcPeerLike,
     signaling: RtcSignaling,
-    video: boolean,
-    audio: boolean,
+    tracks: { video: boolean; audio: boolean; mic: boolean },
     options: RtcOfferOptions | undefined,
   ): Promise<void> {
+    const { video, audio, mic } = tracks;
     try {
+      if (mic) {
+        await this.acquireMic(epoch);
+        if (epoch !== this.epoch) return;
+      }
       if (video) {
         const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
         applyCodecPreferences(transceiver, "video");
@@ -292,6 +359,12 @@ export class RtcController {
       if (audio) {
         const transceiver = peer.addTransceiver("audio", { direction: "recvonly" });
         applyCodecPreferences(transceiver, "audio");
+      }
+      if (mic) {
+        const track = this.micTrack;
+        if (!track) throw new Error("microphone track is missing");
+        const transceiver = peer.addTransceiver(track, { direction: "sendonly" });
+        applyCodecPreferences(transceiver, "audio", "send");
       }
 
       peer.ontrack = (event) => {
@@ -357,7 +430,7 @@ export class RtcController {
         clearTimeout(this.connectTimer);
         this.connectTimer = null;
       }
-      if (this.videoTrack || this.audioTrack) {
+      if (this.videoTrack || this.audioTrack || this.wantMic) {
         this.setPhase("playing");
       }
     } else if (state === "failed") {
@@ -398,6 +471,81 @@ export class RtcController {
     this.callbacks.onPhase?.(phase, detail);
   }
 
+  private resolveMediaDevices(): RtcMediaDevicesLike | undefined {
+    if (this.mediaDevices) return this.mediaDevices;
+    if (typeof navigator === "undefined") return undefined;
+    return (navigator as unknown as { mediaDevices?: RtcMediaDevicesLike }).mediaDevices;
+  }
+
+  private resolveSecureContext(): boolean {
+    if (this.isSecureContext) return this.isSecureContext();
+    if (typeof window === "undefined") return true;
+    return window.isSecureContext !== false;
+  }
+
+  private async acquireMic(epoch: number): Promise<void> {
+    const devices = this.resolveMediaDevices();
+    if (!devices || typeof devices.getUserMedia !== "function") {
+      throw codedError("mic_unsupported", MIC_UNSUPPORTED_MESSAGE);
+    }
+    let stream: RtcMediaStreamLike;
+    try {
+      stream = await devices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+    } catch (cause) {
+      const mapped = describeMicCaptureError(cause);
+      throw codedError(mapped.code, mapped.message);
+    }
+    if (epoch !== this.epoch) {
+      stopStreamTracks(stream);
+      return;
+    }
+    const audioTracks =
+      typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
+    const allTracks = stream.getTracks();
+    const track =
+      audioTracks[0] ??
+      allTracks.find((candidate) => candidate.kind === "audio") ??
+      allTracks[0];
+    if (!track) {
+      stopStreamTracks(stream);
+      throw codedError("mic_no_device", "没有找到麦克风，请确认手机已连接麦克风");
+    }
+    this.micStream = stream;
+    this.micTrack = track;
+  }
+
+  /** Stop the local microphone capture; the sender must not keep it live. */
+  private stopMicTracks(): void {
+    const stream = this.micStream;
+    const track = this.micTrack;
+    this.micStream = null;
+    this.micTrack = null;
+    if (track) {
+      try {
+        track.stop();
+      } catch {
+        // Already stopped.
+      }
+    }
+    if (stream) {
+      for (const candidate of stream.getTracks()) {
+        if (candidate === track) continue;
+        try {
+          candidate.stop();
+        } catch {
+          // Already stopped.
+        }
+      }
+    }
+  }
+
   private cleanupPeer(): void {
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
@@ -414,6 +562,7 @@ export class RtcController {
     this.previousSample = null;
     this.videoTrack = null;
     this.audioTrack = null;
+    this.stopMicTracks();
     if (this.peer) {
       try {
         this.peer.close();
@@ -447,6 +596,8 @@ export class RtcController {
     const hadSession =
       this.hostSession ||
       this.peer !== null ||
+      this.micTrack !== null ||
+      this.wantMic ||
       this.phase === "starting" ||
       this.phase === "connecting" ||
       this.phase === "playing";
@@ -455,6 +606,7 @@ export class RtcController {
     this.cleanupPeer();
     this.wantVideo = false;
     this.wantAudio = false;
+    this.wantMic = false;
     if (notifyHost && hadSession) {
       try {
         this.signaling?.stopRtc();
@@ -474,6 +626,7 @@ export class RtcController {
     this.cleanupPeer();
     this.wantVideo = false;
     this.wantAudio = false;
+    this.wantMic = false;
     this.signaling = null;
     this.setPhase("closed", reason);
     this.callbacks.onStopped?.(reason);
@@ -487,8 +640,25 @@ export class RtcController {
     this.cleanupPeer();
     this.wantVideo = false;
     this.wantAudio = false;
+    this.wantMic = false;
     this.signaling = null;
     this.setPhase("closed");
+  }
+}
+
+function codedError(code: string, message: string): Error & { code: string } {
+  const error = new Error(message) as Error & { code: string };
+  error.code = code;
+  return error;
+}
+
+function stopStreamTracks(stream: RtcMediaStreamLike): void {
+  for (const track of stream.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // Already stopped.
+    }
   }
 }
 

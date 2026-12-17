@@ -12,16 +12,17 @@ use super::shell::ShellView;
 use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
 use crate::ui::theme::Palette;
 
-/// The eight scopes a phone can hold, in display order (server contract).
-const SCOPES: [&str; 8] = [
-    "text", "pointer", "files", "audio", "asr", "video", "apps", "commands",
+/// The nine scopes a phone can hold, in display order (server contract).
+const SCOPES: [&str; 9] = [
+    "text", "pointer", "files", "audio", "mic", "asr", "video", "apps", "commands",
 ];
 
-const SCOPE_LABELS: [(&str, &str); 8] = [
+const SCOPE_LABELS: [(&str, &str); 9] = [
     ("text", "文本"),
     ("pointer", "指针键盘"),
     ("files", "文件"),
     ("audio", "音频"),
+    ("mic", "麦克风"),
     ("asr", "语音识别"),
     ("video", "屏幕视频"),
     ("apps", "应用"),
@@ -544,8 +545,19 @@ fn _label_check() {
 
 #[cfg(test)]
 mod tests {
-    use super::{revoked_status_at, sort_devices_for_ui, summary_online};
+    use super::{revoked_status_at, sort_devices_for_ui, summary_online, SCOPES, SCOPE_LABELS};
     use serde_json::json;
+
+    #[test]
+    fn scope_pills_cover_the_server_contract_including_mic() {
+        assert_eq!(SCOPES.len(), 9);
+        assert_eq!(SCOPE_LABELS.len(), 9);
+        assert!(SCOPES.contains(&"mic"));
+        assert!(SCOPE_LABELS.contains(&("mic", "麦克风")));
+        for (scope, _) in SCOPE_LABELS {
+            assert!(SCOPES.contains(&scope), "label without scope: {scope}");
+        }
+    }
 
     #[test]
     fn revoked_cards_show_the_remaining_days() {

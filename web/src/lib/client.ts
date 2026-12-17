@@ -294,7 +294,7 @@ export class PalmpadClient {
       device_id: options.deviceId ?? null,
       device_name: options.deviceName ?? "Browser",
       role: "pwa",
-      capabilities: ["text", "pointer", "audio", "video", "rtc", "files", "asr"],
+      capabilities: ["text", "pointer", "audio", "video", "rtc", "files", "asr", "mic"],
     });
 
     const serverHello = await this.nextPlain();

@@ -1,6 +1,9 @@
 # Phone microphone spike: reverse WebRTC audio + PipeWire virtual source
 
-Status: **validated spike** (not a full implementation). Date: 2026-12-18.
+Status: **validated spike, followed by the MVP implementation** (branch
+`decbe/palmpad-mic-spike`; server receive/Opus decode/virtual-mic feed, `mic`
+scope, desktop/CLI wiring, PWA top-bar toggle, and `m8_mic` tests). Date:
+2026-12-18. The sections below describe the original spike evidence and rules.
 Host: Debian 13, PipeWire 1.4.2, WirePlumber + `pipewire-pulse` running, no
 `pactl`/`pavucontrol`. `pw-loopback`, `pw-cat`, `pw-record`, `ffmpeg`,
 `arecord` are installed.

@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Scopes the server understands. Anything else is rejected by the admin API.
 pub const ALLOWED_SCOPES: &[&str] = &[
-    "text", "pointer", "files", "audio", "asr", "video", "apps", "commands",
+    "text", "pointer", "files", "audio", "mic", "asr", "video", "apps", "commands",
 ];
 
 /// Scopes a newly paired phone gets. The file scope is retained for the
@@ -273,6 +273,13 @@ mod tests {
         let first = store.find_by_id(&id).unwrap().revoked_at;
         assert!(store.revoke(&id));
         assert_eq!(store.find_by_id(&id).unwrap().revoked_at, first);
+    }
+
+    #[test]
+    fn mic_scope_is_explicitly_grantable_but_not_default() {
+        assert!(ALLOWED_SCOPES.contains(&"mic"));
+        assert!(!DEFAULT_SCOPES.contains(&"mic"));
+        assert!(!Device::new("phone", vec![9u8; 32]).has_scope("mic"));
     }
 
     #[test]

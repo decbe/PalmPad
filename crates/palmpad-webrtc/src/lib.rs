@@ -173,13 +173,13 @@ impl RtcHost {
 
         let video = summary
             .video_mid
-            .and_then(|mid| select_track(&mut rtc, mid, MediaKind::Video));
+            .and_then(|mid| select_track(&rtc, mid, MediaKind::Video));
         let audio = summary
             .audio_mid
-            .and_then(|mid| select_track(&mut rtc, mid, MediaKind::Audio));
+            .and_then(|mid| select_track(&rtc, mid, MediaKind::Audio));
         let mic = summary
             .mic_mid
-            .and_then(|mid| select_track(&mut rtc, mid, MediaKind::Audio));
+            .and_then(|mid| select_track(&rtc, mid, MediaKind::Audio));
         if summary.has_video && video.is_none() {
             return Err(RtcHostError::UnsupportedMedia(
                 "offer has no compatible H.264 video".into(),
@@ -390,14 +390,21 @@ fn bwe_bps(estimate: str0m::bwe::BweKind) -> Option<u64> {
     }
 }
 
-fn select_track(rtc: &mut Rtc, mid: Mid, kind: MediaKind) -> Option<Track> {
-    let writer = rtc.writer(mid)?;
-    let params: PayloadParams = writer.payload_params().copied().find(|params| {
-        let codec = params.spec().codec;
-        match kind {
-            MediaKind::Video => codec == Codec::H264,
-            MediaKind::Audio => codec == Codec::Opus,
-        }
+fn select_track(rtc: &Rtc, mid: Mid, kind: MediaKind) -> Option<Track> {
+    // Use the negotiated remote payload types rather than `Rtc::writer(mid)`:
+    // `writer` is the send-side API and its docs promise `None` for non-sending
+    // directions, while a `recvonly` mic m-line is exactly what we need here.
+    let media = rtc.media(mid)?;
+    if media.disabled() {
+        return None;
+    }
+    let remote_pts = media.remote_pts();
+    let params: &PayloadParams = rtc.codec_config().params().iter().find(|params| {
+        remote_pts.contains(&params.pt())
+            && match kind {
+                MediaKind::Video => params.spec().codec == Codec::H264,
+                MediaKind::Audio => params.spec().codec == Codec::Opus,
+            }
     })?;
     Some(Track {
         mid,

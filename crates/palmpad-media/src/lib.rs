@@ -49,11 +49,27 @@ pub trait AudioSource: Send {
     fn stop(&mut self);
 }
 
-/// A 16-bit PCM sink (phone playback or PC monitor output).
+/// A 16-bit PCM sink (phone playback, PC monitor output or virtual mic feed).
 pub trait AudioSink: Send {
     fn format(&self) -> AudioFormat;
     fn write(&mut self, samples: &[i16]) -> Result<(), MediaError>;
     fn stop(&mut self);
+}
+
+/// A persistent virtual microphone source (phone -> PC). The source stays
+/// alive for the lifetime of the handle; each RTC mic session opens a feed
+/// sink that writes PCM into it.
+pub trait VirtualMic: Send + Sync {
+    /// Human-readable backend name for logs and status.
+    fn name(&self) -> &'static str;
+
+    /// Whether the persistent source is still running and usable.
+    fn available(&self) -> bool {
+        true
+    }
+
+    /// Open a fresh PCM feed into the persistent source for one session.
+    fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSink>, MediaError>;
 }
 
 #[cfg(target_os = "linux")]
@@ -85,6 +101,20 @@ pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
 #[cfg(not(all(target_os = "linux", feature = "audio")))]
 pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
     std::sync::Arc::new(UnsupportedAudio)
+}
+
+/// Start the persistent Linux virtual microphone (`pw-loopback` + `pw-cat`).
+/// Other platforms are unsupported.
+pub fn platform_virtual_mic() -> Result<std::sync::Arc<dyn VirtualMic>, MediaError> {
+    #[cfg(target_os = "linux")]
+    {
+        let mic = linux::PipeWireVirtualMic::start()?;
+        Ok(std::sync::Arc::new(mic))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(MediaError::Unsupported)
+    }
 }
 
 #[cfg(test)]

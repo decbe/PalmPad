@@ -4,9 +4,10 @@ Status: implemented. v2 removed the old cloud-style ASR uplink, window-preview,
 clipboard-control and panel messages, and added app switching. v4 drops the
 audio source choice: `audio_start` always streams the PC's system audio, never
 its microphone. v6 adds the WebRTC media plane (`rtc_*` signaling, `video`
-scope, H.264 screen video and Opus audio over the same peer connection) while
-keeping the v4 WebSocket audio lane as the fallback. The `asr_*` messages
-(local PC speech-to-text, §4 Voice input) are additive on v6 and do not bump
+scope, H.264 screen video, PC system audio and reverse phone-microphone Opus
+audio over the same peer connection) while keeping the v4 WebSocket audio lane
+as the fallback. The `asr_*` messages (local PC speech-to-text, §4 Voice input)
+and the phone-microphone offer/`mic` scope are additive on v6 and do not bump
 the version. The Rust server, the PWA and the native host share this document.
 
 This document is the single alignment source for the Rust server, the native
@@ -42,8 +43,9 @@ mobile host, and the PWA. The TypeScript types are generated from the Rust
 File messages (`file_*`) travel on the control lane. A separate bulk lane is
 not routed; the `bulk` key label is reserved for a future split.
 
-- LAN default is plain `ws://` with Noise E2EE inside. TLS is optional and not
-  implemented today.
+- LAN default is plain `ws://` with Noise E2EE inside. TLS (`wss://`) is
+  optional via the local-CA HTTPS listener (port 12443, `docs/https-lan.md`);
+  it is required for browser `getUserMedia` (dictation and phone microphone).
 - The control lane authenticates with the Noise handshake (plus an optional
   one-time token for first pairing); the media lane opens with a short-lived
   ticket issued on the control lane.
@@ -378,7 +380,9 @@ If audio cannot start, `audio_start` answers with one of:
 ### WebRTC media plane (v6)
 
 The RTC media plane carries screen video and PC system audio in one
-`RTCPeerConnection`; the legacy `/ws/media` audio lane stays as a fallback.
+`RTCPeerConnection`, and can additionally carry the phone's microphone in the
+reverse direction (browser `audio sendonly` → PC virtual microphone). The
+legacy `/ws/media` audio lane stays as a fallback for PC system audio.
 
 | type | direction | fields |
 |---|---|---|
@@ -388,36 +392,48 @@ The RTC media plane carries screen video and PC system audio in one
 | `rtc_stop` | both | `request_id?`, `reason?` |
 
 - **Offer validation.** The SDP is capped at 32 KiB (a 32 KiB limit protects
-  the control lane from junk). Only `video` and `audio` m-lines are accepted;
-  the phone offers them `recvonly` (or `inactive`), the PC answers
-  `sendonly`/`inactive`. Any `application`/SCTP m-line (DataChannel) is
-  rejected. Video uses H.264 Constrained Baseline with packetization-mode 1;
-  the profile-level-id follows the host capture cap: `42c01f` for ≤720p,
-  `42c028` for 1080p, and `42c032` for 2K/1440p. The host defaults to the
-  monitor's native resolution capped at 2560×1440 @ 30 fps, so a 1080p screen
-  stays 1080p and a 2K screen stays 2K (never upscaled). Audio uses Opus
-  48 kHz mono. No STUN/TURN servers are configured: the PC answers with a
-  single host IPv4 UDP candidate and runs ICE-lite; the browser gathers its
-  own host candidate too.
+  the control lane from junk). Only `video` and `audio` m-lines are accepted.
+  For receive media the phone offers `recvonly` (or `inactive`) and the PC
+  answers `sendonly`/`inactive`. For the phone microphone the phone offers one
+  `audio sendonly` m-line carrying its local track; the PC answers `recvonly`
+  (or `inactive`). One `audio recvonly` and one `audio sendonly` m-line may
+  coexist in the same offer/session; duplicates per direction are rejected.
+  Any `application`/SCTP m-line (DataChannel) is rejected. Video uses H.264
+  Constrained Baseline with packetization-mode 1; the profile-level-id
+  follows the host capture cap: `42c01f` for ≤720p, `42c028` for 1080p, and
+  `42c032` for 2K/1440p. The host defaults to the monitor's native resolution
+  capped at 2560×1440 @ 30 fps, so a 1080p screen stays 1080p and a 2K screen
+  stays 2K (never upscaled). Both audio directions use Opus 48 kHz mono. No
+  STUN/TURN servers are configured: the PC answers with a single host IPv4 UDP
+  candidate and runs ICE-lite; the browser gathers its own host candidate too.
+  There is no DataChannel or relay.
 - **Authorization.** A video m-line needs the `video` scope. Opening the phone's
   screen viewer while sharing is off is the passive share request: the host
   starts the capture backend (on Linux this opens the system ScreenCast picker),
   answers the offer, and begins sending frames once the PC user approves. A
-  cancelled or failed prompt ends the session with `capture_denied`. An audio
-  m-line needs the `audio` scope and a configured audio capture backend
-  (`audio_unavailable` otherwise). Audio-only sessions work without screen
-  sharing being on. `rtc_offer` requires the current control session
-  (`not_ready` otherwise). Permission denials, share prompts, starts and stops
-  are audited (`rtc_denied`, `rtc_share_requested`, `rtc_start`, `rtc_stop`,
-  `rtc_stop_request`).
+  cancelled or failed prompt ends the session with `capture_denied`. A
+  `recvonly` audio m-line needs the `audio` scope and a configured audio capture
+  backend (`audio_unavailable` otherwise). A `sendonly` microphone m-line
+  needs the explicit `mic` scope (not granted by default; enable it per device
+  in the desktop device page) and an available virtual-microphone backend
+  (`mic_unavailable` otherwise); a mic-only session does not require the
+  video or audio backends. Missing `mic` returns `rtc_error {code:"permission"}`
+  and audits `rtc_denied {scope:"mic"}`. Audio-only and mic-only sessions work
+  without screen sharing being on. `rtc_offer` requires the current control
+  session (`not_ready` otherwise). Permission denials, share prompts, starts
+  and stops are audited (`rtc_denied`, `rtc_share_requested`, `rtc_start`
+  with `"mic": true|false`, `rtc_stop`, `rtc_stop_request`).
 - **Lease and lifecycle.** A device has one active RTC session; a new offer
   replaces the old one (`reason: "replaced"`). Closing/replacing the control
-  session, revoking the device, removing the required scope, or stopping
-  screen sharing (video sessions only) cancels the session and pushes
-  `rtc_stop {reason}` to the phone. A session cancels on client `rtc_stop`
-  without a server push. The host binds a concrete host IPv4 address
-  (`state.host`, then `PALMPAD_RTC_BIND`, then a route lookup) on an ephemeral
-  UDP port; the same address is advertised as the host candidate.
+  session, revoking the device, removing the required scope (including `mic`
+  while a mic session runs), or stopping screen sharing (video sessions only)
+  cancels the session and pushes `rtc_stop {reason}` to the phone. A session
+  cancels on client `rtc_stop` without a server push; stopping, replacing,
+  revoking or cancelling a mic session stops the Opus decoder and closes the
+  virtual-microphone feed (the persistent source node stays available for the
+  next session). The host binds a concrete host IPv4 address (`state.host`,
+  then `PALMPAD_RTC_BIND`, then a route lookup) on an ephemeral UDP port; the
+  same address is advertised as the host candidate.
 - **Media.** The PC encodes H.264 (OpenH264 software, Annex-B access units,
   SPS/PPS prepended to IDR) and Opus 20 ms frames (`audio` feature). The
   default capture cap is 2560×1440 @ 30 fps with a 10 000 kbps initial
@@ -427,28 +443,54 @@ The RTC media plane carries screen video and PC system audio in one
   300–12000 kbps). On Linux capture uses xdg-desktop-portal ScreenCast +
   PipeWire (monitor source, restore token under the data dir) for video and the
   existing `pw-record`/`parec` sink monitor for audio.
+- **Phone microphone receive (Linux virtual source).** Incoming host-to-phone
+  Opus packets arrive on the `sendonly` audio m-line and are emitted by
+  `palmpad-webrtc` as `HostOutput::MediaData`, decoded by `OpusDecoder`
+  (48 kHz mono, 20 ms frames) and written as raw s16le PCM to an `AudioSink`.
+  On Linux the media layer exposes a persistent PipeWire `Audio/Source` named
+  `palmpad_mic` (description `PalmPad 手机麦克风`) via `pw-loopback`, plus a
+  per-session `pw-cat --playback --raw ... -` feed into the `palmpad_mic_in`
+  node; PCM goes through stdin because PipeWire 1.4 ignores file operands in
+  raw mode. Writes are non-blocking through a small bounded queue that drops
+  the oldest frames, and child processes are killed on stop/drop and on parent
+  death (`PR_SET_PDEATHSIG`). The default source is never changed. Hosts
+  without the `audio` feature, without `pw-loopback`/`pw-cat`, or on
+  non-Linux platforms report `mic_unavailable`. See `docs/mic-spike.md` for
+  the validated PipeWire/str0m findings.
 - **Transport preference.** The PWA opens the RTC session first for audio when
   `rtc.audio` is true; if negotiation, ICE, timeout, or the host rejects it,
   the controller falls back automatically to the legacy `audio_start` ticket +
   `/ws/media` lane for that control session and does not retry RTC audio on the
   same connection. Video always uses RTC; a failed video toggle leaves touch,
-  text and audio working.
+  text and audio working. The phone microphone is an explicit top-bar toggle
+  shown only when `rtc.mic` is true; it is off by default, is not persisted and
+  is not re-enabled automatically after reload or reconnect. Turning it on
+  requires a secure context (`https://…:12443`) and `navigator.mediaDevices.getUserMedia`
+  (mono audio with echo cancellation, noise suppression and auto gain); the
+  local track is sent on a `sendonly` audio transceiver alongside any
+  `recvonly` audio/video transceivers. Turning it off, disconnecting, host
+  stop, or closing the page immediately calls `track.stop()`. Microphone
+  failures never affect PC audio playback or dictation.
 - **`config {key: "rtc"}` status object.** Fields: `available` (video backend
   usable), `video` (video capability), `audio` (audio backend + feature
-  configured), `codecs` (`["h264","opus"]`), `sharing` (desktop share switch),
+  configured), `mic` (virtual-microphone backend + `audio` feature usable),
+  `codecs` (`["h264","opus"]`), `sharing` (desktop share switch),
   `capturing` (frames flowing), `active` (any RTC session), `video_active`
-  (a video RTC session), `viewers` (session count), `viewer` (device name),
-  `width`, `height`, `max_width`, `max_height`, `fps`, `bitrate_kbps`,
-  `detail`, `cursor`, `connected`,
-  `frames_sent`, `bytes_sent`. `cursor` reports whether the capture backend can
-  expose pointer positions for the pointer-following magnifier. The PC pushes
-  this object when sharing state, session state, or cap changes.
+  (a video RTC session), `mic_active` (a phone-microphone RTC session),
+  `viewers` (session count), `viewer` (device name), `width`, `height`,
+  `max_width`, `max_height`, `fps`, `bitrate_kbps`, `detail`, `cursor`,
+  `connected`, `frames_sent`, `bytes_sent`, `mic_packets_received`,
+  `mic_bytes_received`. `cursor` reports whether the capture backend can expose
+  pointer positions for the pointer-following magnifier. The PC pushes this
+  object when sharing state, session state, or cap changes.
 - **Errors.** `bad_offer` (invalid/oversized/forbidden SDP or codec),
   `permission` (missing scope), `capture_denied` (the share prompt was
   cancelled/failed or sharing stayed off), `rtc_unavailable` (no video
   backend/UDP bind), `audio_unavailable` (no audio capture/encoder),
-  `not_ready` (stale control session). The phone treats all of them as a
-  media-path failure and falls back to legacy WS audio for audio.
+  `mic_unavailable` (virtual-microphone backend unavailable or build without
+  `audio`), `not_ready` (stale control session). The phone treats audio/video
+  errors as a media-path failure and falls back to legacy WS audio for audio;
+  microphone errors are surfaced with guidance and never stop audio playback.
 
 ---
 
@@ -579,6 +621,7 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `permission` | device lacks the scope | show a clear prompt on the phone |
 | `unsupported` | platform/engine unavailable | fall back to the documented alternative |
 | `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
+| `mic_unavailable` | host virtual-microphone backend is unavailable (non-Linux, missing `pw-loopback`/`pw-cat`, or `audio` feature off) | show the reason; keep audio/video/ASR working; do not retry in a loop |
 | `audio_not_ready` | control session was replaced (reconnect race) | keep the intent and retry after reconnect |
 | `asr_unavailable` | host has no local ASR helper/Node/engine/model or `PALMPAD_ASR=off` | show the reason (`detail`); do not retry in a loop |
 | `too_long` | voice capture exceeded the 60 s cap (`1 920 000` bytes) | stop recording; let the user retry shorter |
@@ -606,7 +649,10 @@ used for the QR URI, mDNS SRV and beacon reply.
   The optional `text_commit.attachments` field, the
   `config {key:"attachments"}` request/reply, and the additive `asr_*` message
   family + `asr` scope / `config {key:"asr"}` / `"asr"` capability do not bump
-  the version.
+  the version. Likewise the phone-microphone additions are additive on v6: an
+  `audio sendonly` m-line in the same `rtc_offer`, the `mic` scope (not in
+  default scopes), the `"mic"` capability, and `mic`/`mic_active`/
+  `mic_packets_received`/`mic_bytes_received` fields in `config {key:"rtc"}`.
 - Removing a field or changing semantics bumps the protocol version.
 
 ---

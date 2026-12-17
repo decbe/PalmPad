@@ -2,7 +2,8 @@
 
 iPhone Safari 只在**安全上下文**（HTTPS 或 localhost）里提供
 `navigator.mediaDevices`。用 `http://<电脑IP>:12000` 打开 PWA 时，点输入框
-麦克风会提示“当前页面不是安全环境，请使用 HTTPS 或 PalmPad 手机应用打开”。
+麦克风会提示“当前页面不是安全环境，请使用 HTTPS 或 PalmPad 手机应用打开”；
+顶栏的“手机麦克风”开关虽然可见，点击同样会提示需要 HTTPS。
 PalmPad 因此在同一个服务里额外监听一个 HTTPS 端口（默认 **12443**），复用
 同一套 Axum Router：静态 PWA、`/health`、`/ws/control`、`/ws/media` 和全部
 API 在 HTTP 与 HTTPS 上行为一致。原来的 HTTP 12000 继续保留，老配对、Android
@@ -69,6 +70,16 @@ TLS 端口绑定失败、证书生成/加载失败只会打印 warn 并继续以
    `https://...` 地址）。首次连接需要在电脑上确认 6 位配对码。
 5. 配对完成后即可在输入框点麦克风使用本地语音识别；第一次会弹出系统麦克风
    权限，点 **允许**。可以把页面「添加到主屏幕」当作 PWA 使用。
+6. 如果还想把手机当作电脑麦克风（反向 WebRTC，电脑端需为 Linux + PipeWire，
+   并运行带 `audio` feature 的 PalmPad）：
+   - 在电脑端「设备」页为这台手机勾选「麦克风」（`mic` scope，默认不勾选）；
+   - 电脑端需有 `pw-loopback`/`pw-cat`（`PALMPAD_MIC=off` 可关闭虚拟源），
+     概览/CLI 会显示 `mic: pipewire (pw-loopback)` 或不可用原因；
+   - 在 HTTPS 页面顶栏点手机麦克风按钮，浏览器弹出麦克风权限时点 **允许**；
+     再次点击关闭会立即停止手机采集；
+   - 电脑应用里会出现输入设备 `PalmPad 手机麦克风`（PipeWire 节点
+     `palmpad_mic`）；默认输入设备不会被切换。手机麦克风默认关闭，刷新、
+     重连后不会自动重开；电脑端取消「麦克风」权限会立即停止虚拟麦。
 
 > **HTTPS 页面需要重新配对一次。** 浏览器按 origin 隔离存储：`http://ip:12000`
 > 和 `https://ip:12443` 的 localStorage 不共享，已保存的配对只属于原来那个
@@ -81,7 +92,7 @@ TLS 端口绑定失败、证书生成/加载失败只会打印 warn 并继续以
 PALMPAD_PORT=12087 PALMPAD_TLS_PORT=12447 \
   PALMPAD_DATA_DIR=/tmp/palmpad-test-ws \
   PALMPAD_AUTO_APPROVE=1 PALMPAD_ASR=off PALMPAD_VIDEO=off PALMPAD_AUDIO=off \
-  PALMPAD_TEXT_SINK=log PALMPAD_WEB_DIR=web/dist \
+  PALMPAD_MIC=off PALMPAD_TEXT_SINK=log PALMPAD_WEB_DIR=web/dist \
   cargo run -p palmpad-cli -- 0.0.0.0:12087
 
 # CA（DER 用 openssl 转成 PEM，或直接取 <data>/tls/ca.crt）
@@ -94,7 +105,10 @@ openssl s_client -connect 127.0.0.1:12447 -CAfile /tmp/palmpad-test-ws/tls/ca.cr
 
 `wss://…/ws/control` 与明文路由使用同一个处理函数，`cargo test -p
 palmpad-server --test m7_https` 会用 rustls 客户端校验证书链与 IP SAN，完成
-`/health`、CA 下载和 WebSocket 升级（Hello 往返）。
+`/health`、CA 下载和 WebSocket 升级（Hello 往返）。手机麦克风的服务端接收、
+解码与虚拟麦路径由 `cargo test -p palmpad-server --features audio --test
+m8_mic` 覆盖；真实 PipeWire 虚拟源可用 `cargo test -p palmpad-media --lib --
+--ignored live_virtual_mic` 验证（使用临时节点名并清理）。
 
 ## 已知限制
 
@@ -109,3 +123,7 @@ palmpad-server --test m7_https` 会用 rustls 客户端校验证书链与 IP SAN
   `ws://`（浏览器会拦截混合内容），因此 HTTPS 页面只连 `wss://`。Android
   原生壳仍使用默认 HTTP 12000。
 - 电脑端 `PALMPAD_TLS=off` 时 CA 下载端点返回 404，配对链接只包含 HTTP。
+- 手机麦克风（虚拟麦克风）需要 HTTPS 安全上下文、`mic` scope，以及 Linux +
+  PipeWire 的虚拟麦后端（`pw-loopback`/`pw-cat` + `audio` feature）；其他平台
+  或关闭该后端时按钮会给出不可用提示，不影响语音识别和电脑声音。详见
+  `docs/protocol.md` 的 WebRTC 章节和 `docs/mic-spike.md`。

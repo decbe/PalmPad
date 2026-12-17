@@ -33,7 +33,7 @@ registry, scopes, and audit are M1/M2.
 | Active LAN attacker without QR key | Noise `IK` authentication; `XX` + SAS for first pairing |
 | Attacker records and replays frames | Noise transport nonces + lane sequence numbers |
 | Stolen phone / device key | Device revoke, per-device scopes, control lease, audit |
-| Malicious paired device | Scope checks (including explicit `video` scope); commands are PC-defined IDs; no remote arbitrary exec; RTC offers validated and media-only |
+| Malicious paired device | Scope checks (including explicit `video` and `mic` scopes); commands are PC-defined IDs; no remote arbitrary exec; RTC offers validated and media-only |
 | Compromised PC | Out of scope; the PC is the trust anchor |
 | Malicious relay | Relay only forwards opaque ciphertext; E2EE terminates at the peer |
 | Tampered PWA page | Documented E2EE ceiling; native shell bundles its own UI; optional HTTPS |
@@ -113,15 +113,17 @@ Each paired phone has a static X25519 keypair and a device record:
 | `device_id` | random stable id |
 | `name` | user-editable label |
 | `public_key` | Noise static public key |
-| `scopes` | `text`, `pointer`, `files`, `audio`, `asr`, `video`, `apps`, `commands` |
+| `scopes` | `text`, `pointer`, `files`, `audio`, `asr`, `video`, `mic`, `apps`, `commands` |
 | `created_at`, `last_seen` | audit |
 | `revoked` | immediately rejected at handshake |
 
-- New devices get the scopes the single-screen phone uses; `video` is **not**
-  granted by default and must be enabled explicitly per device. The `files`
-  scope gates uploads and the attachment composer; the `apps` scope only
-  allows activating ids the PC user selected, so it grants no new capability on
-  its own.
+- New devices get the scopes the single-screen phone uses; `video` and `mic`
+  are **not** granted by default and must be enabled explicitly per device.
+  `audio` gates PC system audio sent to the phone, while `mic` gates the
+  reverse direction (the phone microphone feeding the PC virtual microphone);
+  neither is implied by the other. The `files` scope gates uploads and the
+  attachment composer; the `apps` scope only allows activating ids the PC user
+  selected, so it grants no new capability on its own.
 - The phone never gets the ability to create or modify commands. It can execute
   a PC-defined command ID only.
 - The `commands` scope gates text-command matching; a device without it gets
@@ -180,20 +182,32 @@ demo.
 - Media lanes are authorized by one-time tickets (60 s, single use, bound to the
   session transcript); a revoked device is refused on its next frame, including
   mid-stream audio.
-- WebRTC media is gated by the `video`/`audio` scopes, the desktop screen-share
-  switch, the current control session, and the device's lease. A paired phone
-  with the `video` scope may open the share prompt by requesting the screen,
-  but capture only starts after the local user approves the system portal
-  dialog; the screen-share switch still stops any running video session. SDP
-  signaling travels on the Noise-encrypted control lane; RTC offers are capped
-  at 32 KiB, must be video/audio only (no `application`/DataChannel m-lines),
-  and answers are `sendonly`/`inactive`. Media uses DTLS-SRTP over UDP with
-  host-only ICE candidates (no STUN/TURN, no relay). Stopping sharing cancels
-  video sessions without cancelling audio-only RTC sessions; revoking a device,
-  removing the scope, or replacing/closing the control session cancels the RTC
-  session on the next 500 ms lease check and via immediate cancellation. RTC
-  start/stop, share prompts and denials are audited (`rtc_start`, `rtc_stop`,
-  `rtc_stop_request`, `rtc_share_requested`, `rtc_denied`).
+- WebRTC media is gated by the `video`/`audio`/`mic` scopes, the desktop
+  screen-share switch, the current control session, and the device's lease. A
+  paired phone with the `video` scope may open the share prompt by requesting
+  the screen, but capture only starts after the local user approves the system
+  portal dialog; the screen-share switch still stops any running video session.
+  SDP signaling travels on the Noise-encrypted control lane; RTC offers are
+  capped at 32 KiB, must be video/audio only (no `application`/DataChannel
+  m-lines), may contain at most one `audio sendonly` phone-microphone m-line in
+  addition to `recvonly` video/audio, and answers are `sendonly`/`recvonly`/
+  `inactive` as appropriate. A mic m-line requires the explicit `mic` scope and
+  an available local virtual-microphone backend (`mic_unavailable` otherwise);
+  a device without `mic` receives `rtc_error {code:"permission"}` and audit
+  `rtc_denied {scope:"mic"}`. Received Opus is decoded only on the PC and fed
+  to the local virtual source; it is not forwarded, recorded or logged. On
+  Linux the virtual source is a PipeWire `Audio/Source` (`palmpad_mic`, shown
+  as `PalmPad 手机麦克风`) whose per-session feed is killed when the session
+  stops, is replaced, or the scope/device is revoked, and whose helper
+  processes also die with the parent (`PR_SET_PDEATHSIG`). Browser capture
+  needs a secure context (HTTPS) and the OS/browser microphone permission.
+  Media uses DTLS-SRTP over UDP with host-only ICE candidates (no STUN/TURN, no
+  relay). Stopping sharing cancels video sessions without cancelling audio-only
+  or mic-only RTC sessions; revoking a device, removing the required scope, or
+  replacing/closing the control session cancels the RTC session on the next
+  500 ms lease check and via immediate cancellation. RTC start/stop (including
+  `"mic": true|false`), share prompts and denials are audited (`rtc_start`,
+  `rtc_stop`, `rtc_stop_request`, `rtc_share_requested`, `rtc_denied`).
 - The log is local-only; export is explicit. The panic hotkey/tray actions are
   part of the desktop shell (not yet built).
 
@@ -313,7 +327,8 @@ handshake.
 - Replay/sequence regression: drop and log; do not advance the sequence.
 - Unknown message type: `error(code:"malformed")`; do not execute.
 - Permission denied: `error(code:"permission")`; the phone shows which scope is
-  missing.
+  missing. Microphone backend failures (`mic_unavailable`) are reported without
+  affecting audio playback, video, touch/text or dictation.
 - Revoked device: reject at handshake with `auth`; do not reveal whether the
   device id exists.
 

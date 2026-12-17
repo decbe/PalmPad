@@ -40,6 +40,7 @@ struct SessionArgs {
     frames_rx: watch::Receiver<Option<Arc<EncodedVideoFrame>>>,
     cursor_rx: Option<watch::Receiver<Option<VideoCursor>>>,
     audio_feed: Option<AudioFeed>,
+    mic_feed: Option<MicFeed>,
     bitrate_cap_kbps: u32,
     metrics: RtcMetrics,
     cancel_rx: tokio::sync::oneshot::Receiver<String>,
@@ -65,11 +66,11 @@ pub async fn handle_offer(
         Ok(summary) => summary,
         Err(error) => return rtc_error(request_id, "bad_offer", error.to_string()),
     };
-    if !summary.has_video && !summary.has_audio {
+    if !summary.has_video && !summary.has_audio && !summary.has_mic {
         return rtc_error(
             request_id,
             "bad_offer",
-            "offer has no video or audio m-line",
+            "offer has no video, audio or mic m-line",
         );
     }
     if summary.has_video && !device.has_scope("video") {
@@ -87,6 +88,14 @@ pub async fn handle_offer(
             serde_json::json!({ "scope": "audio" }),
         );
         return rtc_error(request_id, "permission", "device lacks scope: audio");
+    }
+    if summary.has_mic && !device.has_scope("mic") {
+        state.audit(
+            "rtc_denied",
+            Some(device),
+            serde_json::json!({ "scope": "mic" }),
+        );
+        return rtc_error(request_id, "permission", "device lacks scope: mic");
     }
     let backend = if summary.has_video {
         let Some(backend) = state.video_backend() else {
@@ -141,6 +150,13 @@ pub async fn handle_offer(
             request_id,
             "audio_unavailable",
             "audio capture is not configured on this host",
+        );
+    }
+    if summary.has_mic && !state.mic_available() {
+        return rtc_error(
+            request_id,
+            "mic_unavailable",
+            "virtual microphone is not available on this host",
         );
     }
     if !state.session_current(&device.id, generation) {
@@ -225,6 +241,27 @@ pub async fn handle_offer(
             }
         }
     }
+    let mut mic_feed: Option<MicFeed> = None;
+    #[cfg(feature = "audio")]
+    if summary.has_mic {
+        match start_mic_feed(&state, AudioFormat::VOICE).await {
+            Ok(feed) => mic_feed = Some(feed),
+            Err(error) => {
+                if let Some(feed) = audio_feed.as_ref() {
+                    feed.stop();
+                }
+                state.audit(
+                    "rtc_denied",
+                    Some(device),
+                    serde_json::json!({
+                        "reason": "mic_unavailable",
+                        "detail": error,
+                    }),
+                );
+                return rtc_error(request_id, "mic_unavailable", error);
+            }
+        }
+    }
     let rtc_id = state.next_rtc_id();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     if !state.begin_rtc(
@@ -232,10 +269,14 @@ pub async fn handle_offer(
         generation,
         rtc_id,
         summary.has_video,
+        summary.has_mic,
         cancel_tx,
         metrics.clone(),
     ) {
         if let Some(feed) = audio_feed.as_ref() {
+            feed.stop();
+        }
+        if let Some(mut feed) = mic_feed.take() {
             feed.stop();
         }
         return rtc_error(
@@ -259,6 +300,7 @@ pub async fn handle_offer(
             "request_id": request_id,
             "video": summary.has_video,
             "audio": summary.has_audio,
+            "mic": summary.has_mic,
             "max_bitrate_kbps": bitrate_cap,
         }),
     );
@@ -267,6 +309,7 @@ pub async fn handle_offer(
         port,
         video = summary.has_video,
         audio = summary.has_audio,
+        mic = summary.has_mic,
         "RTC session started"
     );
 
@@ -285,6 +328,7 @@ pub async fn handle_offer(
             frames_rx,
             cursor_rx,
             audio_feed,
+            mic_feed,
             bitrate_cap_kbps: bitrate_cap,
             metrics,
             cancel_rx,
@@ -335,6 +379,7 @@ async fn run_session(args: SessionArgs) {
         mut frames_rx,
         mut cursor_rx,
         mut audio_feed,
+        mut mic_feed,
         bitrate_cap_kbps,
         metrics,
         mut cancel_rx,
@@ -399,6 +444,7 @@ async fn run_session(args: SessionArgs) {
                         &backend,
                         bitrate_cap_kbps,
                         &metrics,
+                        &mut mic_feed,
                         &mut next_timeout,
                         &mut disconnect_deadline,
                         &mut last_bitrate_kbps,
@@ -450,6 +496,7 @@ async fn run_session(args: SessionArgs) {
                             &backend,
                             bitrate_cap_kbps,
                             &metrics,
+                            &mut mic_feed,
                             &mut next_timeout,
                             &mut disconnect_deadline,
                             &mut last_bitrate_kbps,
@@ -472,6 +519,7 @@ async fn run_session(args: SessionArgs) {
                     &backend,
                     bitrate_cap_kbps,
                     &metrics,
+                    &mut mic_feed,
                     &mut next_timeout,
                     &mut disconnect_deadline,
                     &mut last_bitrate_kbps,
@@ -504,6 +552,7 @@ async fn run_session(args: SessionArgs) {
                                 &backend,
                                 bitrate_cap_kbps,
                                 &metrics,
+                                &mut mic_feed,
                                 &mut next_timeout,
                                 &mut disconnect_deadline,
                                 &mut last_bitrate_kbps,
@@ -546,6 +595,9 @@ async fn run_session(args: SessionArgs) {
                 if host.has_audio() && !current_device.has_scope("audio") {
                     break 'session "permission".to_owned();
                 }
+                if host.has_mic() && !current_device.has_scope("mic") {
+                    break 'session "permission".to_owned();
+                }
                 if !state.rtc_session_current(&device_id, generation, rtc_id) {
                     break 'session "replaced".to_owned();
                 }
@@ -568,6 +620,7 @@ async fn run_session(args: SessionArgs) {
                     &backend,
                     bitrate_cap_kbps,
                     &metrics,
+                    &mut mic_feed,
                     &mut next_timeout,
                     &mut disconnect_deadline,
                     &mut last_bitrate_kbps,
@@ -581,7 +634,9 @@ async fn run_session(args: SessionArgs) {
     host.close();
     if let Some(feed) = audio_feed.take() {
         feed.stop();
-        drop(feed);
+    }
+    if let Some(mut feed) = mic_feed.take() {
+        feed.stop();
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     state.finish_rtc(&device_id, rtc_id);
@@ -598,6 +653,8 @@ async fn run_session(args: SessionArgs) {
             }),
         );
     }
+    let mic_packets_received = metrics.mic_packets_received.load(Ordering::Relaxed);
+    let mic_bytes_received = metrics.mic_bytes_received.load(Ordering::Relaxed);
     if let Some(device) = state.devices.find_by_id(&device_id) {
         state.audit(
             "rtc_stop",
@@ -608,6 +665,8 @@ async fn run_session(args: SessionArgs) {
                 "bytes": bytes_sent,
                 "audio_packets": audio_packets_sent,
                 "audio_bytes": audio_bytes_sent,
+                "mic_packets": mic_packets_received,
+                "mic_bytes": mic_bytes_received,
                 "elapsed_ms": elapsed_ms,
             }),
         );
@@ -619,6 +678,8 @@ async fn run_session(args: SessionArgs) {
         bytes = bytes_sent,
         audio_packets = audio_packets_sent,
         audio_bytes = audio_bytes_sent,
+        mic_packets = mic_packets_received,
+        mic_bytes = mic_bytes_received,
         elapsed_ms,
         "RTC session ended"
     );
@@ -655,6 +716,71 @@ async fn recv_audio(feed: &mut Option<AudioFeed>) -> Option<Result<Vec<u8>, Stri
         let _ = feed;
         std::future::pending().await
     }
+}
+
+/// Phone microphone receive path: Opus decoder + virtual-mic feed sink.
+#[cfg(feature = "audio")]
+struct MicFeed {
+    decoder: palmpad_media::OpusDecoder,
+    sink: Box<dyn palmpad_media::AudioSink>,
+    pcm: Vec<i16>,
+}
+
+#[cfg(not(feature = "audio"))]
+struct MicFeed;
+
+impl MicFeed {
+    fn stop(&mut self) {
+        #[cfg(feature = "audio")]
+        self.sink.stop();
+    }
+}
+
+/// Open a virtual-mic feed and Opus decoder for one phone mic session.
+#[cfg(feature = "audio")]
+async fn start_mic_feed(state: &Arc<AppState>, format: AudioFormat) -> Result<MicFeed, String> {
+    let mic = state
+        .virtual_mic()
+        .ok_or_else(|| "virtual microphone is not configured on this host".to_owned())?;
+    let sink = tokio::task::spawn_blocking(move || mic.open(format))
+        .await
+        .map_err(|error| format!("virtual microphone task failed: {error}"))?
+        .map_err(|error| format!("virtual microphone failed: {error}"))?;
+    let mut sink = sink;
+    let decoder = match palmpad_media::OpusDecoder::new(format) {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            sink.stop();
+            return Err(format!("opus init failed: {error}"));
+        }
+    };
+    let pcm = vec![0i16; format.samples_per_frame() * 6];
+    Ok(MicFeed { decoder, sink, pcm })
+}
+
+#[cfg(feature = "audio")]
+fn handle_mic_packet(mic_feed: &mut Option<MicFeed>, data: &[u8]) -> Result<(), String> {
+    let Some(feed) = mic_feed.as_mut() else {
+        return Ok(());
+    };
+    let decoded = match feed.decoder.decode(data, &mut feed.pcm) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            tracing::debug!(%error, "phone mic Opus decode failed");
+            return Ok(());
+        }
+    };
+    if decoded == 0 {
+        return Ok(());
+    }
+    feed.sink
+        .write(&feed.pcm[..decoded])
+        .map_err(|error| format!("virtual mic write failed: {error}"))
+}
+
+#[cfg(not(feature = "audio"))]
+fn handle_mic_packet(_mic_feed: &mut Option<MicFeed>, _data: &[u8]) -> Result<(), String> {
+    Ok(())
 }
 
 /// Open the system-audio capture and start encoding 20 ms Opus packets.
@@ -783,6 +909,7 @@ async fn pump(
     backend: &Arc<dyn VideoBackend>,
     bitrate_cap_kbps: u32,
     metrics: &RtcMetrics,
+    mic_feed: &mut Option<MicFeed>,
     next_timeout: &mut Instant,
     disconnect_deadline: &mut Option<Instant>,
     last_bitrate_kbps: &mut Option<u32>,
@@ -832,6 +959,16 @@ async fn pump(
                         }
                     }
                     IceConnectionState::New | IceConnectionState::Checking => {}
+                }
+            }
+            HostOutput::MediaData { data, .. } => {
+                metrics.mic_packets_received.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .mic_bytes_received
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                if let Err(error) = handle_mic_packet(mic_feed, &data) {
+                    tracing::warn!(%error, "phone microphone feed failed");
+                    return Some("mic_failed".to_owned());
                 }
             }
             HostOutput::Closed => return Some("closed".to_owned()),

@@ -209,10 +209,8 @@ pub fn default_san_names() -> Vec<String> {
         if !host.is_empty() {
             names.push(host.clone());
             let short = host.split('.').next().unwrap_or(&host).to_owned();
-            if !host.ends_with(".local") {
-                if !short.is_empty() {
-                    names.push(format!("{short}.local"));
-                }
+            if !host.ends_with(".local") && !short.is_empty() {
+                names.push(format!("{short}.local"));
             }
         }
     }
@@ -1094,6 +1092,6 @@ mod tests {
         assert!(config.contains("<key>PayloadType</key><string>com.apple.security.root</string>"));
         assert!(config.contains("<key>PayloadType</key><string>Configuration</string>"));
         assert!(config.contains(&STANDARD.encode(&der)));
-        assert_eq!(config.matches("PayloadUUID").count() >= 2, true);
+        assert!(config.matches("PayloadUUID").count() >= 2);
     }
 }

@@ -279,6 +279,21 @@ fn configure_audio(state: &Arc<AppState>) {
     }
 }
 
+/// Phone → PC virtual microphone (Linux PipeWire source). The source stays
+/// alive while the desktop runs; `PALMPAD_MIC=off` disables it.
+fn configure_mic(state: &Arc<AppState>) {
+    match std::env::var("PALMPAD_MIC").as_deref() {
+        Ok("off") | Ok("0") => tracing::info!("virtual microphone disabled (PALMPAD_MIC=off)"),
+        _ => match palmpad_media::platform_virtual_mic() {
+            Ok(mic) => {
+                tracing::info!(backend = mic.name(), "virtual microphone ready");
+                state.configure_virtual_mic(mic);
+            }
+            Err(error) => tracing::info!(%error, "virtual microphone unavailable"),
+        },
+    }
+}
+
 /// PC → phone local speech recognition. `PALMPAD_ASR=off` disables it;
 /// otherwise the helper probes Orca's transcribe-cpp engine + SenseVoice model
 /// on this machine (no cloud service, no API key).
@@ -446,6 +461,7 @@ pub fn start_server(
         .configure_audit(&audit)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     configure_audio(&app_state);
+    configure_mic(&app_state);
     configure_asr(&app_state);
     configure_video(&app_state, &runtime, &data_dir);
 

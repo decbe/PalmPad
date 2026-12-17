@@ -13,6 +13,14 @@
     type RtcVideoStats,
   } from "./lib/rtcSession";
   import {
+    MIC_INSECURE_MESSAGE,
+    MIC_PROMPT_MESSAGE,
+    MIC_UNSUPPORTED_MESSAGE,
+    describeRtcMicError,
+    micToggleTitle,
+    type PhoneMicState,
+  } from "./lib/micSession";
+  import {
     PalmpadClient,
     RequestError,
     type AppShortcut,
@@ -245,6 +253,9 @@
   let asrHost = $state<AsrHostStatus | null>(null);
   let dictationState = $state<DictationState>("idle");
   let rtcStatus = $state<Record<string, unknown> | null>(null);
+  let micWanted = false;
+  let micState = $state<PhoneMicState>("off");
+  let micDetail = $state("");
   let videoOpen = $state(false);
   let videoPhase = $state<RtcPhase>("idle");
   let videoDetail = $state("");
@@ -369,7 +380,16 @@
         videoPhase = phase;
         if (detail !== undefined) videoDetail = detail;
       }
-      if (phase === "playing") audio.onRtcConnected();
+      if ((phase === "starting" || phase === "connecting") && micWanted && micState !== "error") {
+        micState = "starting";
+      }
+      if (phase === "playing") {
+        audio.onRtcConnected();
+        if (micWanted) {
+          micState = "on";
+          micDetail = "";
+        }
+      }
     },
     onVideoTrack: (track) => {
       if (videoOpen) {
@@ -384,12 +404,24 @@
       if (videoOpen) videoStats = stats;
     },
     onStopped: (reason) => {
+      const hadMic = micWanted || micState === "starting" || micState === "on";
       audioRtcDesired = false;
+      micWanted = false;
+      if (hadMic) {
+        if (reason === "permission" || reason === "revoked") {
+          micState = "error";
+          micDetail = reason === "permission" ? MIC_PROMPT_MESSAGE : "设备已被撤销";
+          error = micDetail;
+        } else {
+          micState = "off";
+          micDetail = "";
+        }
+      }
       rtcReconcileEpoch += 1;
       rtcSessionKey = "";
       rtcActiveClient = null;
       resetVideoView();
-      const message = rtcStopReasonText(reason);
+      const message = rtcStopReasonText(reason, hadMic);
       notice = message;
       audio.onRtcFailure(message);
     },
@@ -398,6 +430,12 @@
       if (videoOpen) {
         videoPhase = "failed";
         videoDetail = videoFailureText(code, message);
+      }
+      if (micWanted) {
+        micWanted = false;
+        micState = "error";
+        micDetail = describeRtcMicError(code, message);
+        error = micDetail;
       }
       rtcSessionKey = "";
       rtcActiveClient = null;
@@ -424,6 +462,9 @@
   function detachRtcMedia(): void {
     rtcReconcileEpoch += 1;
     audioRtcDesired = false;
+    micWanted = false;
+    micState = "off";
+    micDetail = "";
     rtcSessionKey = "";
     rtcActiveClient = null;
     rtc.abort();
@@ -431,14 +472,15 @@
   }
 
   /**
-   * Reconcile the single shared RTC session with the desired video/audio
-   * tracks. Video toggles and the audio RTC bridge both call this.
+   * Reconcile the single shared RTC session with the desired video/audio/mic
+   * tracks. Video, audio RTC bridge and phone-mic toggles all call this.
    */
   async function reconcileRtc(): Promise<void> {
     const attempt = ++rtcReconcileEpoch;
     const videoWanted = videoOpen;
     const audioWanted = audioRtcDesired;
-    if (!videoWanted && !audioWanted) {
+    const micDesired = micWanted;
+    if (!videoWanted && !audioWanted && !micDesired) {
       rtc.stop(true);
       rtcSessionKey = "";
       rtcActiveClient = null;
@@ -451,7 +493,7 @@
     if (!supportsRtc()) {
       throw new Error("当前浏览器不支持 WebRTC 媒体通道");
     }
-    const key = `${videoWanted ? "v" : ""}${audioWanted ? "a" : ""}`;
+    const key = `${videoWanted ? "v" : ""}${audioWanted ? "a" : ""}${micDesired ? "m" : ""}`;
     if (
       rtcSessionKey === key &&
       rtcActiveClient === current &&
@@ -471,6 +513,7 @@
       await rtc.start(current, {
         video: videoWanted,
         audio: audioWanted,
+        mic: micDesired,
         options: videoWanted ? { max_fps: 30 } : undefined,
       });
     } catch (failure) {
@@ -478,6 +521,16 @@
       if (rtcActiveClient === current && rtcSessionKey === key) {
         rtcSessionKey = "";
         rtcActiveClient = null;
+      }
+      if (micDesired) {
+        const code = failure instanceof RequestError ? failure.code : "";
+        micWanted = false;
+        micState = "error";
+        micDetail = describeRtcMicError(
+          code,
+          failure instanceof Error ? failure.message : String(failure),
+        );
+        error = micDetail;
       }
       if (videoWanted) {
         videoPhase = "failed";
@@ -509,7 +562,7 @@
     return failure instanceof Error ? failure.message : String(failure);
   }
 
-  function rtcStopReasonText(reason: string): string {
+  function rtcStopReasonText(reason: string, micActive = false): string {
     switch (reason) {
       case "sharing_stopped":
         return "电脑端已停止屏幕共享";
@@ -518,7 +571,9 @@
       case "revoked":
         return "设备已被撤销";
       case "permission":
-        return "设备缺少屏幕视频权限";
+        return micActive
+          ? "设备缺少手机麦克风权限，请在电脑端「设备」页勾选「麦克风」"
+          : "设备缺少屏幕视频权限";
       case "superseded":
         return "连接已被新会话替换";
       case "control_closed":
@@ -563,6 +618,61 @@
     videoStats = null;
     void reconcileRtc().catch(() => {
       // Audio fallback remains unaffected if the video-only teardown fails.
+    });
+  }
+
+  /**
+   * Top-bar phone microphone toggle. Never persisted: each page load or
+   * reconnect starts off, and the user turns it on explicitly.
+   */
+  function toggleMic(): void {
+    if (!client || !connected) {
+      notice = "未连接电脑";
+      return;
+    }
+    if (rtcStatus?.mic !== true) return;
+    haptic(6);
+    if (micWanted || micState === "starting" || micState === "on") {
+      micWanted = false;
+      micState = "off";
+      micDetail = "";
+      error = "";
+      void reconcileRtc().catch(() => {
+        // The remaining tracks (if any) surface their own failures.
+      });
+      return;
+    }
+    error = "";
+    micDetail = "";
+    if (typeof window !== "undefined" && window.isSecureContext === false) {
+      micWanted = false;
+      micState = "error";
+      micDetail = MIC_INSECURE_MESSAGE;
+      error = micDetail;
+      return;
+    }
+    if (
+      typeof navigator === "undefined" ||
+      typeof navigator.mediaDevices?.getUserMedia !== "function"
+    ) {
+      micWanted = false;
+      micState = "error";
+      micDetail = MIC_UNSUPPORTED_MESSAGE;
+      error = micDetail;
+      return;
+    }
+    micWanted = true;
+    micState = "starting";
+    void reconcileRtc().catch((failure) => {
+      if (micState !== "error") {
+        micWanted = false;
+        micState = "error";
+        micDetail = describeRtcMicError(
+          failure instanceof RequestError ? failure.code : "",
+          failure instanceof Error ? failure.message : String(failure),
+        );
+        error = micDetail;
+      }
     });
   }
 
@@ -872,6 +982,10 @@
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onVisibility);
+    // Closing or navigating away must release the phone microphone track.
+    const onPageHide = () => detachRtcMedia();
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onPageHide);
 
     void bootstrap();
     return () => {
@@ -887,6 +1001,8 @@
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onPageHide);
       discoveryHandle?.stop();
       releaseDrag(true);
       detachRtcMedia();
@@ -1357,6 +1473,15 @@
                 motion.setConfig(pointerConfig);
               } else if (key === "rtc" && value && typeof value === "object") {
                 rtcStatus = value as Record<string, unknown>;
+                if (
+                  rtcStatus.mic !== true &&
+                  (micWanted || micState === "starting" || micState === "on")
+                ) {
+                  micWanted = false;
+                  micState = "off";
+                  micDetail = "";
+                  void reconcileRtc().catch(() => {});
+                }
               } else if (key === "attachments") {
                 attachLimits = sanitizeAttachmentLimits(value);
               } else if (key === "asr") {
@@ -2349,6 +2474,25 @@
               <circle cx="11" cy="11" r="6.5" />
               <path d="m16 16 4.5 4.5" />
               <path d="M11 8.2v5.6M8.2 11h5.6" />
+            </svg>
+          </button>
+        {/if}
+        {#if rtcStatus?.mic === true}
+          <button
+            type="button"
+            class="icon-btn mic-toggle"
+            class:on={micState === "on" || micState === "starting"}
+            class:busy={micState === "starting"}
+            class:error={micState === "error"}
+            onclick={toggleMic}
+            disabled={linkDown && micState !== "on"}
+            aria-pressed={micState === "on"}
+            aria-label={micToggleTitle(micState, micDetail)}
+            title={micToggleTitle(micState, micDetail)}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" />
+              <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
             </svg>
           </button>
         {/if}

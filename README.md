@@ -9,9 +9,10 @@ it.
 ## Status: phone client reduced to one screen; protocol v6 with WebRTC media plane
 
 The phone client is now **one home screen plus a full-screen touchpad**. The
-home screen is the IME text box with a row of PC-selected app shortcuts and a
-single system-audio on/off button in the top bar; the touchpad is the whole
-screen, with laptop-like gestures and a small F-key/navigation keyboard drawer.
+home screen is the IME text box with a row of PC-selected app shortcuts and
+top-bar toggles for PC system audio and (when the host advertises it) the
+phone microphone; the touchpad is the whole screen, with laptop-like gestures
+and a small F-key/navigation keyboard drawer.
 Telemetry (latency, audio frames
 and bytes, underruns, input backend, event counters) is read-only and
 semi-transparent: by default it is a field panel in the touchpad's top-right
@@ -72,6 +73,22 @@ What the phone does today:
   the phone waits silently and resumes on the next touch/key press. A device
   has at most one audio stream: a newer session or ticket retires the old one,
   and a replaced tab receives `superseded` instead of reconnecting in a loop.
+- **Phone as PC microphone (WebRTC reverse audio)**: on a Linux/PipeWire host
+  with the `audio` feature, the top bar exposes a phone-microphone toggle when
+  the host advertises `rtc.mic`. The PWA asks for `getUserMedia` mono audio
+  (requires HTTPS, e.g. `https://…:12443`) and sends one `audio sendonly` Opus
+  transceiver in the shared `RTCPeerConnection` alongside any received video or
+  PC audio. The host decodes it into a virtual PipeWire source `palmpad_mic`
+  (shown as `PalmPad 手机麦克风`); the default input device is not changed.
+  Requires the explicit per-device `mic` scope (not default; tick 「麦克风」 in
+  the desktop device page). The toggle is off by default, is not persisted and
+  does not auto-reopen after reload/reconnect; turning it off, disconnecting or
+  closing the page immediately stops the local track, and revoking the scope
+  stops the feed. Missing permission, no device, insecure HTTP, and an
+  unavailable host backend (`mic_unavailable`) each show Chinese guidance
+  without affecting PC audio, video, touch/text or dictation. Other platforms
+  report the backend as unavailable. See `docs/mic-spike.md` and
+  `docs/protocol.md`.
 - **Screen video (WebRTC)**: the PC's desktop shell has a Screen Sharing card
   (scope `video` per device, explicit on/off switch, portal screen picker on
   GNOME Wayland). Capture uses xdg-desktop-portal ScreenCast + PipeWire and
@@ -96,7 +113,10 @@ no phone entry point.
 
 `PROTOCOL_VERSION` is **6**: v6 adds the WebRTC media plane (`rtc_offer`,
 `rtc_answer`, `rtc_error`, `rtc_stop`), the `video` device scope, H.264 screen
-video and RTC Opus audio with the v4 `/ws/media` audio lane as fallback. v5
+video and RTC Opus audio with the v4 `/ws/media` audio lane as fallback. The
+phone-microphone additions are additive on v6: an `audio sendonly` m-line, the
+`mic` scope (explicit, not default), `mic`/`mic_active`/mic metrics in
+`config {key:"rtc"}`, and the `mic` capability. v5
 removed live text (the `text_live_v1` capability, the `text_bind`/`text_target`/
 `text_sync` message family and the `fields` scope) along with the
 `live_id`/`force`/`composing`/`seq` fields on the text messages. The optional
@@ -116,20 +136,26 @@ What is implemented:
   are compile-checked for their targets; runtime verification needs those
   systems.
 - `palmpad-media`: Opus encode/decode, PipeWire/PulseAudio audio capture,
-  xdg-desktop-portal ScreenCast + PipeWire + OpenH264 screen video encoding
+  xdg-desktop-portal ScreenCast + PipeWire + OpenH264 screen video encoding,
+  Linux PipeWire virtual microphone (`pw-loopback` source `palmpad_mic` +
+  per-session `pw-cat` feed) with a `VirtualMic`/`AudioSink` contract
   (synthetic video/audio backends for tests), and audio/video traits.
 - `palmpad-webrtc`: sans-IO WebRTC host engine built on `str0m` (ICE-lite,
-  DTLS-SRTP, RTP/RTCP, H.264/Opus), SDP validation and loopback tests.
+  DTLS-SRTP, RTP/RTCP, H.264/Opus), including reverse receive of a browser
+  `audio sendonly` microphone m-line via `HostOutput::MediaData`, SDP
+  validation and loopback tests (three-m-line video/audio/mic negotiation and
+  real Opus encode/decode).
 - `palmpad-discovery`: DNS-SD advertisement/browsing, a UDP broadcast beacon,
   a `/health` probe and /24 deep scan, plus the candidate ranking rules.
 - `palmpad-server`: pairing tokens, device registry with scopes
-  (`text/pointer/files/audio/asr/video/apps/commands`), idempotent text pipeline,
+  (`text/pointer/files/audio/asr/video/mic/apps/commands`), idempotent text pipeline,
   resumable BLAKE3-verified file receive, shared-folder downloads, one-time
   media tickets, `/ws/control` and `/ws/media` loops, WebRTC signaling and
   session tasks (`rtc` module), local ASR control messages and the persistent
-  Node helper (`asr` module + `scripts/asr-helper.mjs`), dictionary/commands,
-  app registry, audit log, SQLite device store, PWA hosting, HUD/pointer
-  settings pushed to the phone.
+  Node helper (`asr` module + `scripts/asr-helper.mjs`), reverse phone-mic
+  Opus decode into the virtual microphone (with `mic` permission/availability
+  gates and audit/metrics), dictionary/commands, app registry, audit log,
+  SQLite device store, PWA hosting, HUD/pointer settings pushed to the phone.
 - `palmpad`: prints the pairing URI/URL and a terminal QR, prompts for SAS
   approval, serves, persists pairings under `$XDG_DATA_HOME/palmpad`, has a
   `migrate` subcommand that imports the Python app's config, a `diagnose`
@@ -156,13 +182,15 @@ What is implemented:
   pipeline is deprecated.
 - `web/`: Svelte 5 PWA with a TypeScript Noise/IK implementation, lane cipher,
   MessagePack client, SAS display, one home screen, the full-screen touchpad,
-  the HUD, the app row, the system-audio toggle, the screen-video panel and
-  the composer microphone button for local PC dictation (`web/src/lib/asr.ts`).
-  RTC signaling rides the encrypted client; unit tests cover the RTC
-  controller, audio RTC-first/fallback state machine, dictation controller and
-  PCM resampler (mocked microphone), touchpad gesture model, pointer
-  acceleration/inertia, the HUD formatter and keyboard model; cross-language
-  tests cover pairing, text, upload, download and audio.
+  the HUD, the app row, the system-audio toggle, the top-bar phone-microphone
+  toggle (`web/src/lib/micSession.ts`), the screen-video panel and the composer
+  microphone button for local PC dictation (`web/src/lib/asr.ts`). RTC
+  signaling rides the encrypted client; unit tests cover the RTC controller
+  (including `audio sendonly` mic transceiver, coexist with PC audio, secure
+  context and track cleanup), audio RTC-first/fallback state machine, dictation
+  controller and PCM resampler (mocked microphone), touchpad gesture model,
+  pointer acceleration/inertia, the HUD formatter and keyboard model;
+  cross-language tests cover pairing, text, upload, download and audio.
 
 ## Layout
 
@@ -195,6 +223,7 @@ docs/
   packaging.md          building/verifying the Linux deb and AppImage
   linux-input.md        Wayland/uinput permissions and injection troubleshooting
   https-lan.md          LAN HTTPS (local CA, iPhone trust steps, wss, ports)
+  mic-spike.md          phone mic reverse-WebRTC + PipeWire spike findings
   plan-status.md        milestone-by-milestone completion audit
 ```
 
@@ -252,11 +281,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --exclude palmpad-desktop   # live audio tests need pw-record or parec
 cargo test --workspace --exclude palmpad-desktop --all-features  # includes H.264/Opus RTC tests
-cd web && npm run check && npm test && npm run build           # 185 tests
+cd web && npm run check && npm test && npm run build           # 200 tests
 
 # Real local-ASR end-to-end check (needs Orca's transcribe-cpp + SenseVoice
 # model and /home/bbc/.omnivoice/outputs/2e42f81a.wav; ignored by default)
 cargo test -p palmpad-server --test m6_asr -- --ignored real_speech
+
+# Phone mic RTC receive/Opus decode/cleanup tests (use --features audio for the
+# real Opus success path); live PipeWire virtual-source test is ignored by default
+cargo test -p palmpad-server --features audio --test m8_mic
+cargo test -p palmpad-media --lib -- --ignored live_virtual_mic
 
 # Discovery smoke test: start the server in one terminal, then
 cargo run -p palmpad-cli -- 0.0.0.0:12000
@@ -274,7 +308,7 @@ scripts/run-desktop.sh
 
 The workspace test suite passes today (a few live audio tests are ignored
 without `pw-record`/`parec`; linking `palmpad-desktop` needs the
-`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 163 web
+`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 200 web
 tests run. See `docs/m1-status.md`, `docs/m2-status.md`, `docs/m3-status.md`
 and `docs/protocol.md` for usage and limits; `docs/packaging.md` covers the
 installers and `docs/plan-status.md` audits every milestone. Live GNOME portal
@@ -285,7 +319,9 @@ screen to share).
 
 - Default voice input is still the phone IME; the composer additively offers
   local PC transcription (transcribe-cpp + SenseVoice on this machine, no cloud
-  or API key), and the recognised text is only appended to the draft.
+  or API key), and the recognised text is only appended to the draft. Phone
+  microphone → PC virtual source is a separate explicit toggle behind the
+  non-default `mic` scope, only available with HTTPS and a Linux PipeWire host.
 - The phone UI is deliberately single-screen; the composer can upload
   attachments, but the PC → phone file browser and clipboard controls are not
   exposed (their implementation or primitives remain).
