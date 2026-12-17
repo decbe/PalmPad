@@ -350,7 +350,11 @@ export class RtcController {
   ): Promise<void> {
     const { video, audio, mic } = tracks;
     const isCurrent = () => requestId === this.requestSeq;
+    const reuseMicStream = mic && hadSession && this.wantMic ? this.micStream : null;
+    const reuseMicTrack = mic && hadSession && this.wantMic ? this.micTrack : null;
+    const reuseMic = reuseMicStream !== null && reuseMicTrack !== null;
     let pendingMic: MicCapture | null = null;
+    let pendingMicOwned = false;
     let pendingPeer: RtcPeerLike | null = null;
     let cancelPending: (() => void) | null = null;
     const cleanupPending = () => {
@@ -363,8 +367,11 @@ export class RtcController {
         pendingPeer = null;
       }
       if (pendingMic) {
-        stopCaptureTracks(pendingMic.stream, pendingMic.track);
+        if (pendingMicOwned) {
+          stopCaptureTracks(pendingMic.stream, pendingMic.track);
+        }
         pendingMic = null;
+        pendingMicOwned = false;
       }
       if (cancelPending && this.pendingCancel === cancelPending) {
         this.pendingCancel = null;
@@ -376,7 +383,22 @@ export class RtcController {
         cause instanceof Error
           ? cause
           : new Error(cause === undefined ? "start failed" : String(cause));
-      if (preserve) return error;
+      if (preserve) {
+        if (this.wantMic && !mic) {
+          // The user asked to turn the phone microphone off, but the
+          // replacement offer failed and the old session is being kept.
+          // Never leave the old mic capturing/sending while the UI says off:
+          // stop the local track (and keep video/audio if they were active),
+          // or close a mic-only session that no longer has any tracks.
+          if (this.wantVideo || this.wantAudio) {
+            this.stopMicTracks();
+            this.wantMic = false;
+          } else {
+            this.fail(this.epoch, errorCode(error) || "negotiation_failed", error.message);
+          }
+        }
+        return error;
+      }
       this.fail(this.epoch, errorCode(error) || "negotiation_failed", error.message);
       return error;
     };
@@ -385,7 +407,7 @@ export class RtcController {
       if (!this.hasPeerFactory && !supportsRtc()) {
         throw failStart(codedError("unsupported", "当前浏览器不支持 WebRTC"), hadSession);
       }
-      if (mic) {
+      if (mic && !reuseMic) {
         if (!this.resolveSecureContext()) {
           throw failStart(codedError("mic_insecure", MIC_INSECURE_MESSAGE), hadSession);
         }
@@ -396,17 +418,25 @@ export class RtcController {
       }
 
       if (mic) {
-        try {
-          pendingMic = await this.acquireMicCapture(isCurrent);
-        } catch (cause) {
-          if (!isCurrent()) return;
-          throw failStart(cause, hadSession);
+        if (reuseMic && reuseMicStream && reuseMicTrack) {
+          // Reuse the active session's capture; a video/audio-only change must
+          // not prompt for a second microphone or briefly run two captures.
+          pendingMic = { stream: reuseMicStream, track: reuseMicTrack };
+          pendingMicOwned = false;
+        } else {
+          try {
+            pendingMic = await this.acquireMicCapture(isCurrent);
+          } catch (cause) {
+            if (!isCurrent()) return;
+            throw failStart(cause, hadSession);
+          }
+          if (!isCurrent()) {
+            cleanupPending();
+            return;
+          }
+          if (!pendingMic) return;
+          pendingMicOwned = true;
         }
-        if (!isCurrent()) {
-          cleanupPending();
-          return;
-        }
-        if (!pendingMic) return;
         this.pendingCancel = cancelPending;
       }
 
@@ -504,8 +534,13 @@ export class RtcController {
 
       // Commit only after the host accepted the new offer. `cleanupPeer`
       // closes the old peer and stops its mic track; the pending mic capture
-      // is separate and transferred below.
+      // is separate and transferred below (or detached first when it is the
+      // reused track from the old session).
       try {
+        if (!pendingMicOwned && pendingMic) {
+          this.micStream = null;
+          this.micTrack = null;
+        }
         this.cleanupPeer();
         this.epoch = targetEpoch;
         this.peer = peer;
@@ -517,6 +552,7 @@ export class RtcController {
         this.micStream = pendingMic?.stream ?? null;
         this.micTrack = pendingMic?.track ?? null;
         pendingMic = null;
+        pendingMicOwned = false;
         pendingPeer = null;
         if (cancelPending && this.pendingCancel === cancelPending) {
           this.pendingCancel = null;

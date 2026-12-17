@@ -428,8 +428,11 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
   replaces the old one (`reason: "replaced"`). Closing/replacing the control
   session, revoking the device, removing the required scope (including `mic`
   while a mic session runs), or stopping screen sharing (video sessions only)
-  cancels the session and pushes `rtc_stop {reason}` to the phone. A session
-  cancels on client `rtc_stop` without a server push; stopping, replacing,
+  cancels the session and pushes `rtc_stop {reason}` to the phone.
+  `reason: "permission"` carries no scope field (removing any required
+  `video`/`audio`/`mic` scope can produce it), so the phone shows neutral
+  permission guidance when the session media is mixed. A session cancels on
+  client `rtc_stop` without a server push; stopping, replacing,
   revoking or cancelling a mic session stops the Opus decoder and closes the
   virtual-microphone feed (the persistent source node stays available for the
   next session). The host binds a concrete host IPv4 address (`state.host`,
@@ -478,12 +481,18 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
   (mono audio with echo cancellation, noise suppression and auto gain); the
   local track is sent on a `sendonly` audio transceiver alongside any
   `recvonly` audio/video transceivers. Turning it off, disconnecting, host
-  stop, or closing the page immediately calls `track.stop()`. Turning the mic
-  on while video/PC audio is active stages microphone acquisition and the new
-  offer before committing: if permission, device access, or the host rejects
-  the offer before it is accepted, the existing RTC session remains untouched.
-  A failure after a shared session is active (`mic_failed`, ICE failure, or
-  timeout) ends that shared session; touch/text/dictation remain independent.
+  stop, or closing the page immediately calls `track.stop()`. Any renegotiation
+  while a session is active (mic on/off, video/PC audio toggles) is staged and
+  committed only after the host accepts the new offer: a pre-commit failure
+  (permission/device, `requestRtc` timeout, `bad_offer`, `rtc_unavailable`,
+  `mic_unavailable`) preserves the existing session, and the UI is synced from
+  the tracks that session actually retains. While the mic is active, changing
+  only video/audio reuses the existing local mic track rather than calling
+  `getUserMedia` again. If a staged switch that would turn the mic off fails,
+  the client stops the old local mic track so it cannot keep capturing/sending
+  while the UI shows off. A failure after the committed shared session is
+  active (`mic_failed`, ICE failure, or timeout) ends that shared session;
+  touch/text/dictation remain independent.
 - **`config {key: "rtc"}` status object.** Fields: `available` (video backend
   usable), `video` (video capability), `audio` (audio backend + feature
   configured), `mic` (virtual-microphone backend + `audio` feature usable),

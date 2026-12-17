@@ -15,6 +15,8 @@ export const MIC_NO_DEVICE_MESSAGE = "没有找到麦克风，请确认手机已
 export const MIC_BUSY_MESSAGE = "麦克风被其他应用占用，请关闭后重试";
 export const MIC_PROMPT_MESSAGE =
   "电脑未授予手机麦克风权限，请在电脑端「设备」页勾选「麦克风」";
+export const MIC_PERMISSION_NEUTRAL_MESSAGE =
+  "设备缺少所需权限，请在电脑端「设备」页检查音频、视频与麦克风权限";
 export const MIC_UNAVAILABLE_MESSAGE =
   "电脑端虚拟麦克风不可用，请检查电脑端 PipeWire 与 pw-loopback";
 export const MIC_WRITE_FAILED_MESSAGE =
@@ -72,6 +74,9 @@ export function describeRtcMicError(code: string, message?: string | null): stri
     case "NotReadableError":
       return MIC_BUSY_MESSAGE;
     case "permission":
+      if (/scope:\s*(audio|video)/i.test(message ?? "")) {
+        return MIC_PERMISSION_NEUTRAL_MESSAGE;
+      }
       return MIC_PROMPT_MESSAGE;
     case "mic_unavailable":
       return MIC_UNAVAILABLE_MESSAGE;
@@ -82,6 +87,74 @@ export function describeRtcMicError(code: string, message?: string | null): stri
     default:
       return message?.trim() || "手机麦克风启动失败，请重试";
   }
+}
+
+export interface PreservedSyncInput {
+  targetVideo: boolean;
+  targetMic: boolean;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  hasMic: boolean;
+  phase: string;
+  code: string;
+  message: string;
+  /** Already-mapped failure text for the video panel. */
+  videoFailure: string;
+}
+
+export interface PreservedSync {
+  activeKey: string;
+  /** `null` when the failed request was not trying to change video state. */
+  videoPhase: "playing" | "connecting" | "failed" | null;
+  videoDetail: string;
+  micWanted: boolean;
+  micState: PhoneMicState;
+  micDetail: string;
+  micError: string;
+}
+
+/**
+ * When a staged RTC switch fails before commit, the previous peer/session is
+ * kept alive. Synchronize the App's UI from that actual retained session
+ * (`hasVideo`/`hasMic`/`phase`) rather than from the failed target or error
+ * code, so UI state never claims a live microphone is off or a video is
+ * playing when the old session has no video track.
+ */
+export function syncPreservedReconcileFailure(input: PreservedSyncInput): PreservedSync {
+  const activeKey = `${input.hasVideo ? "v" : ""}${input.hasAudio ? "a" : ""}${input.hasMic ? "m" : ""}`;
+  let videoPhase: PreservedSync["videoPhase"] = null;
+  let videoDetail = "";
+  if (input.targetVideo) {
+    if (input.hasVideo) {
+      videoPhase = input.phase === "playing" ? "playing" : "connecting";
+    } else {
+      videoPhase = "failed";
+      videoDetail = input.videoFailure;
+    }
+  }
+  let micWanted = false;
+  let micState: PhoneMicState = "off";
+  let micDetail = "";
+  let micError = "";
+  if (input.hasMic) {
+    // The retained session is still capturing/sending the phone mic.
+    micWanted = true;
+    micState = "on";
+  } else if (input.targetMic) {
+    micWanted = false;
+    micState = "error";
+    micDetail = describeRtcMicError(input.code, input.message);
+    micError = micDetail;
+  }
+  return {
+    activeKey,
+    videoPhase,
+    videoDetail,
+    micWanted,
+    micState,
+    micDetail,
+    micError,
+  };
 }
 
 /** Whether a rejected/stopped RTC request points at the phone microphone path. */
