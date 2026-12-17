@@ -37,6 +37,7 @@ struct FakeSinkState {
 struct FakeVirtualMic {
     sinks: Arc<Mutex<Vec<Arc<Mutex<FakeSinkState>>>>>,
     available: Arc<AtomicBool>,
+    fail_writes: Arc<AtomicBool>,
 }
 
 impl FakeVirtualMic {
@@ -44,6 +45,10 @@ impl FakeVirtualMic {
         let mic = Self::default();
         mic.available.store(true, Ordering::Relaxed);
         mic
+    }
+
+    fn fail_writes(&self) {
+        self.fail_writes.store(true, Ordering::Relaxed);
     }
 
     fn sinks(&self) -> Vec<Arc<Mutex<FakeSinkState>>> {
@@ -54,6 +59,7 @@ impl FakeVirtualMic {
 struct FakeSink {
     format: AudioFormat,
     state: Arc<Mutex<FakeSinkState>>,
+    fail_writes: Arc<AtomicBool>,
 }
 
 impl AudioSink for FakeSink {
@@ -62,6 +68,9 @@ impl AudioSink for FakeSink {
     }
 
     fn write(&mut self, samples: &[i16]) -> Result<(), MediaError> {
+        if self.fail_writes.load(Ordering::Relaxed) {
+            return Err(MediaError::Device("fake sink write failed".into()));
+        }
         let mut state = self.state.lock().unwrap();
         if state.stopped {
             return Err(MediaError::Device("fake sink stopped".into()));
@@ -91,7 +100,11 @@ impl VirtualMic for FakeVirtualMic {
         }
         let state = Arc::new(Mutex::new(FakeSinkState::default()));
         self.sinks.lock().unwrap().push(state.clone());
-        Ok(Box::new(FakeSink { format, state }))
+        Ok(Box::new(FakeSink {
+            format,
+            state,
+            fail_writes: self.fail_writes.clone(),
+        }))
     }
 }
 
@@ -260,30 +273,50 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> Paired {
 
 struct BrowserOffer {
     rtc: Rtc,
-    mic_mid: Mid,
+    audio_mid: Option<Mid>,
+    mic_mid: Option<Mid>,
     pending: Option<str0m::change::SdpPendingOffer>,
     socket: UdpSocket,
     connected: bool,
+    audio_packets_received: usize,
 }
 
 impl BrowserOffer {
     async fn new_mic() -> (Self, String) {
+        Self::with_tracks(false, true).await
+    }
+
+    async fn new_audio() -> (Self, String) {
+        Self::with_tracks(true, false).await
+    }
+
+    async fn new_audio_mic() -> (Self, String) {
+        Self::with_tracks(true, true).await
+    }
+
+    async fn with_tracks(audio: bool, mic: bool) -> (Self, String) {
         let now = Instant::now();
         let mut rtc = Rtc::new(now);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
         let mut change = rtc.sdp_api();
-        let mic_mid =
-            change.add_media(MediaKind::Audio, MediaDirection::SendOnly, None, None, None);
+        let audio_mid = audio.then(|| {
+            change.add_media(MediaKind::Audio, MediaDirection::RecvOnly, None, None, None)
+        });
+        let mic_mid = mic.then(|| {
+            change.add_media(MediaKind::Audio, MediaDirection::SendOnly, None, None, None)
+        });
         let (offer, pending) = change.apply().unwrap();
         (
             Self {
                 rtc,
+                audio_mid,
                 mic_mid,
                 pending: Some(pending),
                 socket,
                 connected: false,
+                audio_packets_received: 0,
             },
             offer.to_sdp_string(),
         )
@@ -337,10 +370,28 @@ impl BrowserOffer {
                         self.connected = true;
                     }
                 }
+                Ok(Output::Event(Event::MediaData(data))) => {
+                    if Some(data.mid) == self.audio_mid && !data.data.is_empty() {
+                        self.audio_packets_received += 1;
+                    }
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }
         }
+    }
+
+    #[cfg(feature = "audio")]
+    async fn wait_for_pc_audio(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.pump_once().await;
+            if self.audio_packets_received > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.audio_packets_received > 0
     }
 
     #[cfg(feature = "audio")]
@@ -364,9 +415,12 @@ impl BrowserOffer {
         let format = AudioFormat::VOICE;
         let frame_samples = format.samples_per_frame();
         let mut encoder = OpusEncoder::new(format, 32_000).unwrap();
+        let Some(mic_mid) = self.mic_mid else {
+            return false;
+        };
         let pt = self
             .rtc
-            .writer(self.mic_mid)
+            .writer(mic_mid)
             .unwrap()
             .payload_params()
             .find(|params| params.spec().codec == Codec::Opus)
@@ -384,7 +438,7 @@ impl BrowserOffer {
                 .collect();
             let packet = encoder.encode(&samples).unwrap();
             self.rtc
-                .writer(self.mic_mid)
+                .writer(mic_mid)
                 .unwrap()
                 .write(
                     pt,
@@ -398,6 +452,28 @@ impl BrowserOffer {
         }
         true
     }
+}
+
+async fn wait_sink_stopped(sink: &Arc<Mutex<FakeSinkState>>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if sink.lock().unwrap().stopped {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sink.lock().unwrap().stopped
+}
+
+async fn wait_session_inactive(server: &TestServer, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if server.state.rtc_config_json()["active"] == serde_json::json!(false) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.state.rtc_config_json()["active"] == serde_json::json!(false)
 }
 
 async fn offer_mic(phone: &mut Paired, offer_sdp: &str, request_id: &str) -> ControlMessage {
@@ -454,6 +530,11 @@ async fn mic_offer_requires_scope_and_available_virtual_mic() {
     }
     assert_eq!(server.state.rtc_config_json()["mic"], false);
     assert_eq!(server.state.rtc_config_json()["mic_active"], false);
+    let audit = std::fs::read_to_string(server.audit_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"reason\":\"mic_unavailable\""),
+        "missing precheck audit: {audit}"
+    );
 }
 
 #[cfg(feature = "audio")]
@@ -607,9 +688,14 @@ async fn replacing_a_session_or_removing_mic_scope_stops_the_feed() {
     let server = start(Some(Arc::new(fake.clone()))).await;
     let keys = StaticKeypair::generate().unwrap();
     let mut phone = pair(&server, &keys).await;
+    // Keep `video` granted so removing `mic` exercises the mic-specific
+    // cancellation path (not the old "no video scope" fallback).
     server
         .state
-        .set_scopes(&phone.device_id, &["text".into(), "mic".into()])
+        .set_scopes(
+            &phone.device_id,
+            &["text".into(), "video".into(), "mic".into()],
+        )
         .unwrap();
 
     let (_browser1, offer1) = BrowserOffer::new_mic().await;
@@ -634,29 +720,24 @@ async fn replacing_a_session_or_removing_mic_scope_stops_the_feed() {
         sinks[0].lock().unwrap().stopped,
         "replaced session must stop its feed"
     );
-    assert_eq!(fake.sinks().len(), 2);
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 2);
 
-    // Removing `mic` while the second session runs ends it with `permission`.
+    // Removing `mic` while the second session runs ends it immediately with
+    // `permission` even though `video` remains granted.
     server
         .state
-        .set_scopes(&phone.device_id, &["text".into()])
+        .set_scopes(&phone.device_id, &["text".into(), "video".into()])
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline {
-        let sinks = fake.sinks();
-        if sinks[1].lock().unwrap().stopped
-            && server.state.rtc_config_json()["active"] == serde_json::json!(false)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    let sinks = fake.sinks();
+    // Immediate cancellation is much faster than the 500 ms lease bump.
     assert!(
-        sinks[1].lock().unwrap().stopped,
-        "scope removal must stop the feed"
+        wait_sink_stopped(&sinks[1], Duration::from_millis(300)).await,
+        "removing mic must stop the feed immediately"
     );
-    assert_eq!(server.state.rtc_config_json()["active"], false);
+    assert!(
+        wait_session_inactive(&server, Duration::from_millis(300)).await,
+        "removing mic must end the RTC session immediately"
+    );
     let mut stopped_reason = None;
     for _ in 0..20 {
         if let Some(ControlMessage::RtcStop(stop)) =
@@ -667,4 +748,260 @@ async fn replacing_a_session_or_removing_mic_scope_stops_the_feed() {
         }
     }
     assert_eq!(stopped_reason.as_deref(), Some("permission"));
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn unrelated_scope_change_keeps_a_mic_only_session_alive() {
+    let fake = FakeVirtualMic::ready();
+    let server = start(Some(Arc::new(fake.clone()))).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut phone = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&phone.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+    let (_browser, offer_sdp) = BrowserOffer::new_mic().await;
+    match offer_mic(&mut phone, &offer_sdp, "mic-unrelated-scope").await {
+        ControlMessage::RtcAnswer(_) => {}
+        other => panic!("expected rtc_answer, got {other:?}"),
+    }
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 1);
+    assert_eq!(server.state.rtc_config_json()["active"], true);
+
+    // Editing an unrelated scope must not cancel a mic-only session.
+    server
+        .state
+        .set_scopes(
+            &phone.device_id,
+            &["text".into(), "pointer".into(), "mic".into()],
+        )
+        .unwrap();
+    assert_eq!(server.state.rtc_config_json()["active"], true);
+    assert_eq!(server.state.rtc_config_json()["mic_active"], true);
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(server.state.rtc_config_json()["active"], true);
+    assert_eq!(server.state.rtc_config_json()["mic_active"], true);
+    assert!(!sinks[0].lock().unwrap().stopped);
+
+    send_lane(
+        &mut phone.ws,
+        &mut phone.tx,
+        &ControlMessage::RtcStop(RtcStop {
+            request_id: Some("mic-unrelated-scope".into()),
+            reason: None,
+        }),
+    )
+    .await;
+    assert!(wait_sink_stopped(&sinks[0], Duration::from_secs(3)).await);
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn audio_receive_and_mic_send_coexist_and_audio_scope_removal_is_immediate() {
+    use palmpad_media::SyntheticAudioFactory;
+
+    let fake = FakeVirtualMic::ready();
+    let server = start(Some(Arc::new(fake.clone()))).await;
+    server
+        .state
+        .configure_audio(Arc::new(SyntheticAudioFactory));
+    let keys = StaticKeypair::generate().unwrap();
+    let mut phone = pair(&server, &keys).await;
+    // `video` remains granted while `audio` is removed.
+    server
+        .state
+        .set_scopes(
+            &phone.device_id,
+            &["text".into(), "audio".into(), "video".into(), "mic".into()],
+        )
+        .unwrap();
+
+    let (mut browser, offer_sdp) = BrowserOffer::new_audio_mic().await;
+    let answer = match offer_mic(&mut phone, &offer_sdp, "audio-mic").await {
+        ControlMessage::RtcAnswer(answer) => answer,
+        other => panic!("expected rtc_answer for audio+mic offer, got {other:?}"),
+    };
+    assert!(answer.sdp.contains("m=audio"), "{}", answer.sdp);
+    assert!(answer.sdp.contains("a=sendonly"), "{}", answer.sdp);
+    assert!(answer.sdp.contains("a=recvonly"), "{}", answer.sdp);
+    browser.accept_answer(&answer.sdp);
+    let sent = browser.send_mic_packets(&server, 20).await;
+    assert!(sent, "browser should connect and write mic packets");
+    assert!(
+        browser.wait_for_pc_audio(Duration::from_secs(5)).await,
+        "browser should receive PC system audio while sending mic"
+    );
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && sinks[0].lock().unwrap().samples.len() < 960 * 5 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        sinks[0].lock().unwrap().samples.len() >= 960 * 5,
+        "mic PCM should reach the virtual sink alongside PC audio"
+    );
+    let config = server.state.rtc_config_json();
+    assert!(config["mic_packets_received"].as_u64().unwrap_or(0) >= 5);
+    assert!(config["mic_bytes_received"].as_u64().unwrap_or(0) > 0);
+
+    // Removing `audio` while `video`/`mic` are still granted must cancel
+    // immediately (not wait for the 500 ms lease bump).
+    server
+        .state
+        .set_scopes(
+            &phone.device_id,
+            &["text".into(), "video".into(), "mic".into()],
+        )
+        .unwrap();
+    assert!(
+        wait_sink_stopped(&sinks[0], Duration::from_millis(300)).await,
+        "audio scope removal should stop the shared mic feed immediately"
+    );
+    assert!(wait_session_inactive(&server, Duration::from_millis(300)).await);
+    let mut stopped_reason = None;
+    for _ in 0..20 {
+        if let Some(ControlMessage::RtcStop(stop)) =
+            recv_lane_timeout(&mut phone.ws, &mut phone.rx, Duration::from_millis(200)).await
+        {
+            stopped_reason = stop.reason;
+            break;
+        }
+    }
+    assert_eq!(stopped_reason.as_deref(), Some("permission"));
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn mic_feed_cleans_up_on_failed_write() {
+    let fake = FakeVirtualMic::ready();
+    fake.fail_writes();
+    let server = start(Some(Arc::new(fake.clone()))).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut phone = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&phone.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+    let (mut browser, offer_sdp) = BrowserOffer::new_mic().await;
+    let answer = match offer_mic(&mut phone, &offer_sdp, "mic-failed").await {
+        ControlMessage::RtcAnswer(answer) => answer,
+        other => panic!("expected rtc_answer, got {other:?}"),
+    };
+    browser.accept_answer(&answer.sdp);
+    let sent = browser.send_mic_packets(&server, 10).await;
+    assert!(sent, "browser should connect and trigger a write");
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 1);
+    assert!(wait_sink_stopped(&sinks[0], Duration::from_secs(4)).await);
+    assert!(wait_session_inactive(&server, Duration::from_secs(4)).await);
+    let mut stopped_reason = None;
+    for _ in 0..20 {
+        if let Some(ControlMessage::RtcStop(stop)) =
+            recv_lane_timeout(&mut phone.ws, &mut phone.rx, Duration::from_millis(200)).await
+        {
+            stopped_reason = stop.reason;
+            break;
+        }
+    }
+    assert_eq!(stopped_reason.as_deref(), Some("mic_failed"));
+    let audit = std::fs::read_to_string(server.audit_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"event\":\"rtc_stop\"") && audit.contains("\"reason\":\"mic_failed\""),
+        "{audit}"
+    );
+    assert!(audit.contains("\"mic_packets\":"), "{audit}");
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn mic_feed_is_cleaned_up_on_revoke_control_close_and_miceless_offer() {
+    use palmpad_media::SyntheticAudioFactory;
+
+    let fake = FakeVirtualMic::ready();
+    let server = start(Some(Arc::new(fake.clone()))).await;
+    server
+        .state
+        .configure_audio(Arc::new(SyntheticAudioFactory));
+
+    // 1. Device revocation stops the feed.
+    let keys1 = StaticKeypair::generate().unwrap();
+    let mut phone1 = pair(&server, &keys1).await;
+    server
+        .state
+        .set_scopes(&phone1.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+    let (_browser1, offer1) = BrowserOffer::new_mic().await;
+    assert!(matches!(
+        offer_mic(&mut phone1, &offer1, "revoke").await,
+        ControlMessage::RtcAnswer(_)
+    ));
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 1);
+    assert!(server.state.revoke_device(&phone1.device_id));
+    assert!(wait_sink_stopped(&sinks[0], Duration::from_secs(3)).await);
+    assert!(wait_session_inactive(&server, Duration::from_secs(3)).await);
+
+    // 2. Closing the control session stops the feed.
+    let keys2 = StaticKeypair::generate().unwrap();
+    let mut phone2 = pair(&server, &keys2).await;
+    server
+        .state
+        .set_scopes(&phone2.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+    let (_browser2, offer2) = BrowserOffer::new_mic().await;
+    assert!(matches!(
+        offer_mic(&mut phone2, &offer2, "control-close").await,
+        ControlMessage::RtcAnswer(_)
+    ));
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 2);
+    phone2.ws.close(None).await.unwrap();
+    assert!(wait_sink_stopped(&sinks[1], Duration::from_secs(3)).await);
+    assert!(wait_session_inactive(&server, Duration::from_secs(3)).await);
+
+    // 3. A mic-less offer replaces the session and closes its feed without
+    //    opening a new mic feed.
+    let keys3 = StaticKeypair::generate().unwrap();
+    let mut phone3 = pair(&server, &keys3).await;
+    server
+        .state
+        .set_scopes(
+            &phone3.device_id,
+            &["text".into(), "audio".into(), "mic".into()],
+        )
+        .unwrap();
+    let (_browser3, offer3) = BrowserOffer::new_mic().await;
+    assert!(matches!(
+        offer_mic(&mut phone3, &offer3, "with-mic").await,
+        ControlMessage::RtcAnswer(_)
+    ));
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 3);
+    let (_browser4, offer4) = BrowserOffer::new_audio().await;
+    assert!(matches!(
+        offer_mic(&mut phone3, &offer4, "without-mic").await,
+        ControlMessage::RtcAnswer(_)
+    ));
+    assert!(wait_sink_stopped(&sinks[2], Duration::from_secs(3)).await);
+    let config = server.state.rtc_config_json();
+    assert_eq!(config["active"], true);
+    assert_eq!(config["mic_active"], false);
+    assert_eq!(
+        fake.sinks().len(),
+        3,
+        "mic-less offer must not open a mic feed"
+    );
+    send_lane(
+        &mut phone3.ws,
+        &mut phone3.tx,
+        &ControlMessage::RtcStop(RtcStop {
+            request_id: Some("without-mic".into()),
+            reason: None,
+        }),
+    )
+    .await;
+    assert!(wait_session_inactive(&server, Duration::from_secs(3)).await);
 }

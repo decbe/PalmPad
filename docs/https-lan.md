@@ -73,8 +73,9 @@ TLS 端口绑定失败、证书生成/加载失败只会打印 warn 并继续以
 6. 如果还想把手机当作电脑麦克风（反向 WebRTC，电脑端需为 Linux + PipeWire，
    并运行带 `audio` feature 的 PalmPad）：
    - 在电脑端「设备」页为这台手机勾选「麦克风」（`mic` scope，默认不勾选）；
-   - 电脑端需有 `pw-loopback`/`pw-cat`（`PALMPAD_MIC=off` 可关闭虚拟源），
-     概览/CLI 会显示 `mic: pipewire (pw-loopback)` 或不可用原因；
+   - 电脑端需有 `pw-loopback`/`pw-cat`（`PALMPAD_MIC=off` 可关闭虚拟源）；
+     CLI 启动输出会显示 `mic: pipewire (pw-loopback)` 或不可用原因（桌面端
+     概览页目前不单独显示这一行，日志里会记录 `virtual microphone` 状态）；
    - 在 HTTPS 页面顶栏点手机麦克风按钮，浏览器弹出麦克风权限时点 **允许**；
      再次点击关闭会立即停止手机采集；
    - 电脑应用里会出现输入设备 `PalmPad 手机麦克风`（PipeWire 节点
@@ -127,3 +128,11 @@ m8_mic` 覆盖；真实 PipeWire 虚拟源可用 `cargo test -p palmpad-media --
   PipeWire 的虚拟麦后端（`pw-loopback`/`pw-cat` + `audio` feature）；其他平台
   或关闭该后端时按钮会给出不可用提示，不影响语音识别和电脑声音。详见
   `docs/protocol.md` 的 WebRTC 章节和 `docs/mic-spike.md`。
+- 同一个虚拟源 `palmpad_mic` 同时只建议供一个 PC 进程使用：多个手机 mic
+  会话会混音到同一节点，桌面端与带 `--features audio` 的 CLI 同时运行会创建
+  同名 PipeWire 节点。启动探针只检查 helper 150 ms 内未退出；后续异常会通过
+  `available()` 或写入失败（`mic_failed`）反馈。
+- 在视频/电脑声音 RTC 会话进行中开启手机麦克风时，新会话会先完成麦克风采集
+  和主机协商再切换；权限拒绝、无设备或主机 `mic_unavailable` 等失败不会拆掉
+  原有视频/电脑声音会话。已建立的共享会话若之后发生 `mic_failed`/ICE 失败，
+  则整个共享会话结束，界面显示相应错误。

@@ -555,8 +555,8 @@ pub struct RtcAnswer {
 }
 
 /// PC → browser: the offer was rejected. `code` is one of `permission`,
-/// `rtc_unavailable`, `audio_unavailable`, `capture_denied`, `bad_offer`,
-/// `not_ready`, or `superseded`.
+/// `rtc_unavailable`, `audio_unavailable`, `mic_unavailable`,
+/// `capture_denied`, `bad_offer`, `not_ready`, or `superseded`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct RtcError {
     #[serde(default)]

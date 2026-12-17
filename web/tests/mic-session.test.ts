@@ -4,8 +4,10 @@ import {
   MIC_INSECURE_MESSAGE,
   MIC_PROMPT_MESSAGE,
   MIC_UNAVAILABLE_MESSAGE,
+  MIC_WRITE_FAILED_MESSAGE,
   describeMicCaptureError,
   describeRtcMicError,
+  isRtcMicFailure,
   micToggleTitle,
 } from "../src/lib/micSession";
 
@@ -25,8 +27,12 @@ describe("micSession helpers", () => {
     expect(describeRtcMicError("permission")).toBe(MIC_PROMPT_MESSAGE);
     expect(describeRtcMicError("permission")).toContain("麦克风");
     expect(describeRtcMicError("mic_unavailable")).toBe(MIC_UNAVAILABLE_MESSAGE);
+    expect(describeRtcMicError("mic_failed")).toBe(MIC_WRITE_FAILED_MESSAGE);
     expect(describeRtcMicError("mic_no_device")).toContain("没有找到麦克风");
     expect(describeRtcMicError("ice_failed", "网络失败")).toBe("网络失败");
+    expect(isRtcMicFailure("mic_permission")).toBe(true);
+    expect(isRtcMicFailure("permission", "device lacks scope: mic")).toBe(true);
+    expect(isRtcMicFailure("audio_unavailable", "audio capture is not configured")).toBe(false);
   });
 
   it("describes the toggle states", () => {

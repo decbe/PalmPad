@@ -54,6 +54,10 @@ pub trait AudioSink: Send {
     fn format(&self) -> AudioFormat;
     fn write(&mut self, samples: &[i16]) -> Result<(), MediaError>;
     fn stop(&mut self);
+    /// Frames dropped because the sink's bounded queue was full.
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
 }
 
 /// A persistent virtual microphone source (phone -> PC). The source stays

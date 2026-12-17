@@ -97,6 +97,35 @@ pub async fn handle_offer(
         );
         return rtc_error(request_id, "permission", "device lacks scope: mic");
     }
+    // Check audio/mic backends and the control session before the passive
+    // screen-share request: a rejected mic/audio offer must not pop up the
+    // system ScreenCast picker or turn sharing on.
+    if summary.has_audio && !(cfg!(feature = "audio") && state.audio_factory().is_some()) {
+        return rtc_error(
+            request_id,
+            "audio_unavailable",
+            "audio capture is not configured on this host",
+        );
+    }
+    if summary.has_mic && !state.mic_available() {
+        state.audit(
+            "rtc_denied",
+            Some(device),
+            serde_json::json!({ "reason": "mic_unavailable" }),
+        );
+        return rtc_error(
+            request_id,
+            "mic_unavailable",
+            "virtual microphone is not available on this host",
+        );
+    }
+    if !state.session_current(&device.id, generation) {
+        return rtc_error(
+            request_id,
+            "not_ready",
+            "control session is not current; reconnect the phone",
+        );
+    }
     let backend = if summary.has_video {
         let Some(backend) = state.video_backend() else {
             return rtc_error(
@@ -139,33 +168,12 @@ pub async fn handle_offer(
         }
         backend
     } else {
-        // Audio-only sessions do not need screen sharing to be enabled.
+        // Audio/mic-only sessions do not need screen sharing to be enabled.
         state
             .video_backend()
             .unwrap_or_else(UnsupportedVideoBackend::shared)
     };
     let status = backend.status();
-    if summary.has_audio && !(cfg!(feature = "audio") && state.audio_factory().is_some()) {
-        return rtc_error(
-            request_id,
-            "audio_unavailable",
-            "audio capture is not configured on this host",
-        );
-    }
-    if summary.has_mic && !state.mic_available() {
-        return rtc_error(
-            request_id,
-            "mic_unavailable",
-            "virtual microphone is not available on this host",
-        );
-    }
-    if !state.session_current(&device.id, generation) {
-        return rtc_error(
-            request_id,
-            "not_ready",
-            "control session is not current; reconnect the phone",
-        );
-    }
 
     // Bind the UDP socket to the host address the phone reaches (the same
     // address the pairing URL/mDNS advertises). str0m matches incoming STUN
@@ -269,6 +277,7 @@ pub async fn handle_offer(
         generation,
         rtc_id,
         summary.has_video,
+        summary.has_audio,
         summary.has_mic,
         cancel_tx,
         metrics.clone(),
@@ -732,7 +741,13 @@ struct MicFeed;
 impl MicFeed {
     fn stop(&mut self) {
         #[cfg(feature = "audio")]
-        self.sink.stop();
+        {
+            let dropped = self.sink.dropped_frames();
+            if dropped > 0 {
+                tracing::debug!(dropped, "virtual mic feed dropped queued frames");
+            }
+            self.sink.stop();
+        }
     }
 }
 

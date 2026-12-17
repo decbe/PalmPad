@@ -84,11 +84,14 @@ What the phone does today:
   the desktop device page). The toggle is off by default, is not persisted and
   does not auto-reopen after reload/reconnect; turning it off, disconnecting or
   closing the page immediately stops the local track, and revoking the scope
-  stops the feed. Missing permission, no device, insecure HTTP, and an
-  unavailable host backend (`mic_unavailable`) each show Chinese guidance
-  without affecting PC audio, video, touch/text or dictation. Other platforms
-  report the backend as unavailable. See `docs/mic-spike.md` and
-  `docs/protocol.md`.
+  stops the feed. Turning the mic on while a video/PC-audio session is active
+  stages the new session before committing, so missing permission, no device,
+  insecure HTTP, or an unavailable host backend (`mic_unavailable`) show
+  Chinese guidance while the existing video/PC-audio session stays untouched;
+  touch/text and dictation are independent. A failure after a shared session
+  is already active (`mic_failed`, ICE/timeout) ends that shared session and
+  shows an error. Other platforms report the backend as unavailable. See
+  `docs/mic-spike.md` and `docs/protocol.md`.
 - **Screen video (WebRTC)**: the PC's desktop shell has a Screen Sharing card
   (scope `video` per device, explicit on/off switch, portal screen picker on
   GNOME Wayland). Capture uses xdg-desktop-portal ScreenCast + PipeWire and
@@ -281,14 +284,15 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --exclude palmpad-desktop   # live audio tests need pw-record or parec
 cargo test --workspace --exclude palmpad-desktop --all-features  # includes H.264/Opus RTC tests
-cd web && npm run check && npm test && npm run build           # 200 tests
+cd web && npm run check && npm test && npm run build           # 203 tests
 
 # Real local-ASR end-to-end check (needs Orca's transcribe-cpp + SenseVoice
 # model and /home/bbc/.omnivoice/outputs/2e42f81a.wav; ignored by default)
 cargo test -p palmpad-server --test m6_asr -- --ignored real_speech
 
 # Phone mic RTC receive/Opus decode/cleanup tests (use --features audio for the
-# real Opus success path); live PipeWire virtual-source test is ignored by default
+# real Opus success path); live PipeWire virtual-source tests are ignored by
+# default (the second waits >12 s to outlive tokio's blocking-pool idle window)
 cargo test -p palmpad-server --features audio --test m8_mic
 cargo test -p palmpad-media --lib -- --ignored live_virtual_mic
 
@@ -308,7 +312,7 @@ scripts/run-desktop.sh
 
 The workspace test suite passes today (a few live audio tests are ignored
 without `pw-record`/`parec`; linking `palmpad-desktop` needs the
-`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 200 web
+`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 203 web
 tests run. See `docs/m1-status.md`, `docs/m2-status.md`, `docs/m3-status.md`
 and `docs/protocol.md` for usage and limits; `docs/packaging.md` covers the
 installers and `docs/plan-status.md` audits every milestone. Live GNOME portal

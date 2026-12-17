@@ -93,6 +93,11 @@ export interface RtcStartRequest {
   options?: RtcOfferOptions;
 }
 
+interface MicCapture {
+  stream: RtcMediaStreamLike;
+  track: RtcMediaTrackLike;
+}
+
 /** ICE gathering wait budget; the host is ICE-lite so a short wait is enough. */
 export const ICE_GATHER_TIMEOUT_MS = 2_000;
 /** Upper bound from answer acceptance to first media frame. */
@@ -233,6 +238,8 @@ export class RtcController {
   private signaling: RtcSignaling | null = null;
   private phase: RtcPhase = "idle";
   private epoch = 0;
+  private requestSeq = 0;
+  private pendingCancel: (() => void) | null = null;
   private wantVideo = false;
   private wantAudio = false;
   private wantMic = false;
@@ -294,81 +301,148 @@ export class RtcController {
     const audio = request.audio === true;
     const mic = request.mic === true;
     if (!video && !audio && !mic) {
+      this.cancelPending();
+      ++this.requestSeq;
       this.stop(true);
       return Promise.resolve();
     }
-    const epoch = ++this.epoch;
-    this.cleanupPeer();
-    this.hostSession = false;
-    this.signaling = signaling;
-    this.wantVideo = video;
-    this.wantAudio = audio;
-    this.wantMic = mic;
-    this.activeOptions = request.options;
-    this.setPhase("starting");
-
-    if (!this.hasPeerFactory && !supportsRtc()) {
-      return Promise.reject(this.fail(epoch, "unsupported", "当前浏览器不支持 WebRTC"));
+    this.cancelPending();
+    const requestId = ++this.requestSeq;
+    const hadSession = this.hasActiveSession();
+    if (!hadSession) {
+      this.signaling = signaling;
+      this.wantVideo = video;
+      this.wantAudio = audio;
+      this.wantMic = mic;
+      this.activeOptions = request.options;
+      this.setPhase("starting");
     }
-    if (mic) {
-      if (!this.resolveSecureContext()) {
-        return Promise.reject(this.fail(epoch, "mic_insecure", MIC_INSECURE_MESSAGE));
-      }
-      const devices = this.resolveMediaDevices();
-      if (!devices || typeof devices.getUserMedia !== "function") {
-        return Promise.reject(this.fail(epoch, "mic_unsupported", MIC_UNSUPPORTED_MESSAGE));
-      }
-    }
-
-    let peer: RtcPeerLike;
-    try {
-      peer = this.createPeer({ iceServers: [] });
-    } catch (error) {
-      return Promise.reject(
-        this.fail(epoch, "unsupported", error instanceof Error ? error.message : String(error)),
-      );
-    }
-    this.peer = peer;
-
-    return this.negotiate(
-      epoch,
-      peer,
+    return this.runStart(
+      requestId,
+      hadSession,
       signaling,
       { video, audio, mic },
       request.options,
     );
   }
 
-  private async negotiate(
-    epoch: number,
-    peer: RtcPeerLike,
+  private hasActiveSession(): boolean {
+    return this.peer !== null || this.hostSession || this.micTrack !== null;
+  }
+
+  private cancelPending(): void {
+    const cancel = this.pendingCancel;
+    this.pendingCancel = null;
+    cancel?.();
+  }
+
+  /**
+   * Stage a new session while keeping any existing peer/session alive until
+   * the host accepts the new offer. Microphone acquisition and offer rejection
+   * therefore never tear down a running video/audio session.
+   */
+  private async runStart(
+    requestId: number,
+    hadSession: boolean,
     signaling: RtcSignaling,
     tracks: { video: boolean; audio: boolean; mic: boolean },
     options: RtcOfferOptions | undefined,
   ): Promise<void> {
     const { video, audio, mic } = tracks;
+    const isCurrent = () => requestId === this.requestSeq;
+    let pendingMic: MicCapture | null = null;
+    let pendingPeer: RtcPeerLike | null = null;
+    let cancelPending: (() => void) | null = null;
+    const cleanupPending = () => {
+      if (pendingPeer) {
+        try {
+          pendingPeer.close();
+        } catch {
+          // Already closed.
+        }
+        pendingPeer = null;
+      }
+      if (pendingMic) {
+        stopCaptureTracks(pendingMic.stream, pendingMic.track);
+        pendingMic = null;
+      }
+      if (cancelPending && this.pendingCancel === cancelPending) {
+        this.pendingCancel = null;
+      }
+    };
+    cancelPending = () => cleanupPending();
+    const failStart = (cause: unknown, preserve: boolean): Error => {
+      const error =
+        cause instanceof Error
+          ? cause
+          : new Error(cause === undefined ? "start failed" : String(cause));
+      if (preserve) return error;
+      this.fail(this.epoch, errorCode(error) || "negotiation_failed", error.message);
+      return error;
+    };
+
     try {
-      if (mic) {
-        await this.acquireMic(epoch);
-        if (epoch !== this.epoch) return;
-      }
-      if (video) {
-        const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
-        applyCodecPreferences(transceiver, "video");
-      }
-      if (audio) {
-        const transceiver = peer.addTransceiver("audio", { direction: "recvonly" });
-        applyCodecPreferences(transceiver, "audio");
+      if (!this.hasPeerFactory && !supportsRtc()) {
+        throw failStart(codedError("unsupported", "当前浏览器不支持 WebRTC"), hadSession);
       }
       if (mic) {
-        const track = this.micTrack;
-        if (!track) throw new Error("microphone track is missing");
-        const transceiver = peer.addTransceiver(track, { direction: "sendonly" });
-        applyCodecPreferences(transceiver, "audio", "send");
+        if (!this.resolveSecureContext()) {
+          throw failStart(codedError("mic_insecure", MIC_INSECURE_MESSAGE), hadSession);
+        }
+        const devices = this.resolveMediaDevices();
+        if (!devices || typeof devices.getUserMedia !== "function") {
+          throw failStart(codedError("mic_unsupported", MIC_UNSUPPORTED_MESSAGE), hadSession);
+        }
+      }
+
+      if (mic) {
+        try {
+          pendingMic = await this.acquireMicCapture(isCurrent);
+        } catch (cause) {
+          if (!isCurrent()) return;
+          throw failStart(cause, hadSession);
+        }
+        if (!isCurrent()) {
+          cleanupPending();
+          return;
+        }
+        if (!pendingMic) return;
+        this.pendingCancel = cancelPending;
+      }
+
+      let peer: RtcPeerLike;
+      try {
+        peer = this.createPeer({ iceServers: [] });
+      } catch (cause) {
+        throw failStart(
+          codedError("unsupported", cause instanceof Error ? cause.message : String(cause)),
+          hadSession,
+        );
+      }
+      pendingPeer = peer;
+      if (this.pendingCancel === null) this.pendingCancel = cancelPending;
+      const targetEpoch = this.epoch + 1;
+
+      try {
+        if (video) {
+          const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
+          applyCodecPreferences(transceiver, "video");
+        }
+        if (audio) {
+          const transceiver = peer.addTransceiver("audio", { direction: "recvonly" });
+          applyCodecPreferences(transceiver, "audio");
+        }
+        if (mic) {
+          if (!pendingMic) throw new Error("microphone track is missing");
+          const transceiver = peer.addTransceiver(pendingMic.track, { direction: "sendonly" });
+          applyCodecPreferences(transceiver, "audio", "send");
+        }
+      } catch (cause) {
+        throw failStart(cause, hadSession);
       }
 
       peer.ontrack = (event) => {
-        if (epoch !== this.epoch) return;
+        if (targetEpoch !== this.epoch) return;
         const track = event.track;
         if (track.kind === "video") {
           this.videoTrack = track;
@@ -381,38 +455,90 @@ export class RtcController {
         }
       };
       peer.oniceconnectionstatechange = () => {
-        if (epoch !== this.epoch) return;
+        if (targetEpoch !== this.epoch) return;
         this.onIceState(peer.iceConnectionState);
       };
 
-      const offer = await peer.createOffer();
-      if (epoch !== this.epoch) return;
-      const initialSdp = offer.sdp;
-      if (!initialSdp) throw new Error("createOffer returned no SDP");
-      await peer.setLocalDescription({ type: "offer", sdp: initialSdp });
-      if (epoch !== this.epoch) return;
-      const offerSdp = await waitForIceGathering(peer, ICE_GATHER_TIMEOUT_MS);
-      if (epoch !== this.epoch) return;
-      this.setPhase("connecting");
-      const answerSdp = await signaling.requestRtc(offerSdp, options);
-      if (epoch !== this.epoch) return;
-      this.hostSession = true;
-      await peer.setRemoteDescription({ type: "answer", sdp: answerSdp });
-      if (epoch !== this.epoch) return;
-      this.connectTimer = setTimeout(() => {
-        if (epoch !== this.epoch) return;
-        if (this.phase !== "playing") {
-          this.fail(epoch, "timeout", "连接超时，当前网络可能无法建立 WebRTC 通道");
+      let offerSdp: string;
+      try {
+        const offer = await peer.createOffer();
+        if (!isCurrent()) {
+          cleanupPending();
+          return;
         }
-      }, CONNECT_TIMEOUT_MS);
-      this.startStats(epoch, peer);
-    } catch (error) {
-      if (epoch === this.epoch) {
-        const code = (error as { code?: unknown })?.code;
-        const message = error instanceof Error ? error.message : String(error);
-        this.fail(epoch, typeof code === "string" && code ? code : "negotiation_failed", message);
-        throw error;
+        const initialSdp = offer.sdp;
+        if (!initialSdp) throw new Error("createOffer returned no SDP");
+        await peer.setLocalDescription({ type: "offer", sdp: initialSdp });
+        if (!isCurrent()) {
+          cleanupPending();
+          return;
+        }
+        offerSdp = await waitForIceGathering(peer, ICE_GATHER_TIMEOUT_MS);
+        if (!isCurrent()) {
+          cleanupPending();
+          return;
+        }
+      } catch (cause) {
+        if (!isCurrent()) {
+          cleanupPending();
+          return;
+        }
+        throw failStart(cause, hadSession);
       }
+
+      if (!hadSession) this.setPhase("connecting");
+      let answerSdp: string;
+      try {
+        answerSdp = await signaling.requestRtc(offerSdp, options);
+      } catch (cause) {
+        if (!isCurrent()) {
+          cleanupPending();
+          return;
+        }
+        throw failStart(cause, hadSession);
+      }
+      if (!isCurrent()) {
+        cleanupPending();
+        return;
+      }
+
+      // Commit only after the host accepted the new offer. `cleanupPeer`
+      // closes the old peer and stops its mic track; the pending mic capture
+      // is separate and transferred below.
+      try {
+        this.cleanupPeer();
+        this.epoch = targetEpoch;
+        this.peer = peer;
+        this.signaling = signaling;
+        this.wantVideo = video;
+        this.wantAudio = audio;
+        this.wantMic = mic;
+        this.activeOptions = options;
+        this.micStream = pendingMic?.stream ?? null;
+        this.micTrack = pendingMic?.track ?? null;
+        pendingMic = null;
+        pendingPeer = null;
+        if (cancelPending && this.pendingCancel === cancelPending) {
+          this.pendingCancel = null;
+        }
+        this.hostSession = true;
+        if (hadSession) this.setPhase("connecting");
+        await peer.setRemoteDescription({ type: "answer", sdp: answerSdp });
+        if (!isCurrent() || this.epoch !== targetEpoch) return;
+        this.connectTimer = setTimeout(() => {
+          if (targetEpoch !== this.epoch) return;
+          if (this.phase !== "playing") {
+            this.fail(targetEpoch, "timeout", "连接超时，当前网络可能无法建立 WebRTC 通道");
+          }
+        }, CONNECT_TIMEOUT_MS);
+        this.startStats(targetEpoch, peer);
+      } catch (cause) {
+        if (!isCurrent() || this.epoch !== targetEpoch) return;
+        throw failStart(cause, false);
+      }
+    } catch (error) {
+      cleanupPending();
+      throw error;
     }
   }
 
@@ -483,7 +609,9 @@ export class RtcController {
     return window.isSecureContext !== false;
   }
 
-  private async acquireMic(epoch: number): Promise<void> {
+  private async acquireMicCapture(
+    isCurrent: () => boolean,
+  ): Promise<MicCapture | null> {
     const devices = this.resolveMediaDevices();
     if (!devices || typeof devices.getUserMedia !== "function") {
       throw codedError("mic_unsupported", MIC_UNSUPPORTED_MESSAGE);
@@ -499,12 +627,13 @@ export class RtcController {
         },
       });
     } catch (cause) {
+      if (!isCurrent()) return null;
       const mapped = describeMicCaptureError(cause);
       throw codedError(mapped.code, mapped.message);
     }
-    if (epoch !== this.epoch) {
+    if (!isCurrent()) {
       stopStreamTracks(stream);
-      return;
+      return null;
     }
     const audioTracks =
       typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
@@ -517,8 +646,7 @@ export class RtcController {
       stopStreamTracks(stream);
       throw codedError("mic_no_device", "没有找到麦克风，请确认手机已连接麦克风");
     }
-    this.micStream = stream;
-    this.micTrack = track;
+    return { stream, track };
   }
 
   /** Stop the local microphone capture; the sender must not keep it live. */
@@ -527,23 +655,7 @@ export class RtcController {
     const track = this.micTrack;
     this.micStream = null;
     this.micTrack = null;
-    if (track) {
-      try {
-        track.stop();
-      } catch {
-        // Already stopped.
-      }
-    }
-    if (stream) {
-      for (const candidate of stream.getTracks()) {
-        if (candidate === track) continue;
-        try {
-          candidate.stop();
-        } catch {
-          // Already stopped.
-        }
-      }
-    }
+    stopCaptureTracks(stream, track);
   }
 
   private cleanupPeer(): void {
@@ -593,6 +705,8 @@ export class RtcController {
 
   /** Stop the session and tell the host to release the media session. */
   stop(notifyHost = true): void {
+    this.cancelPending();
+    ++this.requestSeq;
     const hadSession =
       this.hostSession ||
       this.peer !== null ||
@@ -621,6 +735,8 @@ export class RtcController {
   /** The PC pushed `rtc_stop` (sharing stopped, revoked, superseded). */
   handleHostStop(reason: string): void {
     if (this.phase === "idle" || this.phase === "closed") return;
+    this.cancelPending();
+    ++this.requestSeq;
     this.hostSession = false;
     this.epoch += 1;
     this.cleanupPeer();
@@ -635,6 +751,8 @@ export class RtcController {
   /** Detach after the control lane dropped without sending rtc_stop. */
   abort(): void {
     if (this.phase === "idle" && !this.peer) return;
+    this.cancelPending();
+    ++this.requestSeq;
     this.hostSession = false;
     this.epoch += 1;
     this.cleanupPeer();
@@ -652,12 +770,34 @@ function codedError(code: string, message: string): Error & { code: string } {
   return error;
 }
 
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "";
+}
+
 function stopStreamTracks(stream: RtcMediaStreamLike): void {
-  for (const track of stream.getTracks()) {
+  stopCaptureTracks(stream, null);
+}
+
+function stopCaptureTracks(
+  stream: RtcMediaStreamLike | null,
+  track: RtcMediaTrackLike | null,
+): void {
+  if (track) {
     try {
       track.stop();
     } catch {
       // Already stopped.
+    }
+  }
+  if (stream) {
+    for (const candidate of stream.getTracks()) {
+      if (candidate === track) continue;
+      try {
+        candidate.stop();
+      } catch {
+        // Already stopped.
+      }
     }
   }
 }

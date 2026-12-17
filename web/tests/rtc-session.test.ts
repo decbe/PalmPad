@@ -456,7 +456,8 @@ describe("RtcController", () => {
         controller.start(signaling(), { video: false, audio: false, mic: true }),
       ).rejects.toThrow();
       expect(failures).toEqual([{ code, message }]);
-      expect(deniedPeer.closed).toBe(true);
+      expect(deniedPeer.closed).toBe(false);
+      expect(deniedPeer.transceivers).toHaveLength(0);
     }
   });
 
@@ -508,7 +509,8 @@ describe("RtcController", () => {
     gate.resolve(late);
     await pending;
     expect(late.tracks[0].stopped).toBe(1);
-    expect(latePeer.closed).toBe(true);
+    expect(latePeer.closed).toBe(false);
+    expect(latePeer.transceivers).toHaveLength(0);
     expect(lateController.hasMic).toBe(false);
 
     // Host-side stop also stops capture.
@@ -527,6 +529,160 @@ describe("RtcController", () => {
     expect(hostStream.tracks[0].stopped).toBe(1);
     expect(hostPeer.closed).toBe(true);
     expect(hostController.hasMic).toBe(false);
+  });
+
+
+  it("keeps the active video/audio session when microphone acquisition fails", async () => {
+    const peer1 = new FakePeer();
+    const peer2 = new FakePeer();
+    const peers = [peer1, peer2];
+    let createCalls = 0;
+    const videos: unknown[] = [];
+    const failures: Array<{ code: string; message: string }> = [];
+    const controller = new RtcController(
+      {
+        onVideoTrack: (track) => videos.push(track),
+        onFailure: (code, message) => failures.push({ code, message }),
+      },
+      {
+        createPeer: () => {
+          createCalls += 1;
+          return peers.shift()!;
+        },
+        isSecureContext: () => true,
+        mediaDevices: {
+          getUserMedia: async () => {
+            throw { name: "NotAllowedError" };
+          },
+        },
+      },
+    );
+    const sig = signaling();
+    await controller.start(sig, { video: true, audio: true });
+    peer1.emitTrack("video");
+    peer1.emitTrack("audio");
+    peer1.setIce("connected");
+    expect(controller.currentPhase).toBe("playing");
+    expect(videos).toHaveLength(1);
+
+    await expect(
+      controller.start(sig, { video: true, audio: true, mic: true }),
+    ).rejects.toMatchObject({ code: "mic_permission" });
+    expect(createCalls).toBe(1);
+    expect(peer1.closed).toBe(false);
+    expect(peer2.closed).toBe(false);
+    expect(sig.requests).toHaveLength(1);
+    expect(sig.stops).toBe(0);
+    expect(failures).toEqual([]);
+    expect(controller.currentPhase).toBe("playing");
+    expect(controller.hasVideo).toBe(true);
+    expect(controller.hasAudio).toBe(true);
+    expect(controller.hasMic).toBe(false);
+
+    controller.stop(true);
+    expect(peer1.closed).toBe(true);
+    expect(sig.stops).toBe(1);
+  });
+
+  it("keeps the active session when the host rejects the microphone offer", async () => {
+    const peer1 = new FakePeer();
+    const peer2 = new FakePeer();
+    const peers = [peer1, peer2];
+    const newTrack = new FakeTrack("audio");
+    const newStream = new FakeStream([newTrack]);
+    const failures: Array<{ code: string; message: string }> = [];
+    let requestCount = 0;
+    const sig: RtcSignaling & { stops: number; requests: number } = {
+      stops: 0,
+      requests: 0,
+      async requestRtc() {
+        requestCount += 1;
+        sig.requests += 1;
+        if (requestCount === 1) return "v=0 first answer";
+        const error = new Error("virtual microphone is not available on this host") as Error & {
+          code?: string;
+        };
+        error.code = "mic_unavailable";
+        throw error;
+      },
+      stopRtc() {
+        sig.stops += 1;
+      },
+    };
+    const controller = new RtcController(
+      { onFailure: (code, message) => failures.push({ code, message }) },
+      {
+        createPeer: () => peers.shift()!,
+        isSecureContext: () => true,
+        mediaDevices: { getUserMedia: async () => newStream },
+      },
+    );
+    await controller.start(sig, { video: true, audio: true });
+    peer1.emitTrack("audio");
+    peer1.setIce("connected");
+    expect(controller.currentPhase).toBe("playing");
+
+    await expect(
+      controller.start(sig, { video: true, audio: true, mic: true }),
+    ).rejects.toMatchObject({ code: "mic_unavailable" });
+    expect(sig.requests).toBe(2);
+    expect(sig.stops).toBe(0);
+    expect(peer1.closed).toBe(false);
+    expect(peer2.closed).toBe(true);
+    expect(newTrack.stopped).toBe(1);
+    expect(failures).toEqual([]);
+    expect(controller.currentPhase).toBe("playing");
+    expect(controller.hasVideo).toBe(true);
+    expect(controller.hasAudio).toBe(true);
+    expect(controller.hasMic).toBe(false);
+
+    controller.stop(true);
+    expect(peer1.closed).toBe(true);
+    expect(sig.stops).toBe(1);
+  });
+
+  it("switches to a new session after the host accepts the microphone offer", async () => {
+    const peer1 = new FakePeer();
+    const peer2 = new FakePeer();
+    const peers = [peer1, peer2];
+    const track = new FakeTrack("audio");
+    const stream = new FakeStream([track]);
+    const controller = new RtcController(
+      {},
+      {
+        createPeer: () => peers.shift()!,
+        isSecureContext: () => true,
+        mediaDevices: { getUserMedia: async () => stream },
+      },
+    );
+    const sig = signaling();
+    await controller.start(sig, { video: true, audio: true });
+    peer1.emitTrack("audio");
+    peer1.setIce("connected");
+    expect(controller.currentPhase).toBe("playing");
+
+    await controller.start(sig, { video: true, audio: true, mic: true });
+    expect(sig.requests).toHaveLength(2);
+    expect(sig.stops).toBe(0);
+    expect(peer1.closed).toBe(true);
+    expect(peer2.closed).toBe(false);
+    expect(track.stopped).toBe(0);
+    expect(peer2.transceivers.map((entry) => [entry.kind, entry.direction])).toEqual([
+      ["video", "recvonly"],
+      ["audio", "recvonly"],
+      ["audio", "sendonly"],
+    ]);
+    expect(peer2.transceivers[2].track).toBe(track);
+    expect(controller.hasVideo).toBe(true);
+    expect(controller.hasAudio).toBe(true);
+    expect(controller.hasMic).toBe(true);
+
+    peer2.setIce("connected");
+    expect(controller.currentPhase).toBe("playing");
+    controller.stop(true);
+    expect(track.stopped).toBe(1);
+    expect(peer2.closed).toBe(true);
+    expect(sig.stops).toBe(1);
   });
 
 });

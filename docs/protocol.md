@@ -393,8 +393,9 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
 
 - **Offer validation.** The SDP is capped at 32 KiB (a 32 KiB limit protects
   the control lane from junk). Only `video` and `audio` m-lines are accepted.
-  For receive media the phone offers `recvonly` (or `inactive`) and the PC
-  answers `sendonly`/`inactive`. For the phone microphone the phone offers one
+  For receive media the phone offers `recvonly` (disabled port=0 m-lines are
+  skipped; active `inactive` is rejected) and the PC answers
+  `sendonly`/`inactive`. For the phone microphone the phone offers one
   `audio sendonly` m-line carrying its local track; the PC answers `recvonly`
   (or `inactive`). One `audio recvonly` and one `audio sendonly` m-line may
   coexist in the same offer/session; duplicates per direction are rejected.
@@ -452,11 +453,19 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
   per-session `pw-cat --playback --raw ... -` feed into the `palmpad_mic_in`
   node; PCM goes through stdin because PipeWire 1.4 ignores file operands in
   raw mode. Writes are non-blocking through a small bounded queue that drops
-  the oldest frames, and child processes are killed on stop/drop and on parent
-  death (`PR_SET_PDEATHSIG`). The default source is never changed. Hosts
-  without the `audio` feature, without `pw-loopback`/`pw-cat`, or on
-  non-Linux platforms report `mic_unavailable`. See `docs/mic-spike.md` for
-  the validated PipeWire/str0m findings.
+  the oldest frames. `pw-loopback` and each session's `pw-cat` are spawned and
+  owned by long-lived owner threads, which kill/reap them on stop/drop; the
+  owner thread also carries `PR_SET_PDEATHSIG` (which is per-thread, not
+  per-process) so a process crash still reaps the helpers. The default source
+  is never changed. Hosts without the `audio` feature, without
+  `pw-loopback`/`pw-cat`, or on non-Linux platforms report `mic_unavailable`.
+  Limitations: concurrent mic sessions feed the same source and mix; running
+  two processes with the same default names (for example desktop and a CLI
+  built with `--features audio`) creates duplicate PipeWire nodes; the 150 ms
+  startup probe only confirms the helper did not exit immediately, and later
+  failures surface through `available()`/`write()` (the feed reports
+  `mic_failed` when a write fails). See `docs/mic-spike.md` for the validated
+  PipeWire/str0m findings.
 - **Transport preference.** The PWA opens the RTC session first for audio when
   `rtc.audio` is true; if negotiation, ICE, timeout, or the host rejects it,
   the controller falls back automatically to the legacy `audio_start` ticket +
@@ -469,8 +478,12 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
   (mono audio with echo cancellation, noise suppression and auto gain); the
   local track is sent on a `sendonly` audio transceiver alongside any
   `recvonly` audio/video transceivers. Turning it off, disconnecting, host
-  stop, or closing the page immediately calls `track.stop()`. Microphone
-  failures never affect PC audio playback or dictation.
+  stop, or closing the page immediately calls `track.stop()`. Turning the mic
+  on while video/PC audio is active stages microphone acquisition and the new
+  offer before committing: if permission, device access, or the host rejects
+  the offer before it is accepted, the existing RTC session remains untouched.
+  A failure after a shared session is active (`mic_failed`, ICE failure, or
+  timeout) ends that shared session; touch/text/dictation remain independent.
 - **`config {key: "rtc"}` status object.** Fields: `available` (video backend
   usable), `video` (video capability), `audio` (audio backend + feature
   configured), `mic` (virtual-microphone backend + `audio` feature usable),

@@ -96,10 +96,13 @@ supported.
   persistent PipeWire `Audio/Source` (`palmpad_mic`, description
   `PalmPad 手机麦克风`) with `pw-loopback` and feeds it per RTC session through
   `pw-cat --playback --raw ... -` (raw PCM must use stdin on PipeWire 1.4).
-  Writes are queued and drop the oldest frames instead of blocking; stop,
-  drop, replacement and parent death (`PR_SET_PDEATHSIG`) kill the helpers.
-  Requires `pw-loopback` and `pw-cat`; `PALMPAD_MIC=off` disables the source.
-  Other platforms report `mic_unavailable`.
+  Writes are queued and drop the oldest frames instead of blocking; each
+  helper is spawned/owned by a long-lived owner thread and killed on stop,
+  drop, replacement, or parent death (`PR_SET_PDEATHSIG`, per thread).
+  Concurrent sessions mix into the same source, and two processes using the
+  default names create duplicate nodes. Requires `pw-loopback` and `pw-cat`;
+  `PALMPAD_MIC=off` disables the source. Other platforms report
+  `mic_unavailable`.
 
 ### Linux Wayland
 

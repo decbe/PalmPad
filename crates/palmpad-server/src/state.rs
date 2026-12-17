@@ -121,6 +121,8 @@ struct ActiveRtc {
     rtc_id: u64,
     /// Whether the negotiated session carries the screen video track.
     has_video: bool,
+    /// Whether the negotiated session carries PC system audio to the phone.
+    has_audio: bool,
     /// Whether the negotiated session carries the phone microphone track.
     has_mic: bool,
     cancel: Option<tokio::sync::oneshot::Sender<String>>,
@@ -429,7 +431,19 @@ impl AppState {
     /// authenticated with until they reconnect.
     pub fn set_scopes(&self, id: &str, scopes: &[String]) -> Option<Device> {
         let device = self.devices.update_scopes(id, scopes)?;
-        if !device.has_scope("video") {
+        // Cancel only when the active session actually uses a scope that was
+        // just removed. A mic-only or audio-only session must survive unrelated
+        // scope edits, and removing `mic`/`audio` must stop it immediately even
+        // when `video` is still granted.
+        let rtc_loses_scope = {
+            let rtc = self.rtc.lock().unwrap();
+            rtc.get(id).is_some_and(|entry| {
+                (entry.has_video && !device.has_scope("video"))
+                    || (entry.has_audio && !device.has_scope("audio"))
+                    || (entry.has_mic && !device.has_scope("mic"))
+            })
+        };
+        if rtc_loses_scope {
             self.cancel_rtc(id, "permission");
         }
         if !device.has_scope("asr") {
@@ -888,6 +902,7 @@ impl AppState {
         generation: u64,
         rtc_id: u64,
         has_video: bool,
+        has_audio: bool,
         has_mic: bool,
         cancel: tokio::sync::oneshot::Sender<String>,
         metrics: RtcMetrics,
@@ -905,6 +920,7 @@ impl AppState {
                     session_generation: generation,
                     rtc_id,
                     has_video,
+                    has_audio,
                     has_mic,
                     cancel: Some(cancel),
                     metrics,

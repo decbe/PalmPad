@@ -17,6 +17,8 @@ export const MIC_PROMPT_MESSAGE =
   "电脑未授予手机麦克风权限，请在电脑端「设备」页勾选「麦克风」";
 export const MIC_UNAVAILABLE_MESSAGE =
   "电脑端虚拟麦克风不可用，请检查电脑端 PipeWire 与 pw-loopback";
+export const MIC_WRITE_FAILED_MESSAGE =
+  "手机麦克风写入失败，请检查电脑端 PipeWire";
 
 export interface MicCaptureError {
   code: string;
@@ -76,10 +78,20 @@ export function describeRtcMicError(code: string, message?: string | null): stri
     case "revoked":
       return "设备已被撤销";
     case "mic_failed":
-      return message?.trim() || "手机麦克风启动失败，请重试";
+      return MIC_WRITE_FAILED_MESSAGE;
     default:
       return message?.trim() || "手机麦克风启动失败，请重试";
   }
+}
+
+/** Whether a rejected/stopped RTC request points at the phone microphone path. */
+export function isRtcMicFailure(code: string, message = ""): boolean {
+  return (
+    code.startsWith("mic_") ||
+    code === "mic_unavailable" ||
+    (code === "permission" && /mic/i.test(message)) ||
+    /phone microphone|microphone|麦克风/i.test(message)
+  );
 }
 
 /** Label for the top-bar button's tooltip. */

@@ -15,8 +15,11 @@
   import {
     MIC_INSECURE_MESSAGE,
     MIC_PROMPT_MESSAGE,
+    MIC_UNAVAILABLE_MESSAGE,
     MIC_UNSUPPORTED_MESSAGE,
+    MIC_WRITE_FAILED_MESSAGE,
     describeRtcMicError,
+    isRtcMicFailure,
     micToggleTitle,
     type PhoneMicState,
   } from "./lib/micSession";
@@ -404,10 +407,16 @@
       if (videoOpen) videoStats = stats;
     },
     onStopped: (reason) => {
+      const hadVideo = videoOpen;
       const hadMic = micWanted || micState === "starting" || micState === "on";
       audioRtcDesired = false;
       micWanted = false;
-      if (hadMic) {
+      if (reason === "mic_failed" || reason === "mic_unavailable") {
+        micState = "error";
+        micDetail =
+          reason === "mic_failed" ? MIC_WRITE_FAILED_MESSAGE : MIC_UNAVAILABLE_MESSAGE;
+        error = micDetail;
+      } else if (hadMic) {
         if (reason === "permission" || reason === "revoked") {
           micState = "error";
           micDetail = reason === "permission" ? MIC_PROMPT_MESSAGE : "设备已被撤销";
@@ -421,7 +430,7 @@
       rtcSessionKey = "";
       rtcActiveClient = null;
       resetVideoView();
-      const message = rtcStopReasonText(reason, hadMic);
+      const message = rtcStopReasonText(reason, hadMic, hadVideo);
       notice = message;
       audio.onRtcFailure(message);
     },
@@ -503,6 +512,7 @@
     ) {
       return;
     }
+    const previousMicActive = rtc.hasMic;
     rtcSessionKey = key;
     rtcActiveClient = current;
     if (videoWanted) {
@@ -518,21 +528,36 @@
       });
     } catch (failure) {
       if (attempt !== rtcReconcileEpoch) throw failure;
-      if (rtcActiveClient === current && rtcSessionKey === key) {
+      const code = failure instanceof RequestError ? failure.code : "";
+      const message = failure instanceof Error ? failure.message : String(failure);
+      // A staged mic failure can leave the previous session running untouched.
+      const preserved =
+        rtc.currentPhase !== "failed" &&
+        rtc.currentPhase !== "closed" &&
+        rtc.currentPhase !== "idle";
+      if (preserved) {
+        const activeKey = `${rtc.hasVideo ? "v" : ""}${rtc.hasAudio ? "a" : ""}${rtc.hasMic ? "m" : ""}`;
+        rtcSessionKey = activeKey;
+        rtcActiveClient = activeKey ? current : null;
+        if (videoWanted) {
+          videoPhase = rtc.currentPhase === "playing" ? "playing" : "connecting";
+          videoDetail = "";
+        }
+      } else if (rtcActiveClient === current && rtcSessionKey === key) {
         rtcSessionKey = "";
         rtcActiveClient = null;
       }
-      if (micDesired) {
-        const code = failure instanceof RequestError ? failure.code : "";
-        micWanted = false;
-        micState = "error";
-        micDetail = describeRtcMicError(
-          code,
-          failure instanceof Error ? failure.message : String(failure),
-        );
-        error = micDetail;
+      if (micDesired && micWanted) {
+        const micFailure =
+          !preserved || !previousMicActive || isRtcMicFailure(code, message);
+        if (micFailure) {
+          micWanted = false;
+          micState = "error";
+          micDetail = describeRtcMicError(code, message);
+          error = micDetail;
+        }
       }
-      if (videoWanted) {
+      if (videoWanted && !preserved) {
         videoPhase = "failed";
         videoDetail = videoFailureDetail(failure);
       }
@@ -562,18 +587,32 @@
     return failure instanceof Error ? failure.message : String(failure);
   }
 
-  function rtcStopReasonText(reason: string, micActive = false): string {
+  function rtcStopReasonText(
+    reason: string,
+    micActive = false,
+    videoActive = false,
+  ): string {
     switch (reason) {
       case "sharing_stopped":
-        return "电脑端已停止屏幕共享";
+        return micActive ? "电脑端已结束媒体会话" : "电脑端已停止屏幕共享";
       case "capture_denied":
-        return "电脑端未共享屏幕";
+        return videoActive ? "电脑端未共享屏幕" : "电脑端已结束媒体会话";
       case "revoked":
         return "设备已被撤销";
       case "permission":
-        return micActive
-          ? "设备缺少手机麦克风权限，请在电脑端「设备」页勾选「麦克风」"
-          : "设备缺少屏幕视频权限";
+        if (micActive && videoActive) {
+          return "设备缺少所需权限，请在电脑端「设备」页检查屏幕与麦克风权限";
+        }
+        if (micActive) return MIC_PROMPT_MESSAGE;
+        return videoActive ? "设备缺少屏幕视频权限" : "设备缺少所需权限";
+      case "mic_failed":
+        return videoActive
+          ? "电脑端已结束媒体会话（手机麦克风写入失败）"
+          : MIC_WRITE_FAILED_MESSAGE;
+      case "mic_unavailable":
+        return videoActive
+          ? "电脑端已结束媒体会话（手机麦克风不可用）"
+          : MIC_UNAVAILABLE_MESSAGE;
       case "superseded":
         return "连接已被新会话替换";
       case "control_closed":
@@ -581,7 +620,7 @@
       case "replaced":
         return "媒体会话已被替换";
       default:
-        return "电脑端已结束屏幕共享";
+        return videoActive ? "电脑端已结束屏幕共享" : "电脑端已结束媒体会话";
     }
   }
 
@@ -663,16 +702,21 @@
     }
     micWanted = true;
     micState = "starting";
-    void reconcileRtc().catch((failure) => {
-      if (micState !== "error") {
-        micWanted = false;
-        micState = "error";
-        micDetail = describeRtcMicError(
-          failure instanceof RequestError ? failure.code : "",
-          failure instanceof Error ? failure.message : String(failure),
-        );
-        error = micDetail;
+    const pending = reconcileRtc();
+    const attempt = rtcReconcileEpoch;
+    void pending.catch((failure) => {
+      // The user may have turned the mic off (or a newer reconcile started)
+      // while the permission prompt / negotiation was still pending.
+      if (attempt !== rtcReconcileEpoch || !micWanted || micState !== "starting") {
+        return;
       }
+      micWanted = false;
+      micState = "error";
+      micDetail = describeRtcMicError(
+        failure instanceof RequestError ? failure.code : "",
+        failure instanceof Error ? failure.message : String(failure),
+      );
+      error = micDetail;
     });
   }
 
