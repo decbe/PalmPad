@@ -39,6 +39,7 @@ export function rankTargets(
   found: FoundServer[],
   known: KnownServer[],
   pageHostname?: string,
+  pageProtocol?: string,
 ): Candidate[] {
   const groups = new Map<string, Group>();
   for (const server of found) {
@@ -60,11 +61,12 @@ export function rankTargets(
       entry.nameFromLiveSource = live || entry.nameFromLiveSource;
     }
     if (server.fp) entry.fp = server.fp;
-    const addressKey = `${server.address.host}:${server.address.port}`;
+    const addressKey = `${server.address.tls ? "https" : "http"}|${server.address.host}:${server.address.port}`;
     const previous = entry.addresses.get(addressKey);
     entry.addresses.set(addressKey, {
       host: server.address.host,
       port: server.address.port,
+      ...(server.address.tls ? { tls: true } : {}),
       local: Boolean(server.local) || Boolean(previous?.local),
     });
     entry.sources.add(server.source);
@@ -76,19 +78,26 @@ export function rankTargets(
     groups.set(key, entry);
   }
 
+  const pageHttps = pageProtocol === "https:";
   const candidates: Candidate[] = [];
   for (const group of groups.values()) {
     const saved = known.find((server) =>
       group.pk ? server.pk === group.pk : server.fp === group.fp,
     );
-    const addresses = [...group.addresses.values()].sort((left, right) =>
-      addressOrder(left, group.local, pageHostname),
+    const addresses = [...group.addresses.values()].sort(
+      (left, right) =>
+        addressOrder(left, group.local, pageHostname, pageHttps) -
+        addressOrder(right, group.local, pageHostname, pageHttps),
     );
     candidates.push({
       pk: group.pk,
       fp: group.fp,
       name: group.name || "PalmPad",
-      addresses: addresses.map(({ host, port }) => ({ host, port })),
+      addresses: addresses.map(({ host, port, tls }) => ({
+        host,
+        port,
+        ...(tls ? { tls: true } : {}),
+      })),
       paired: Boolean(saved),
       reachable: group.reachable,
       inSubnet:
@@ -136,7 +145,13 @@ export function candidateFromKnown(server: KnownServer): Candidate {
     pk: server.pk,
     fp: server.fp,
     name: server.name,
-    addresses: [{ host: server.host, port: server.port }],
+    addresses: [
+      {
+        host: server.host,
+        port: server.port,
+        ...(server.tls ? { tls: true } : {}),
+      },
+    ],
     paired: true,
     reachable: false,
     inSubnet: false,
@@ -215,21 +230,27 @@ function addressOrder(
   address: Address & { local: boolean },
   anyLocal: boolean,
   pageHostname?: string,
+  pageHttps = false,
 ): number {
+  let order: number;
   const local = address.local || sameSubnet(address.host, pageHostname);
-  if (anyLocal && !local) return 1;
-  if (local) return 0;
-  const ip = ipv4(address.host);
-  if (!ip) return 3;
-  if (ip[0] === 127) return 5;
-  if (ip[0] === 169 && ip[1] === 254) return 4;
-  if (
-    ip[0] === 10 ||
-    (ip[0] === 172 && ip[1] >= 16 && ip[1] <= 31) ||
-    (ip[0] === 192 && ip[1] === 168) ||
-    (ip[0] === 100 && ip[1] >= 64 && ip[1] <= 127)
-  ) {
-    return 0;
+  if (anyLocal && !local) order = 1;
+  else if (local) order = 0;
+  else {
+    const ip = ipv4(address.host);
+    if (!ip) order = 3;
+    else if (ip[0] === 127) order = 5;
+    else if (ip[0] === 169 && ip[1] === 254) order = 4;
+    else if (
+      ip[0] === 10 ||
+      (ip[0] === 172 && ip[1] >= 16 && ip[1] <= 31) ||
+      (ip[0] === 192 && ip[1] === 168) ||
+      (ip[0] === 100 && ip[1] >= 64 && ip[1] <= 127)
+    ) {
+      order = 0;
+    } else order = 2;
   }
-  return 2;
+  if (!pageHttps) return order;
+  // An HTTPS page can only open wss; try TLS addresses before plain ones.
+  return (address.tls === true ? 0 : 100) + order;
 }

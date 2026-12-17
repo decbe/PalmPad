@@ -28,8 +28,8 @@ use palmpad_server::audit::{AuditLog, RotationPolicy, DEFAULT_KEEP, DEFAULT_MAX_
 use palmpad_server::diagnostics::DEFAULT_AUDIT_TAIL;
 use palmpad_server::pairing::PairingApprover;
 use palmpad_server::{
-    app_with_assets, AppState, BackendTextSink, DeviceStore, DiagnosticReport, LoggingTextSink,
-    MemoryDeviceStore, SqliteDeviceStore, TextSink,
+    app_with_assets, AppState, AsrEngine as _, BackendTextSink, DeviceStore, DiagnosticReport,
+    LoggingTextSink, MemoryDeviceStore, SqliteDeviceStore, TextSink,
 };
 
 struct CliApprover;
@@ -205,6 +205,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    let asr_status = match std::env::var("PALMPAD_ASR").as_deref() {
+        Ok("off") | Ok("0") => {
+            state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(
+                "电脑端已关闭语音识别（PALMPAD_ASR=off）",
+            )));
+            "off (PALMPAD_ASR=off)".to_string()
+        }
+        _ => {
+            let engine = palmpad_server::LocalAsr::from_env();
+            let status = engine.status();
+            let label = if status.available {
+                "transcribe-cpp + SenseVoice (local)".to_string()
+            } else {
+                format!(
+                    "unavailable ({})",
+                    status.detail.unwrap_or_else(|| "not configured".into())
+                )
+            };
+            state.configure_asr(Arc::new(engine));
+            label
+        }
+    };
+
     let video_status = {
         let config = palmpad_media::video::VideoConfig::default();
         let backend = palmpad_media::video::platform_video_backend(
@@ -251,6 +274,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let web_dir = web_dir();
 
+    // LAN HTTPS for the phone PWA: local CA + leaf certificate on its own
+    // listener. Any failure keeps the plain HTTP server running with a warning.
+    let tls_startup = if palmpad_server::tls::tls_enabled_from_env() {
+        let requested_tls = palmpad_server::tls::tls_port_from_env();
+        let tls_dir = data_dir().join(palmpad_server::tls::TLS_DIR_NAME);
+        match palmpad_server::tls::bind_startup(&tls_dir, addr.ip(), requested_tls).await {
+            Ok(startup) => {
+                state.configure_tls_ca(startup.material.ca.clone());
+                state.set_tls_port(startup.port);
+                Some(startup)
+            }
+            Err(error) => {
+                eprintln!("warning: https unavailable ({error}); continuing with http only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let server_name = std::env::var("PALMPAD_NAME")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -277,6 +320,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("palmpad listening on http://{lan} (bind {bind})");
     println!("health:  http://{lan}/health");
     println!("manage:  http://127.0.0.1:{port}/devices (loopback only)");
+    match &tls_startup {
+        Some(startup) => {
+            let material = &startup.material;
+            println!(
+                "https:   https://{host}:{} (ca {}, leaf {})",
+                startup.port,
+                if material.created_ca {
+                    "created"
+                } else {
+                    "reused"
+                },
+                if material.renewed_leaf {
+                    "renewed"
+                } else {
+                    "reused"
+                }
+            );
+            println!(
+                "ca:      http://{host}:{port}/palm-pad-ca.mobileconfig (or /palm-pad-ca.crt)"
+            );
+        }
+        None if palmpad_server::tls::tls_enabled_from_env() => {
+            println!("https:   off (failed to start)");
+        }
+        None => println!("https:   off (PALMPAD_TLS=off)"),
+    }
     match &presence {
         Some(presence) if presence.info().is_visible() => {
             let info = presence.info();
@@ -320,6 +389,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("audit:   {audit_status}");
     println!("share:   {share_status}");
     println!("audio:   {audio_status}");
+    println!("asr:     {asr_status}");
     println!("video:   {video_status}");
     println!(
         "web:     {}",
@@ -332,9 +402,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let pairing = state.rotate_pairing_token();
     println!("pair:    {}", pairing.uri);
     println!("open:    {}", pairing.web_url);
+    if let Some(url) = &pairing.web_url_tls {
+        println!("open-tls: {url}");
+    }
     println!("(the pairing token is single-use and expires in 120s)");
-    print_qr(&pairing.web_url);
+    print_qr(pairing.preferred_web_url());
 
+    let router = app_with_assets(state, web_dir);
+    if let Some(startup) = tls_startup {
+        let config = startup.material.server_config.clone();
+        let tls_router = router.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                palmpad_server::tls::serve_tls(startup.listener, config, tls_router).await
+            {
+                eprintln!("warning: HTTPS server stopped ({error})");
+            }
+        });
+    }
     // Audio and pointer frames are small and latency-sensitive; Nagle would
     // batch them into an extra round trip.
     let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
@@ -342,8 +427,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
     axum::serve(
         listener,
-        app_with_assets(state, web_dir)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await?;
     Ok(())

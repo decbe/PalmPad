@@ -113,7 +113,7 @@ Each paired phone has a static X25519 keypair and a device record:
 | `device_id` | random stable id |
 | `name` | user-editable label |
 | `public_key` | Noise static public key |
-| `scopes` | `text`, `pointer`, `files`, `audio`, `video`, `apps`, `commands` |
+| `scopes` | `text`, `pointer`, `files`, `audio`, `asr`, `video`, `apps`, `commands` |
 | `created_at`, `last_seen` | audit |
 | `revoked` | immediately rejected at handshake |
 
@@ -126,6 +126,14 @@ Each paired phone has a static X25519 keypair and a device record:
   a PC-defined command ID only.
 - The `commands` scope gates text-command matching; a device without it gets
   dictionary text insertion but no key/exec action.
+- The `asr` scope gates local speech-to-text (`asr_*` messages). A device
+  without it receives `error {code:"permission"}` and audit `denied {scope:
+  "asr"}`. Transcription stays on the PC (local transcribe-cpp + SenseVoice,
+  no cloud service); the server passes audio to the Node helper only through
+  a private (0600) temporary file that is removed after the request, and audit
+  records only byte/character counts and language, never recognised text.
+  Removing the scope, revoking the device or closing/replacing the control
+  session cancels the capture and kills the helper process.
 - `exec` actions are defined locally on the PC; the wire protocol has no
   arbitrary command payload.
 - The app registry is the boundary for `app_activate`: the phone sends an opaque
