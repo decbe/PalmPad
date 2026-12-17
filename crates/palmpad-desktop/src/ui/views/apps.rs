@@ -17,6 +17,7 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<ShellView>,
     p: &Palette,
+    layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
     // Rescan when the page opens or the user asks for it; apps installed
     // since startup appear without restarting the shell.
@@ -44,7 +45,7 @@ pub fn render(
     let mut grid = div()
         .id("apps-grid")
         .grid()
-        .grid_cols(2)
+        .grid_cols(if layout.narrow { 1 } else { 2 })
         .gap(px(10.))
         .max_h(px(560.))
         .overflow_y_scroll();
@@ -125,6 +126,7 @@ pub fn render(
                 .flex_row()
                 .gap_2()
                 .items_center()
+                .flex_wrap()
                 .child(
                     div()
                         .flex()
@@ -177,7 +179,12 @@ pub fn render(
                                 .child("仅看已选"),
                         ),
                 )
-                .child(Input::new(shell.apps_search.as_ref().unwrap()).w(px(220.)))
+                .child(
+                    Input::new(shell.apps_search.as_ref().unwrap())
+                        .flex_1()
+                        .min_w(px(160.))
+                        .max_w(px(320.)),
+                )
                 .child(
                     Button::new("refresh-apps")
                         .label("刷新列表")
@@ -233,6 +240,7 @@ fn app_tile(
         .child(
             div()
                 .v_flex()
+                .flex_1()
                 .min_w_0()
                 .child(
                     div()

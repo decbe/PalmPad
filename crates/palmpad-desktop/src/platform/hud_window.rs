@@ -181,22 +181,7 @@ impl HudWindow {
     /// keep its internal handle after the X window was force-destroyed, so
     /// also verify the raw window id exists on X11.
     pub fn is_alive(&self, cx: &mut App) -> bool {
-        let mut raw = None;
-        let handle_ok = self
-            .handle
-            .update(cx, |_, window, _| {
-                raw = super::window_ctl::raw_window_id(window);
-            })
-            .is_ok();
-        if !handle_ok {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(id) = raw {
-            return x11::window_exists(id);
-        }
-        let _ = raw;
-        true
+        super::window_ctl::window_alive(self.handle, cx)
     }
 
     /// Toggle the desktop HUD. Enabling maps the window without stealing
@@ -755,14 +740,7 @@ pub(crate) mod x11 {
 
     /// Whether the X11 window id still exists on the server.
     pub fn window_exists(window_id: u32) -> bool {
-        let Ok((conn, _screen)) = connect() else {
-            return true;
-        };
-        let exists = match conn.get_window_attributes(window_id) {
-            Ok(cookie) => cookie.reply().is_ok(),
-            Err(_) => true,
-        };
-        exists
+        super::super::window_ctl::x11_window_exists(window_id)
     }
 
     /// Whether the pointer is currently over the HUD card rectangle (root

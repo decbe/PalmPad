@@ -10,6 +10,7 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::StyledExt as _;
 
 use crate::ui::components::card_hint;
+use crate::ui::layout::{Layout, MAX_CONTENT};
 use crate::ui::theme::{palette, Palette};
 
 /// How long the "已复制 ✓" feedback stays before reverting.
@@ -559,14 +560,15 @@ impl ShellView {
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let p = palette(Theme::global(cx).mode);
-        let compact = window.viewport_size().width < px(820.);
+        let layout = Layout::from_viewport(f32::from(window.viewport_size().width));
+        let compact = layout.compact;
 
         let content = match self.tab {
-            Tab::Overview => crate::ui::views::overview::render(self, window, cx, &p),
-            Tab::Devices => crate::ui::views::devices::render(self, window, cx, &p),
-            Tab::Settings => crate::ui::views::settings::render(self, window, cx, &p),
-            Tab::Apps => crate::ui::views::apps::render(self, window, cx, &p),
-            Tab::Audit => crate::ui::views::audit::render(self, window, cx, &p),
+            Tab::Overview => crate::ui::views::overview::render(self, window, cx, &p, &layout),
+            Tab::Devices => crate::ui::views::devices::render(self, window, cx, &p, &layout),
+            Tab::Settings => crate::ui::views::settings::render(self, window, cx, &p, &layout),
+            Tab::Apps => crate::ui::views::apps::render(self, window, cx, &p, &layout),
+            Tab::Audit => crate::ui::views::audit::render(self, window, cx, &p, &layout),
         };
         let revoke_overlay = crate::ui::views::devices::revoke_overlay(self, cx, &p);
 
@@ -590,7 +592,7 @@ impl Render for ShellView {
                     .flex_1()
                     .min_w_0()
                     .v_flex()
-                    .child(self.render_topbar(&p, cx))
+                    .child(self.render_topbar(&p, cx, &layout))
                     .when(self.input_warning.is_some(), |col| {
                         col.child(self.render_banner(
                             self.input_warning.clone().unwrap_or_default(),
@@ -609,11 +611,21 @@ impl Render for ShellView {
                         div()
                             .id("page-scroll")
                             .flex_1()
+                            .min_w_0()
                             .overflow_y_scroll()
                             .px(px(28.))
                             .pt(px(18.))
                             .pb(px(28.))
-                            .child(content),
+                            .child(
+                                // Keep the page column from growing past a
+                                // comfortable reading width on ultrawide
+                                // monitors; narrow windows still fill it.
+                                div()
+                                    .w_full()
+                                    .max_w(px(MAX_CONTENT))
+                                    .mx_auto()
+                                    .child(content),
+                            ),
                     ),
             )
             .children(revoke_overlay)
@@ -798,6 +810,7 @@ impl ShellView {
             .flex()
             .flex_row()
             .items_center()
+            .flex_wrap()
             .gap_1()
             .px(px(12.))
             .py(px(8.))
@@ -828,19 +841,28 @@ impl ShellView {
         bar.into_any_element()
     }
 
-    fn render_topbar(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_topbar(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+        layout: &Layout,
+    ) -> gpui::AnyElement {
         let _ = cx;
         div()
             .flex()
             .flex_row()
             .items_end()
             .justify_between()
+            .flex_wrap()
+            .gap_3()
             .px(px(28.))
             .pt(px(16.))
             .pb(px(14.))
             .child(
                 div()
                     .v_flex()
+                    .flex_1()
+                    .min_w(px(if layout.narrow { 140. } else { 180. }))
                     .child(
                         div()
                             .text_size(px(22.))
@@ -859,6 +881,8 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .items_center()
+                    .flex_none()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
@@ -887,6 +911,7 @@ impl ShellView {
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|shell, _, _, cx| {
+                                    crate::app::save_console_now(cx);
                                     if let Err(error) = crate::restart::restart() {
                                         shell.error = Some(error);
                                         cx.notify();
@@ -933,7 +958,9 @@ impl ShellView {
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
                 .child(
                     div()
-                        .w(px(440.))
+                        .w_full()
+                        .max_w(px(440.))
+                        .mx(px(24.))
                         .v_flex()
                         .gap_4()
                         .items_center()

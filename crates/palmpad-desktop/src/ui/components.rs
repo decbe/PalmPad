@@ -46,6 +46,58 @@ pub fn pill(text: impl Into<String>, bg: gpui::Hsla, fg: gpui::Hsla) -> impl Int
         .child(text.into())
 }
 
+/// A compact segmented control: choices sit inside one rounded track, with
+/// the active option highlighted in the accent soft tint. Generic over the
+/// view so settings and device pages share one implementation.
+pub fn segmented<T: 'static>(
+    id: &'static str,
+    options: &[(&'static str, &'static str, bool)],
+    p: &Palette,
+    cx: &mut gpui::Context<T>,
+    on_pick: fn(&mut T, &'static str, &mut gpui::Context<T>),
+) -> gpui::AnyElement {
+    let mut group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(11.))
+        .bg(p.fill)
+        .border_1()
+        .border_color(p.line);
+    for (key, text, active) in options {
+        group = group.child(
+            div()
+                .id(gpui::ElementId::Name(format!("{id}-{key}").into()))
+                .cursor_pointer()
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .text_size(px(13.))
+                .when(*active, |option| {
+                    option
+                        .bg(p.accent_soft)
+                        .text_color(p.accent)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!*active, |option| {
+                    option.text_color(p.ink_2).hover(|s| s.bg(p.surface_3))
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener({
+                        let key = *key;
+                        move |view, _, _, cx| on_pick(view, key, cx)
+                    }),
+                )
+                .child(text.to_string()),
+        );
+    }
+    group.into_any_element()
+}
+
 /// One metric tile of the overview grid: big value + caption. Longer values
 /// step down in type size so a two-line wrap never breaks the 2×2 grid.
 pub fn stat_tile(value: impl Into<String>, caption: impl Into<String>, p: &Palette) -> gpui::Div {

@@ -245,6 +245,92 @@ pub const HISTORY_LIMIT_MIN: i64 = 20;
 pub const HISTORY_LIMIT_MAX: i64 = 1000;
 pub const HISTORY_LIMIT_DEFAULT: i64 = 200;
 
+/// A logical-pixel rectangle: the desktop console window's remembered
+/// position and size. Logical (not physical) so a scale change between runs
+/// does not halve or double the restored window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl WindowRect {
+    /// The smallest console window the five pages can render without clipping.
+    pub const MIN_WIDTH: f32 = 560.;
+    pub const MIN_HEIGHT: f32 = 480.;
+
+    /// Drop values a hand-edited file could make unusable; a rectangle that
+    /// cannot be repaired becomes `None` and the default position is used.
+    pub fn sanitized(self) -> Option<Self> {
+        if ![self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return None;
+        }
+        if self.width < Self::MIN_WIDTH || self.height < Self::MIN_HEIGHT {
+            return None;
+        }
+        Some(Self {
+            x: self.x.clamp(-32_768., 32_768.),
+            y: self.y.clamp(-32_768., 32_768.),
+            width: self.width.clamp(Self::MIN_WIDTH, 32_768.),
+            height: self.height.clamp(Self::MIN_HEIGHT, 32_768.),
+        })
+    }
+}
+
+/// Remembered geometry of the desktop console window, written when the user
+/// resizes/moves it and read again on the next launch or wake-up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConsoleWindowSettings {
+    /// `None` means "open at the default position and size".
+    pub bounds: Option<WindowRect>,
+    /// The window was maximized when it was last seen. `bounds` keeps the
+    /// restore size in that case.
+    pub maximized: bool,
+}
+
+impl ConsoleWindowSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.bounds = self.bounds.and_then(WindowRect::sanitized);
+        self
+    }
+}
+
+/// Device-record housekeeping shared by the server and the desktop console.
+pub const REVOKED_RETENTION_DEFAULT_DAYS: u64 = 7;
+/// The choices the desktop offers: 3 days, 7 days, or keep forever.
+pub const REVOKED_RETENTION_OPTIONS: [u64; 3] = [3, 7, 0];
+
+/// How long revoked device records stay visible before they are purged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSettings {
+    /// Days to keep an already-revoked device (`0` = keep forever).
+    pub revoked_retention_days: u64,
+}
+
+impl Default for DeviceSettings {
+    fn default() -> Self {
+        Self {
+            revoked_retention_days: REVOKED_RETENTION_DEFAULT_DAYS,
+        }
+    }
+}
+
+impl DeviceSettings {
+    pub fn sanitized(mut self) -> Self {
+        if !REVOKED_RETENTION_OPTIONS.contains(&self.revoked_retention_days) {
+            self.revoked_retention_days = REVOKED_RETENTION_DEFAULT_DAYS;
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -263,6 +349,10 @@ pub struct Settings {
     pub pointer: PointerSettings,
     /// Selected app ids (desktop-file ids). Display names live on the PC.
     pub apps: Vec<String>,
+    /// Desktop console window geometry.
+    pub console_window: ConsoleWindowSettings,
+    /// Device-record retention.
+    pub devices: DeviceSettings,
     /// Keys this build does not understand, kept so a rewrite is lossless.
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
@@ -284,6 +374,8 @@ impl Default for Settings {
             magnifier: MagnifierSettings::default(),
             pointer: PointerSettings::default(),
             apps: Vec::new(),
+            console_window: ConsoleWindowSettings::default(),
+            devices: DeviceSettings::default(),
             extra: Map::new(),
         }
     }
@@ -371,6 +463,8 @@ impl Settings {
         self.hud = self.hud.sanitized();
         self.pointer = self.pointer.sanitized();
         self.apps = crate::apps::sanitize_selected(&self.apps);
+        self.console_window = self.console_window.sanitized();
+        self.devices = self.devices.sanitized();
         self
     }
 }
@@ -447,6 +541,62 @@ mod tests {
         assert_eq!(settings.magnifier.size, MagnifierSize::Medium);
         assert!((settings.pointer.sensitivity - 1.6).abs() < f32::EPSILON);
         assert!(settings.pointer.gestures);
+    }
+
+    #[test]
+    fn console_window_settings_are_clamped_and_round_trip() {
+        let path = temp_path("console-window");
+        std::fs::write(
+            &path,
+            r#"{"console_window":{"bounds":{"x":120.5,"y":80,"width":1100,"height":760},"maximized":true}}"#,
+        )
+        .unwrap();
+        let settings = Settings::load(&path);
+        assert_eq!(
+            settings.console_window.bounds,
+            Some(WindowRect {
+                x: 120.5,
+                y: 80.,
+                width: 1100.,
+                height: 760.
+            })
+        );
+        assert!(settings.console_window.maximized);
+        settings.save(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).console_window,
+            settings.console_window
+        );
+
+        // Too small / non-finite rectangles fall back to the default position.
+        std::fs::write(
+            &path,
+            r#"{"console_window":{"bounds":{"x":0,"y":0,"width":120,"height":90}}}"#,
+        )
+        .unwrap();
+        assert_eq!(Settings::load(&path).console_window.bounds, None);
+        std::fs::write(
+            &path,
+            r#"{"console_window":{"bounds":{"x":0,"y":0,"width":980,"height":700}}}"#,
+        )
+        .unwrap();
+        assert!(Settings::load(&path).console_window.bounds.is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn device_retention_accepts_only_the_offered_choices() {
+        let path = temp_path("device-retention");
+        std::fs::write(&path, r#"{"devices":{"revoked_retention_days":3}}"#).unwrap();
+        assert_eq!(Settings::load(&path).devices.revoked_retention_days, 3);
+        std::fs::write(&path, r#"{"devices":{"revoked_retention_days":0}}"#).unwrap();
+        assert_eq!(Settings::load(&path).devices.revoked_retention_days, 0);
+        std::fs::write(&path, r#"{"devices":{"revoked_retention_days":30}}"#).unwrap();
+        assert_eq!(
+            Settings::load(&path).devices.revoked_retention_days,
+            REVOKED_RETENTION_DEFAULT_DAYS
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

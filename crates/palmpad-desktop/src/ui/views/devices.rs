@@ -9,7 +9,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, pill, stat_tile};
+use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
 use crate::ui::theme::Palette;
 
 /// The seven scopes a phone can hold, in display order (server contract).
@@ -32,6 +32,7 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<ShellView>,
     p: &Palette,
+    _layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
     // The search box entity is created lazily on first render (InputState
     // needs a Window; ShellView::new does not have one).
@@ -41,10 +42,20 @@ pub fn render(
     }
 
     let devices = sorted_devices(shell, cx);
+    let retention_days = {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        desktop.shell.settings().devices.revoked_retention_days
+    };
 
     let mut list = div().v_flex().gap(px(12.));
     for (summary, device) in &devices {
-        list = list.child(device_card(summary_online(summary), device, cx, p));
+        list = list.child(device_card(
+            summary_online(summary),
+            device,
+            retention_days,
+            cx,
+            p,
+        ));
     }
     if devices.is_empty() {
         list = list.child(
@@ -101,7 +112,36 @@ pub fn render(
                     "权限改动即时生效，无需手机重连；撤销会立刻断开会话",
                     p,
                 ))
-                .child(Input::new(shell.device_search.as_ref().unwrap()).max_w(px(320.)))
+                .child(
+                    Input::new(shell.device_search.as_ref().unwrap())
+                        .w_full()
+                        .max_w(px(320.)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child("已撤销记录保留"),
+                        )
+                        .child(segmented(
+                            "revoked-retention",
+                            &[
+                                ("3", "3 天", retention_days == 3),
+                                ("7", "7 天", retention_days == 7),
+                                ("0", "永久", retention_days == 0),
+                            ],
+                            p,
+                            cx,
+                            set_revoked_retention,
+                        )),
+                )
                 .child(list),
         )
         .into_any_element()
@@ -157,15 +197,20 @@ pub fn sort_devices_for_ui(
 fn device_card(
     online: bool,
     device: &palmpad_server::Device,
+    retention_days: u64,
     cx: &mut Context<ShellView>,
     p: &Palette,
 ) -> gpui::Div {
     let status = if device.revoked {
-        ("已撤销", p.danger_soft, p.danger)
+        (
+            revoked_status(device, retention_days),
+            p.danger_soft,
+            p.danger,
+        )
     } else if online {
-        ("在线", p.accent_soft, p.accent)
+        ("在线".to_string(), p.accent_soft, p.accent)
     } else {
-        ("离线", p.fill, p.muted)
+        ("离线".to_string(), p.fill, p.muted)
     };
     let controlling = {
         let desktop = cx.global::<crate::app::DesktopApp>();
@@ -187,6 +232,7 @@ fn device_card(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     // Avatar: first letter, orange for online.
@@ -205,10 +251,13 @@ fn device_card(
                 .child(
                     div()
                         .v_flex()
+                        .flex_1()
+                        .min_w(px(140.))
                         .child(
                             div()
                                 .text_size(px(14.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
+                                .overflow_hidden()
                                 .child(device.name.clone()),
                         )
                         .child(
@@ -216,6 +265,7 @@ fn device_card(
                                 .text_size(px(11.))
                                 .text_color(p.muted)
                                 .font_family("Noto Sans Mono")
+                                .overflow_hidden()
                                 .child(device.id.clone()),
                         ),
                 )
@@ -322,10 +372,7 @@ fn toggle_scope(shell: &mut ShellView, id: &str, scope: &str, cx: &mut Context<S
 }
 
 fn last_seen_text(last_seen: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(last_seen);
+    let now = unix_now();
     let delta = now.saturating_sub(last_seen);
     match delta {
         0..=59 => "刚刚".to_string(),
@@ -335,6 +382,73 @@ fn last_seen_text(last_seen: u64) -> String {
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn revoked_status(device: &palmpad_server::Device, retention_days: u64) -> String {
+    revoked_status_at(device, retention_days, unix_now())
+}
+
+/// "已撤销 · N 天后移除" for a revoked card. The timestamp is the moment the
+/// phone's record will be purged; a legacy row without `revoked_at` falls back
+/// to its last-seen time (the store backfills it on the next start anyway).
+fn revoked_status_at(device: &palmpad_server::Device, retention_days: u64, now: u64) -> String {
+    if retention_days == 0 {
+        return "已撤销 · 永久保留".to_string();
+    }
+    let revoked_at = device.revoked_at.unwrap_or(device.last_seen);
+    let expires_at = revoked_at.saturating_add(retention_days.saturating_mul(86_400));
+    let remaining = expires_at.saturating_sub(now);
+    if remaining == 0 {
+        return "已撤销 · 即将移除".to_string();
+    }
+    // Round up so the last partial day still reads as "1 天后移除".
+    let days_left = remaining.div_ceil(86_400);
+    format!("已撤销 · {days_left} 天后移除")
+}
+
+/// Persist the retention choice and sweep immediately so the list reflects it
+/// without waiting for the next restart or six-hour tick.
+fn set_revoked_retention(shell: &mut ShellView, key: &'static str, cx: &mut Context<ShellView>) {
+    let days = match key {
+        "3" => 3,
+        "0" => 0,
+        _ => 7,
+    };
+    let result = {
+        let desktop = cx.global_mut::<crate::app::DesktopApp>();
+        let mut settings = desktop.shell.settings();
+        settings.devices.revoked_retention_days = days;
+        match desktop.shell.store_settings(settings) {
+            Ok(_) => {
+                let removed =
+                    palmpad_server::purge_revoked(desktop.shell.app_state.devices.as_ref(), days);
+                Ok(removed)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    match result {
+        Ok(removed) => {
+            shell.error = None;
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    days,
+                    "purged revoked devices after retention change"
+                );
+            }
+            shell.saved_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+        }
+        Err(error) => shell.error = Some(error),
+    }
+    cx.notify();
+}
 /// Full-window revoke confirmation overlay.
 ///
 /// Must be rendered at the shell root (not inside the scrolling page): the
@@ -370,7 +484,9 @@ pub fn revoke_overlay(
             })
             .child(
                 div()
-                    .w(px(440.))
+                    .w_full()
+                    .max_w(px(440.))
+                    .mx(px(24.))
                     .v_flex()
                     .gap_3()
                     .rounded(px(22.))
@@ -427,8 +543,27 @@ fn _label_check() {
 
 #[cfg(test)]
 mod tests {
-    use super::{sort_devices_for_ui, summary_online};
+    use super::{revoked_status_at, sort_devices_for_ui, summary_online};
     use serde_json::json;
+
+    #[test]
+    fn revoked_cards_show_the_remaining_days() {
+        let mut device = palmpad_server::Device::new("Phone", vec![1u8; 32]);
+        device.revoked = true;
+        device.revoked_at = Some(1_000_000);
+        let now = 1_000_000 + 2 * 86_400;
+        assert_eq!(revoked_status_at(&device, 7, now), "已撤销 · 5 天后移除");
+        assert_eq!(revoked_status_at(&device, 0, now), "已撤销 · 永久保留");
+        assert_eq!(
+            revoked_status_at(&device, 7, 1_000_000 + 7 * 86_400),
+            "已撤销 · 即将移除"
+        );
+        // A partial final day still reads as one day.
+        assert_eq!(
+            revoked_status_at(&device, 7, 1_000_000 + 7 * 86_400 - 1),
+            "已撤销 · 1 天后移除"
+        );
+    }
 
     fn device(id: &str, online: bool, last_seen: u64) -> serde_json::Value {
         json!({

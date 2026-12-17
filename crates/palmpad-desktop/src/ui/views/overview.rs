@@ -17,6 +17,7 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<ShellView>,
     p: &Palette,
+    _layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
     // First visit rotates the token (the old UI did this on page load).
     if shell.pairing.is_none() {
@@ -154,7 +155,10 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
     }
 
     card(p)
-        .w(px(340.))
+        .w_full()
+        .max_w(px(380.))
+        .min_w(px(300.))
+        .flex_1()
         .v_flex()
         .gap(px(10.))
         .child(card_title("扫码配对", p))
@@ -315,7 +319,7 @@ fn overview_side(
 
     div()
         .flex_1()
-        .min_w(px(320.))
+        .min_w(px(280.))
         .v_flex()
         .gap(px(18.))
         .child(
@@ -439,6 +443,7 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap_2()
                 .child(card_title("屏幕共享", p))
                 .child(pill(

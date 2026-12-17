@@ -16,6 +16,10 @@ use crate::devices::{Device, DeviceStore};
 
 pub struct SqliteDeviceStore {
     conn: Mutex<Connection>,
+    /// The `revoked_at` column exists (it does after `open` migrated the
+    /// schema). A read-only handle on a legacy database may not have it, in
+    /// which case queries select a literal NULL instead of failing.
+    has_revoked_at: bool,
 }
 
 impl SqliteDeviceStore {
@@ -36,8 +40,10 @@ impl SqliteDeviceStore {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        let has_revoked_at = column_exists(&conn, "devices", "revoked_at")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            has_revoked_at,
         })
     }
 
@@ -52,13 +58,26 @@ impl SqliteDeviceStore {
                 scopes      TEXT NOT NULL,
                 revoked     INTEGER NOT NULL DEFAULT 0,
                 created_at  INTEGER NOT NULL,
-                last_seen   INTEGER NOT NULL
+                last_seen   INTEGER NOT NULL,
+                revoked_at  INTEGER
             );",
         )?;
+        ensure_revoked_at(&conn)?;
         migrate_legacy_scopes(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            has_revoked_at: true,
         })
+    }
+
+    fn columns(&self) -> &'static str {
+        if self.has_revoked_at {
+            "id, name, public_key, scopes, revoked, created_at, last_seen, revoked_at"
+        } else {
+            // Legacy read-only database: present the same column count so the
+            // row mapper's indices stay stable.
+            "id, name, public_key, scopes, revoked, created_at, last_seen, NULL"
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
@@ -75,29 +94,21 @@ impl SqliteDeviceStore {
 
 impl DeviceStore for SqliteDeviceStore {
     fn find_by_public_key(&self, public_key: &[u8]) -> Option<Device> {
+        let sql = format!(
+            "SELECT {} FROM devices WHERE public_key = ?1",
+            self.columns()
+        );
         self.with(|conn| {
-            conn.query_row(
-                "SELECT id, name, public_key, scopes, revoked, created_at, last_seen
-                 FROM devices WHERE public_key = ?1",
-                params![public_key],
-                row_to_device,
-            )
-            .optional()
+            conn.query_row(&sql, params![public_key], row_to_device)
+                .optional()
         })
         .flatten()
     }
 
     fn find_by_id(&self, id: &str) -> Option<Device> {
-        self.with(|conn| {
-            conn.query_row(
-                "SELECT id, name, public_key, scopes, revoked, created_at, last_seen
-                 FROM devices WHERE id = ?1",
-                params![id],
-                row_to_device,
-            )
-            .optional()
-        })
-        .flatten()
+        let sql = format!("SELECT {} FROM devices WHERE id = ?1", self.columns());
+        self.with(|conn| conn.query_row(&sql, params![id], row_to_device).optional())
+            .flatten()
     }
 
     fn insert(&self, device: Device) {
@@ -109,8 +120,9 @@ impl DeviceStore for SqliteDeviceStore {
                 params![device.public_key, device.id],
             )?;
             tx.execute(
-                "INSERT INTO devices (id, name, public_key, scopes, revoked, created_at, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO devices
+                    (id, name, public_key, scopes, revoked, created_at, last_seen, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     device.id,
                     device.name,
@@ -119,6 +131,7 @@ impl DeviceStore for SqliteDeviceStore {
                     i64::from(device.revoked),
                     device.created_at as i64,
                     device.last_seen as i64,
+                    device.revoked_at.map(|value| value as i64),
                 ],
             )?;
             tx.commit()
@@ -137,11 +150,29 @@ impl DeviceStore for SqliteDeviceStore {
     }
 
     fn revoke(&self, id: &str) -> bool {
+        let now = unix_seconds() as i64;
         self.with(|conn| {
-            conn.execute("UPDATE devices SET revoked = 1 WHERE id = ?1", params![id])
-                .map(|changed| changed > 0)
+            conn.execute(
+                "UPDATE devices SET revoked = 1,
+                    revoked_at = COALESCE(revoked_at, ?2)
+                 WHERE id = ?1",
+                params![id, now],
+            )
+            .map(|changed| changed > 0)
         })
         .unwrap_or(false)
+    }
+
+    fn purge_revoked(&self, cutoff: u64) -> usize {
+        self.with(|conn| {
+            conn.execute(
+                "DELETE FROM devices
+                 WHERE revoked = 1
+                   AND COALESCE(revoked_at, last_seen) < ?1",
+                params![cutoff as i64],
+            )
+        })
+        .unwrap_or(0)
     }
 
     fn update_scopes(&self, id: &str, scopes: &[String]) -> Option<Device> {
@@ -157,11 +188,12 @@ impl DeviceStore for SqliteDeviceStore {
     }
 
     fn all(&self) -> Vec<Device> {
+        let sql = format!(
+            "SELECT {} FROM devices ORDER BY created_at ASC",
+            self.columns()
+        );
         self.with(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT id, name, public_key, scopes, revoked, created_at, last_seen
-                 FROM devices ORDER BY created_at ASC",
-            )?;
+            let mut statement = conn.prepare(&sql)?;
             let rows = statement.query_map([], row_to_device)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -179,7 +211,42 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         revoked: row.get::<_, i64>(4)? != 0,
         created_at: row.get::<_, i64>(5)? as u64,
         last_seen: row.get::<_, i64>(6)? as u64,
+        revoked_at: row.get::<_, Option<i64>>(7)?.map(|value| value as u64),
     })
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Add `revoked_at` to a database written by an older build and give already
+/// revoked rows a starting time, so the first purge cannot delete records that
+/// were revoked years ago only because their column was NULL.
+fn ensure_revoked_at(conn: &Connection) -> rusqlite::Result<()> {
+    if !column_exists(conn, "devices", "revoked_at")? {
+        conn.execute("ALTER TABLE devices ADD COLUMN revoked_at INTEGER", [])?;
+        tracing::info!("migrated devices: added revoked_at");
+    }
+    let now = unix_seconds() as i64;
+    let backfilled = conn.execute(
+        "UPDATE devices SET revoked_at = ?1 WHERE revoked = 1 AND revoked_at IS NULL",
+        params![now],
+    )?;
+    if backfilled > 0 {
+        tracing::info!(
+            devices = backfilled,
+            "migrated devices: backfilled revoked_at for revoked records"
+        );
+    }
+    Ok(())
 }
 
 /// One-time migration for devices saved by a desktop build whose scope page
@@ -305,6 +372,91 @@ mod tests {
         assert_eq!(device.scopes, vec!["text", "files"]);
         assert!(store.update_scopes("nope", &[]).is_none());
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn revoke_records_the_time_and_purge_removes_only_expired_rows() {
+        let store = SqliteDeviceStore::open_in_memory().unwrap();
+        let active = Device::new("active", vec![11u8; 32]);
+        let active_id = active.id.clone();
+        let revoked = Device::new("revoked", vec![12u8; 32]);
+        let revoked_id = revoked.id.clone();
+        store.insert(active);
+        store.insert(revoked);
+        assert!(store.revoke(&revoked_id));
+        let revoked_at = store.find_by_id(&revoked_id).unwrap().revoked_at.unwrap();
+        assert!(revoked_at > 0);
+
+        assert_eq!(store.purge_revoked(revoked_at), 0, "not expired yet");
+        assert_eq!(store.purge_revoked(revoked_at + 1), 1);
+        assert!(store.find_by_id(&revoked_id).is_none());
+        assert!(store.find_by_id(&active_id).is_some(), "active survives");
+    }
+
+    #[test]
+    fn reopening_adds_revoked_at_and_backfills_existing_revocations() {
+        let path = temp_db();
+        {
+            // Schema written by a build that predates revoked_at.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE devices (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    public_key BLOB NOT NULL UNIQUE,
+                    scopes TEXT NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO devices (id, name, public_key, scopes, revoked, created_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, 1, 10, 20)",
+                params!["legacy", "Phone", vec![42u8; 32], "[\"text\"]"],
+            )
+            .unwrap();
+        }
+        let store = SqliteDeviceStore::open(&path).unwrap();
+        let device = store.find_by_id("legacy").unwrap();
+        assert!(device.revoked);
+        assert!(
+            device.revoked_at.is_some_and(|value| value > 0),
+            "legacy revoked row must get a purge baseline"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_only_legacy_database_still_lists_devices() {
+        let path = temp_db();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE devices (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    public_key BLOB NOT NULL UNIQUE,
+                    scopes TEXT NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO devices (id, name, public_key, scopes, revoked, created_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, 0, 10, 20)",
+                params!["legacy", "Phone", vec![43u8; 32], "[\"text\"]"],
+            )
+            .unwrap();
+        }
+        let store = SqliteDeviceStore::open_read_only(&path).unwrap();
+        let devices = store.all();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].revoked_at, None);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -29,14 +29,24 @@
     aria-hidden="true"
   >
     {#each shown as entry (entry.id)}
-      <div class="history-row">
-        <span class="history-avatar">{displayApp(entry.app).slice(0, 1)}</span>
-        <span class="history-main">
-          <span class="history-app">
-            {displayApp(entry.app)}{#if entry.status === "failed"} · 未送达{/if}
+      {@const label = displayApp(entry.app)}
+      <div class="history-row" class:plain={!label}>
+        {#if label}
+          <span class="history-avatar">{label.slice(0, 1)}</span>
+          <span class="history-main">
+            <span class="history-app">
+              {label}{#if entry.status === "failed"} · 未送达{/if}
+            </span>
+            <span class="history-text">{entry.text}</span>
           </span>
-          <span class="history-text">{entry.text}</span>
-        </span>
+        {:else}
+          <span class="history-dot" aria-hidden="true"></span>
+          <span class="history-main">
+            <span class="history-text">
+              {entry.text}{#if entry.status === "failed"}<span class="history-fail"> · 未送达</span>{/if}
+            </span>
+          </span>
+        {/if}
         <span class="history-time">{relativeTime(entry.at, now)}</span>
       </div>
     {/each}

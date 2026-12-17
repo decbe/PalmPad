@@ -43,7 +43,9 @@ use tower_http::services::ServeDir;
 pub use apps::AppRegistry;
 pub use audit::AuditLog;
 pub use commands::{CommandPipeline, CommandRunner, CommandTextSink};
-pub use devices::{Device, DeviceStore, MemoryDeviceStore, ALLOWED_SCOPES};
+pub use devices::{
+    purge_revoked, revoked_cutoff, Device, DeviceStore, MemoryDeviceStore, ALLOWED_SCOPES,
+};
 pub use diagnostics::DiagnosticReport;
 pub use history::{HistoryStore, MemoryHistoryStore, NewEntry, SqliteHistoryStore};
 pub use media::ws_media;
@@ -51,8 +53,9 @@ pub use migrate::{read_legacy, write_imported, Fate, ImportNote, Imported};
 pub use pairing::{AutoApprover, PairingApprover, PairingInfo};
 pub use palmpad_crypto::Identity;
 pub use settings::{
-    HudMode, HudPosition, HudSettings, InputHudSettings, InsertMode, MagnifierSettings,
-    MagnifierSize, QuickAction, SendMode, Settings,
+    ConsoleWindowSettings, DeviceSettings, HudMode, HudPosition, HudSettings, InputHudSettings,
+    InsertMode, MagnifierSettings, MagnifierSize, QuickAction, SendMode, Settings, WindowRect,
+    REVOKED_RETENTION_DEFAULT_DAYS, REVOKED_RETENTION_OPTIONS,
 };
 pub use share::ShareFolder;
 pub use state::AppState;
@@ -159,6 +162,7 @@ pub fn device_summary(state: &AppState, device: &Device) -> Value {
         "name": device.name,
         "scopes": device.scopes,
         "revoked": device.revoked,
+        "revoked_at": device.revoked_at,
         "created_at": device.created_at,
         "last_seen": device.last_seen,
         "online": state.is_online(&device.id),

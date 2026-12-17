@@ -344,6 +344,9 @@ pub fn start_server(
         "input backend"
     );
     let settings = Settings::load_or_create(&data_dir.join("settings.json"));
+    // Expired revoked records disappear on the first start after the window
+    // passed, even if the console is never opened.
+    palmpad_server::purge_revoked(devices.as_ref(), settings.devices.revoked_retention_days);
     let backend_text = Arc::new(BackendTextSink::with_mode(
         input.clone(),
         match settings.insert_mode {

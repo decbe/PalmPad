@@ -10,6 +10,8 @@
     lensPlacement,
     lensSize,
     lensSourceRect,
+    resizeMagnifierScale,
+    sanitizeMagnifierScale,
     toSourcePoint,
     type MagnifierSize,
     type Point,
@@ -31,11 +33,14 @@
     phase: RtcPhase;
     detail: string;
     magnifierSize: MagnifierSize;
+    /** Per-device multiplier on top of the PC preset (0.6–1.8). */
+    magnifierScale: number;
     cursor: VideoCursor | null;
     cursorAvailable: boolean;
     mode: "off" | "finger" | "pointer";
     finger: FingerPoint;
     onFrameBottom: (bottom: number) => void;
+    onMagnifierScale: (scale: number) => void;
   }
 
   let {
@@ -43,11 +48,13 @@
     phase,
     detail,
     magnifierSize,
+    magnifierScale,
     cursor,
     cursorAvailable,
     mode,
     finger,
     onFrameBottom,
+    onMagnifierScale,
   }: Props = $props();
 
   type LoupeMode = "finger" | "pointer";
@@ -58,6 +65,9 @@
   }
 
   const LOUPE_HOLD_MS = 140;
+  // Keep the loupe on screen briefly after a resize so the user sees the
+  // result even though the resizing finger was not the one holding the pad.
+  const RESIZE_HOLD_MS = 900;
   // The video is fitted with `object-fit: contain` and never transformed, so
   // the viewport-to-source mapping uses the identity transform.
   const IDENTITY_VIEW: ViewTransform = { scale: 1, tx: 0, ty: 0 };
@@ -65,13 +75,14 @@
   let videoEl = $state<HTMLVideoElement | undefined>(undefined);
   let frameEl = $state<HTMLElement | undefined>(undefined);
   let canvasEl = $state<HTMLCanvasElement | undefined>(undefined);
+  let loupeShellEl = $state<HTMLElement | undefined>(undefined);
 
   let aspect = $state(16 / 9);
 
   let frameRect = { left: 0, top: 0, width: 0, height: 0 };
   let contentRect: Rect = { x: 0, y: 0, width: 0, height: 0 };
   let loupeSize: Size = { width: 0, height: 0 };
-  let loupeVisible = false;
+  let loupeVisible = $state(false);
   let loupePoint: Point | null = null;
   let loupeMode: LoupeMode | null = null;
   let drawRaf = 0;
@@ -80,7 +91,17 @@
   let loopRunning = false;
   let lastFallbackDraw = 0;
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let releaseTimer: ReturnType<typeof setTimeout> | null = null;
   let lastReportedBottom = -1;
+
+  // Device-local magnification multiplier, edited by the corner grip. It is
+  // seeded from prefs and written back only when the drag ends.
+  let currentScale = $state(1);
+  let resizing = $state(false);
+  let resizeStartScale = 1;
+  let resizeStartX = 0;
+  let resizeStartY = 0;
+  let resizeStartSize: Size = { width: 0, height: 0 };
 
   function videoSize(): Size {
     const video = videoEl;
@@ -96,16 +117,26 @@
     holdTimer = null;
   }
 
+  function clearReleaseTimer(): void {
+    if (!releaseTimer) return;
+    clearTimeout(releaseTimer);
+    releaseTimer = null;
+  }
+
   function prepareLoupe(viewport: Size): void {
-    const size = lensSize(viewport, magnifierSize, 1);
+    const size = lensSize(viewport, magnifierSize, currentScale);
     loupeSize = size;
-    const canvas = canvasEl;
-    if (!canvas) return;
+    const shell = loupeShellEl;
+    if (!shell) return;
     if (size.width <= 0 || size.height <= 0) {
-      canvas.style.display = "none";
+      shell.style.display = "none";
       return;
     }
-    canvas.style.display = "block";
+    shell.style.display = "block";
+    shell.style.width = `${size.width}px`;
+    shell.style.height = `${size.height}px`;
+    const canvas = canvasEl;
+    if (!canvas) return;
     const dpr = Math.min(3, window.devicePixelRatio || 1);
     const backingWidth = Math.max(1, Math.round(size.width * dpr));
     const backingHeight = Math.max(1, Math.round(size.height * dpr));
@@ -113,8 +144,8 @@
       canvas.width = backingWidth;
       canvas.height = backingHeight;
     }
-    canvas.style.width = `${size.width}px`;
-    canvas.style.height = `${size.height}px`;
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
   }
 
   function measure(): void {
@@ -140,10 +171,12 @@
   }
 
   function hideLoupe(): void {
+    if (resizing) return;
+    clearReleaseTimer();
     loupeVisible = false;
     loupePoint = null;
     loupeMode = null;
-    if (canvasEl) canvasEl.style.opacity = "0";
+    if (loupeShellEl) loupeShellEl.style.opacity = "0";
     stopLoupeLoop();
     if (drawRaf) {
       cancelAnimationFrame(drawRaf);
@@ -161,14 +194,15 @@
     }
     loupePoint = point;
     loupeMode = source;
+    clearReleaseTimer();
     updateLoupePosition();
   }
 
   function updateLoupePosition(): void {
-    const canvas = canvasEl;
+    const shell = loupeShellEl;
     const point = loupePoint;
     if (
-      !canvas ||
+      !shell ||
       !point ||
       !loupeMode ||
       loupeSize.width <= 0 ||
@@ -188,13 +222,73 @@
         : lensPlacement(point, loupeSize, viewport);
     const left = center.x - loupeSize.width / 2;
     const top = center.y - loupeSize.height / 2;
-    canvas.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+    shell.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
     if (!loupeVisible) {
       loupeVisible = true;
-      canvas.style.opacity = "1";
+      shell.style.opacity = "1";
       startLoupeLoop();
     }
     requestDraw();
+  }
+
+  function gripDown(event: PointerEvent): void {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (!loupeVisible) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = event.currentTarget as HTMLElement | null;
+    target?.setPointerCapture?.(event.pointerId);
+    clearHoldTimer();
+    clearReleaseTimer();
+    resizeStartScale = currentScale;
+    resizeStartX = event.clientX;
+    resizeStartY = event.clientY;
+    resizeStartSize = { width: loupeSize.width, height: loupeSize.height };
+    resizing = true;
+  }
+
+  function gripMove(event: PointerEvent): void {
+    if (!resizing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = resizeMagnifierScale(
+      resizeStartScale,
+      event.clientX - resizeStartX,
+      event.clientY - resizeStartY,
+      resizeStartSize,
+    );
+    if (Math.abs(next - currentScale) < 0.001) return;
+    currentScale = next;
+    prepareLoupe({ width: frameRect.width, height: frameRect.height });
+    updateLoupePosition();
+  }
+
+  function gripUp(event: PointerEvent): void {
+    if (!resizing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = event.currentTarget as HTMLElement | null;
+    target?.releasePointerCapture?.(event.pointerId);
+    resizing = false;
+    onMagnifierScale(currentScale);
+    // The resizing finger is not the finger holding the pad; keep the lens
+    // visible briefly so the new size can be judged before it disappears.
+    clearReleaseTimer();
+    releaseTimer = setTimeout(() => {
+      releaseTimer = null;
+      hideLoupe();
+    }, RESIZE_HOLD_MS);
+  }
+
+  function resetMagnifier(event: MouseEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    clearHoldTimer();
+    clearReleaseTimer();
+    currentScale = 1;
+    prepareLoupe({ width: frameRect.width, height: frameRect.height });
+    if (loupeVisible) updateLoupePosition();
+    onMagnifierScale(1);
   }
 
   function requestDraw(): void {
@@ -316,6 +410,7 @@
   }
 
   function syncFingerLoupe(): void {
+    if (resizing) return;
     if (!finger.show || finger.two || mode !== "finger" || phase !== "playing") {
       clearHoldTimer();
       if (loupeMode === "finger") hideLoupe();
@@ -337,6 +432,7 @@
   }
 
   function updatePointerLoupe(): void {
+    if (resizing) return;
     if (
       mode !== "pointer" ||
       phase !== "playing" ||
@@ -407,7 +503,7 @@
     untrack(() => {
       if (!active) {
         clearHoldTimer();
-        if (loupeMode === "finger") hideLoupe();
+        if (!resizing && loupeMode === "finger") hideLoupe();
         return;
       }
       syncFingerLoupe();
@@ -421,11 +517,11 @@
     const currentPhase = phase;
     untrack(() => {
       if (currentMode !== "pointer") {
-        if (loupeMode === "pointer") hideLoupe();
+        if (!resizing && loupeMode === "pointer") hideLoupe();
         return;
       }
       if (!available || !point || !point.visible || currentPhase !== "playing") {
-        if (loupeMode === "pointer") hideLoupe();
+        if (!resizing && loupeMode === "pointer") hideLoupe();
         return;
       }
       updatePointerLoupe();
@@ -435,6 +531,18 @@
   $effect(() => {
     const size = magnifierSize;
     if (size) untrack(() => measure());
+  });
+
+  // Follow prefs changes made elsewhere (or restored from storage) without
+  // fighting an in-progress drag.
+  $effect(() => {
+    const incoming = sanitizeMagnifierScale(magnifierScale);
+    untrack(() => {
+      if (resizing || Math.abs(incoming - currentScale) < 0.001) return;
+      currentScale = incoming;
+      prepareLoupe({ width: frameRect.width, height: frameRect.height });
+      if (loupeVisible) updateLoupePosition();
+    });
   });
 
   $effect(() => {
@@ -449,7 +557,7 @@
   // The frame and canvas can bind in a later flush; apply the current layout
   // once both are present.
   $effect(() => {
-    if (frameEl && canvasEl) untrack(() => measure());
+    if (frameEl && canvasEl && loupeShellEl) untrack(() => measure());
   });
 
   onMount(() => {
@@ -461,6 +569,7 @@
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       clearHoldTimer();
+      clearReleaseTimer();
       hideLoupe();
     };
   });
@@ -478,7 +587,25 @@
         onresize={() => void updateVideoAspect()}
       ></video>
     </div>
-    <canvas class="video-loupe" bind:this={canvasEl} aria-hidden="true"></canvas>
+    <div class="video-loupe-shell" bind:this={loupeShellEl} aria-hidden="true">
+      <canvas class="video-loupe" bind:this={canvasEl}></canvas>
+      {#if loupeVisible}
+        <button
+          type="button"
+          class="video-loupe-grip"
+          class:resizing
+          aria-label="拖动调整放大镜大小，双击恢复默认"
+          title="拖动调整大小 · 双击恢复默认"
+          onpointerdown={gripDown}
+          onpointermove={gripMove}
+          onpointerup={gripUp}
+          onpointercancel={gripUp}
+          ondblclick={resetMagnifier}
+        >
+          <span></span>
+        </button>
+      {/if}
+    </div>
     {#if phase !== "playing"}
       <div class="video-status" role="status">
         {phase === "failed" ? (detail || "屏幕连接失败") : "正在连接屏幕…"}

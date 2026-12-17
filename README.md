@@ -128,7 +128,9 @@ What is implemented:
   controls, close recovery and
   focus-guarded commit, screen-sharing control/status card, tray integration,
   single-instance wake-up and close-to-hide. `scripts/build-bundle.sh` produces the Linux deb and
-  AppImage with the PWA bundled; `scripts/verify-bundle.sh` checks them
+  AppImage with the PWA bundled; `scripts/verify-bundle.sh` checks them;
+  `scripts/install-desktop.sh` installs the deb without the apt `_apt` sandbox
+  warning and `scripts/run-desktop.sh` starts a dev checkout without root
   (`docs/packaging.md`).
 - `apps/desktop`: legacy Tauri v2 shell kept until the GPUI shell passes full
   field acceptance with a real phone; its `npm run bundle` / `npm run verify`
@@ -237,6 +239,11 @@ cargo run -p palmpad-discovery --example discover
 # Linux installers (deb + AppImage) and their payload checks
 scripts/build-bundle.sh
 scripts/verify-bundle.sh
+
+# Install the local deb (copies it to /tmp first, avoiding the _apt warning)
+scripts/install-desktop.sh --run
+# Or start the GUI from this checkout without root
+scripts/run-desktop.sh
 ```
 
 The workspace test suite passes today (a few live audio tests are ignored

@@ -18,6 +18,7 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<ShellView>,
     p: &Palette,
+    _layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
     div()
         .v_flex()
@@ -123,7 +124,7 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
         );
     }
 
-    let mut list = div().v_flex().gap(px(8.)).max_h(px(320.)).overflow_hidden();
+    let mut list = div().v_flex().gap(px(8.)).min_w_0();
     for entry in entries.iter().take(20) {
         list = list.child(
             div()
@@ -137,6 +138,7 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap_2()
                         .text_size(px(11.))
                         .text_color(p.muted)
@@ -188,6 +190,7 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
                 .flex()
                 .flex_row()
                 .gap_2()
+                .flex_wrap()
                 .child(
                     Button::new("clear-history")
                         .label("清空全部…")
@@ -262,6 +265,7 @@ fn audit_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
                 .flex()
                 .flex_row()
                 .gap_2()
+                .flex_wrap()
                 .child(
                     Button::new("export-audit")
                         .label("导出 JSONL")
@@ -340,7 +344,9 @@ fn clear_history_modal(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyEle
         .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
         .child(
             div()
-                .w(px(440.))
+                .w_full()
+                .max_w(px(440.))
+                .mx(px(24.))
                 .v_flex()
                 .gap_3()
                 .rounded(px(22.))
@@ -406,13 +412,14 @@ fn row(label: &str, value: &str, p: &Palette) -> gpui::Div {
         .text_size(px(12.))
         .child(
             div()
-                .w(px(88.))
                 .flex_none()
                 .text_color(p.muted)
                 .child(label.to_string()),
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_color(p.ink_2)
                 .font_family("Noto Sans Mono")
                 .child(value.to_string()),

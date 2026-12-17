@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   displayApp,
   fullTime,
+  historyLabel,
   mergeEntries,
   parseHistoryList,
   relativeTime,
@@ -25,9 +26,27 @@ describe("history app names", () => {
     expect(displayApp("com.apple.Safari")).toBe("Safari");
   });
 
-  it("falls back to a visible label for unknown apps", () => {
-    expect(displayApp("")).toBe("未知应用");
-    expect(displayApp("   ")).toBe("未知应用");
+  it("leaves an unidentified app empty instead of inventing a label", () => {
+    expect(displayApp("")).toBe("");
+    expect(displayApp("   ")).toBe("");
+    expect(
+      historyLabel({
+        id: 1,
+        app: "",
+        text: "hello",
+        status: "inserted",
+        at: 1,
+      }),
+    ).toBe("");
+    expect(
+      historyLabel({
+        id: 2,
+        app: "chrome.exe",
+        text: "hello",
+        status: "inserted",
+        at: 1,
+      }),
+    ).toBe("Chrome");
   });
 });
 

@@ -92,6 +92,47 @@ mod linux {
     struct Target {
         desktop_id: String,
         exec: Option<(String, Vec<String>)>,
+        /// Values an X11 window may advertise: StartupWMClass, desktop id,
+        /// id's last segment and the Exec program basename.
+        match_keys: Vec<String>,
+    }
+
+    impl Target {
+        fn keys(&self) -> &[String] {
+            &self.match_keys
+        }
+    }
+
+    /// Everything that could identify this desktop entry's window. The phone
+    /// sends the id back; the window manager knows the app by WM_CLASS, PID or
+    /// executable, so all of those spellings are candidates.
+    fn match_keys(
+        desktop_id: &str,
+        startup_wm_class: Option<&str>,
+        exec: Option<&(String, Vec<String>)>,
+    ) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut push = |value: Option<&str>| {
+            let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+                return;
+            };
+            if !keys.iter().any(|seen| seen.eq_ignore_ascii_case(value)) {
+                keys.push(value.to_owned());
+            }
+        };
+        push(startup_wm_class);
+        push(Some(desktop_id));
+        if let Some((_, last)) = desktop_id.rsplit_once('.') {
+            push(Some(last));
+        }
+        if let Some((program, _)) = exec {
+            let basename = Path::new(program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(program.as_str());
+            push(Some(basename));
+        }
+        keys
     }
 
     pub struct LinuxApps {
@@ -137,11 +178,17 @@ mod linux {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
+                    let keys = match_keys(
+                        &id,
+                        desktop.startup_wm_class.as_deref(),
+                        desktop.exec.as_ref(),
+                    );
                     targets.insert(
                         id.clone(),
                         Target {
                             desktop_id: id.clone(),
                             exec: desktop.exec,
+                            match_keys: keys,
                         },
                     );
                     entries.push(AppEntry {
@@ -179,6 +226,16 @@ mod linux {
             }
             let target = target.ok_or_else(|| AppError::NotFound(id.to_owned()))?;
 
+            // Prefer the window that already exists: `gtk-launch` alone starts
+            // a second instance or does nothing for Electron apps, and never
+            // guarantees the old window reaches the front.
+            if let Some(window) = crate::linux::window::find_window(target.keys()) {
+                if let Err(error) = crate::linux::window::raise_window(window) {
+                    tracing::warn!(%error, id, "cannot raise the existing app window");
+                }
+                return Ok(());
+            }
+
             // gtk-launch resolves the desktop id through the same XDG search
             // path and lets GApplication raise an existing window; the parsed
             // Exec is the fallback for hosts without gtk-launch.
@@ -189,12 +246,24 @@ mod linux {
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(_) => Ok(()),
+                Ok(_) => {}
                 Err(_) => match target.exec {
-                    Some((program, args)) => spawn(&program, &args),
-                    None => Err(AppError::NotFound(id.to_owned())),
+                    Some((program, args)) => spawn(&program, &args)?,
+                    None => return Err(AppError::NotFound(id.to_owned())),
                 },
             }
+
+            // The window usually appears after the launcher returns (WeChat
+            // takes a second or two). Poll briefly and raise it once it maps.
+            if crate::linux::window::available() {
+                crate::linux::window::raise_after_launch(target.match_keys.clone());
+            } else {
+                tracing::info!(
+                    id,
+                    "no DISPLAY; cannot raise an existing window, launch-only"
+                );
+            }
+            Ok(())
         }
     }
 
@@ -482,6 +551,7 @@ mod linux {
         name: String,
         exec: Option<(String, Vec<String>)>,
         icon: Option<String>,
+        startup_wm_class: Option<String>,
     }
 
     fn parse_desktop_file(path: &Path) -> Option<DesktopFile> {
@@ -492,6 +562,7 @@ mod linux {
         let mut name = None;
         let mut exec = None;
         let mut icon = None;
+        let mut startup_wm_class = None;
         let mut kind = None;
         let mut hidden = false;
         let mut no_display = false;
@@ -519,6 +590,9 @@ mod linux {
                 "Type" => kind = Some(value.trim().to_owned()),
                 "Exec" => exec = parse_exec(value),
                 "Icon" => icon = Some(value.trim().to_owned()).filter(|icon| !icon.is_empty()),
+                "StartupWMClass" => {
+                    startup_wm_class = Some(value.trim().to_owned()).filter(|name| !name.is_empty())
+                }
                 "Hidden" => hidden = value.trim() == "true",
                 "NoDisplay" => no_display = value.trim() == "true",
                 "Terminal" => terminal = value.trim() == "true",
@@ -529,7 +603,12 @@ mod linux {
             return None;
         }
         let name = name.filter(|name| !name.is_empty())?;
-        Some(DesktopFile { name, exec, icon })
+        Some(DesktopFile {
+            name,
+            exec,
+            icon,
+            startup_wm_class,
+        })
     }
 
     /// Split an `Exec=` command line and drop field codes (`%f`, `%U`, …).
@@ -706,6 +785,75 @@ mod linux {
                 targets: Mutex::new(HashMap::new()),
             };
             assert!(apps.activate("nothing-here").is_err());
+        }
+
+        #[test]
+        fn match_keys_cover_class_desktop_id_and_executable() {
+            let exec = (
+                "/usr/bin/nautilus".to_string(),
+                vec!["--new-window".to_string()],
+            );
+            let keys = match_keys("org.gnome.Nautilus", Some("Nautilus"), Some(&exec));
+            assert!(keys.contains(&"Nautilus".to_string()));
+            assert!(keys.contains(&"org.gnome.Nautilus".to_string()));
+            // The exec basename duplicates the class case-insensitively and is
+            // de-duplicated; matching itself is case-insensitive.
+            assert_eq!(
+                keys.iter()
+                    .filter(|key| key.eq_ignore_ascii_case("nautilus"))
+                    .count(),
+                1
+            );
+        }
+
+        #[test]
+        fn scanning_keeps_startup_wm_class_for_activation() {
+            let dir = temp_dir("startup-class");
+            write_desktop(
+                &dir,
+                "Tool.desktop",
+                "[Desktop Entry]\nType=Application\nName=Tool\nExec=/opt/Tool/tool %U\nStartupWMClass=ToolWindow\n",
+            );
+            let apps = LinuxApps {
+                targets: Mutex::new(HashMap::new()),
+            };
+            let found = apps.scan(std::slice::from_ref(&dir));
+            assert_eq!(found.len(), 1);
+            let targets = apps.targets.lock().unwrap();
+            let target = targets.get("Tool").unwrap();
+            assert!(target.match_keys.contains(&"ToolWindow".to_string()));
+            assert_eq!(
+                target
+                    .match_keys
+                    .iter()
+                    .filter(|key| key.eq_ignore_ascii_case("tool"))
+                    .count(),
+                1
+            );
+            drop(targets);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn blank_startup_wm_class_is_ignored() {
+            let dir = temp_dir("blank-startup-class");
+            write_desktop(
+                &dir,
+                "Tool.desktop",
+                "[Desktop Entry]\nType=Application\nName=Tool\nExec=tool\nStartupWMClass=  \n",
+            );
+            let apps = LinuxApps {
+                targets: Mutex::new(HashMap::new()),
+            };
+            let found = apps.scan(std::slice::from_ref(&dir));
+            assert_eq!(found.len(), 1);
+            let targets = apps.targets.lock().unwrap();
+            assert!(!targets["Tool"]
+                .match_keys
+                .iter()
+                .any(|key| key.trim().is_empty()));
+            drop(targets);
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         #[test]

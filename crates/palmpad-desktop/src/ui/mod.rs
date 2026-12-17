@@ -2,5 +2,6 @@
 
 pub mod assets;
 pub mod components;
+pub mod layout;
 pub mod theme;
 pub mod views;

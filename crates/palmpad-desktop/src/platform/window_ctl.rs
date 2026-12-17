@@ -9,6 +9,148 @@
 
 use anyhow::{anyhow, Result};
 
+/// Whether an X11 window id still exists on the server. GPUI can keep its
+/// internal handle after the X window was force-destroyed, so liveness checks
+/// must ask the X server rather than trust the handle alone.
+pub fn x11_window_exists(window_id: u32) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let Ok((conn, _screen)) = x11rb::connect(None) else {
+        // Without an X connection there is nothing to verify; assume the
+        // window is still there so a transient X failure does not recreate it.
+        return true;
+    };
+    let exists = match conn.get_window_attributes(window_id) {
+        Ok(cookie) => cookie.reply().is_ok(),
+        Err(_) => true,
+    };
+    exists
+}
+
+/// Whether the GPUI handle still points at a live window. On X11 this also
+/// verifies the raw window id, which is what makes a destroyed console window
+/// detectable before `show_and_focus` silently fails.
+pub fn window_alive(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
+    let mut raw = None;
+    let handle_ok = handle
+        .update(cx, |_, window, _| {
+            raw = raw_window_id(window);
+        })
+        .is_ok();
+    if !handle_ok {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(id) = raw {
+        return x11_window_exists(id);
+    }
+    let _ = raw;
+    true
+}
+
+/// A logical console rectangle clamped so it stays reachable on the display
+/// it is about to open on. `display` is `(x, y, width, height)` in logical
+/// pixels (GPUI's display bounds). A saved rectangle from an unplugged monitor
+/// is pulled back inside the current screen; one smaller than the console
+/// minimum is grown, unless the screen itself is smaller.
+pub fn clamp_console_rect(
+    saved: palmpad_server::WindowRect,
+    display: (f32, f32, f32, f32),
+    min: (f32, f32),
+) -> palmpad_server::WindowRect {
+    let (display_x, display_y, display_w, display_h) = display;
+    let width = saved.width.max(min.0).min(display_w.max(0.));
+    let height = saved.height.max(min.1).min(display_h.max(0.));
+    let max_x = display_x + (display_w - width).max(0.);
+    let max_y = display_y + (display_h - height).max(0.);
+    palmpad_server::WindowRect {
+        x: saved.x.clamp(display_x, max_x),
+        y: saved.y.clamp(display_y, max_y),
+        width,
+        height,
+    }
+}
+
+/// Give the X11 toplevel the console's logical minimum size. GPUI's X11
+/// backend writes `window_min_size` straight into `WM_NORMAL_HINTS`, which the
+/// window manager treats as physical pixels; on a 2x display that would halve
+/// the usable minimum. Called once after the window exists, when the scale
+/// factor is known. Other backends already use logical units.
+pub fn apply_min_size(window: &gpui::Window, logical_width: f32, logical_height: f32) {
+    if current_backend() == crate::platform::Backend::Wayland {
+        return;
+    }
+    let Some(raw) = raw_window_id(window) else {
+        return;
+    };
+    let scale = window.scale_factor().max(1.);
+    let min_width = (logical_width * scale).round() as i32;
+    let min_height = (logical_height * scale).round() as i32;
+    let result = (|| -> Result<()> {
+        use x11rb::connection::Connection as _;
+        let (conn, _screen) = x11rb::connect(None).map_err(|e| anyhow!("x11 connect: {e}"))?;
+        let existing = x11rb::properties::WmSizeHints::get_normal_hints(&conn, raw)
+            .map_err(|e| anyhow!("{e}"))?
+            .reply()
+            .map_err(|e| anyhow!("{e}"))?
+            .unwrap_or_default();
+        let mut hints = existing;
+        hints.min_size = Some((min_width, min_height));
+        hints
+            .set_normal_hints(&conn, raw)
+            .map_err(|e| anyhow!("{e}"))?
+            .check()
+            .map_err(|e| anyhow!("{e}"))?;
+        conn.flush().map_err(|e| anyhow!("{e}"))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::debug!(%error, "cannot update the console minimum size");
+    }
+}
+
+/// Move and resize a hidden or visible X11 toplevel. Bounds are logical, so
+/// they are multiplied by the window's scale factor before hitting X11.
+pub fn apply_console_rect(
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::App,
+    rect: palmpad_server::WindowRect,
+) {
+    if current_backend() == crate::platform::Backend::Wayland {
+        return;
+    }
+    let _ = handle.update(cx, |_, window, _| {
+        let Some(id) = raw_window_id(window) else {
+            return;
+        };
+        let scale = window.scale_factor().max(0.01);
+        let x = (rect.x * scale).round() as i32;
+        let y = (rect.y * scale).round() as i32;
+        let width = (rect.width * scale).round().max(1.) as u32;
+        let height = (rect.height * scale).round().max(1.) as u32;
+        let result = (|| -> Result<()> {
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::ConnectionExt as _;
+            let (conn, _screen) = x11rb::connect(None).map_err(|e| anyhow!("x11 connect: {e}"))?;
+            conn.configure_window(
+                id,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(width)
+                    .height(height),
+            )
+            .map_err(|e| anyhow!("{e}"))?
+            .check()
+            .map_err(|e| anyhow!("{e}"))?;
+            conn.flush().map_err(|e| anyhow!("{e}"))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(%error, "cannot restore the console window geometry");
+        }
+    });
+}
+
 pub fn current_backend() -> crate::platform::Backend {
     crate::platform::selected_backend()
 }
@@ -167,5 +309,77 @@ pub fn hud_set_window_visible(handle: gpui::AnyWindowHandle, cx: &mut gpui::App,
             .ok();
     } else {
         hide(handle, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_console_rect;
+    use palmpad_server::WindowRect;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> WindowRect {
+        WindowRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn an_unplugged_second_monitor_is_pulled_back_on_screen() {
+        // Saved at x=2600 on a monitor that is gone; the current screen is
+        // 1920x1080.
+        let clamped = clamp_console_rect(
+            rect(2600., 300., 980., 700.),
+            (0., 0., 1920., 1080.),
+            (560., 480.),
+        );
+        assert_eq!(clamped.x, 940.);
+        assert_eq!(clamped.y, 300.);
+        assert_eq!((clamped.width, clamped.height), (980., 700.));
+    }
+
+    #[test]
+    fn a_saved_window_larger_than_the_screen_shrinks_to_fit() {
+        let clamped = clamp_console_rect(
+            rect(0., 0., 2560., 1440.),
+            (0., 0., 1366., 768.),
+            (560., 480.),
+        );
+        assert_eq!((clamped.width, clamped.height), (1366., 768.));
+        assert_eq!((clamped.x, clamped.y), (0., 0.));
+    }
+
+    #[test]
+    fn a_too_small_saved_window_grows_to_the_minimum() {
+        let clamped = clamp_console_rect(
+            rect(200., 100., 300., 200.),
+            (0., 0., 1920., 1080.),
+            (560., 480.),
+        );
+        assert_eq!((clamped.width, clamped.height), (560., 480.));
+        assert_eq!((clamped.x, clamped.y), (200., 100.));
+    }
+
+    #[test]
+    fn negative_origins_of_a_left_monitor_are_respected() {
+        // A monitor left of the primary has negative x; a window there must
+        // not be dragged to the primary's zero.
+        let clamped = clamp_console_rect(
+            rect(-1800., 100., 900., 700.),
+            (-1920., 0., 1920., 1080.),
+            (560., 480.),
+        );
+        assert_eq!(clamped.x, -1800.);
+        assert_eq!((clamped.width, clamped.height), (900., 700.));
+    }
+
+    #[test]
+    fn a_screen_smaller_than_the_minimum_wins() {
+        let clamped =
+            clamp_console_rect(rect(0., 0., 980., 700.), (0., 0., 400., 300.), (560., 480.));
+        assert_eq!((clamped.width, clamped.height), (400., 300.));
+        assert_eq!((clamped.x, clamped.y), (0., 0.));
     }
 }

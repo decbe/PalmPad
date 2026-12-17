@@ -15,6 +15,7 @@
 mod clipboard;
 mod keys;
 mod uinput;
+pub mod window;
 mod x11;
 
 use std::sync::Arc;

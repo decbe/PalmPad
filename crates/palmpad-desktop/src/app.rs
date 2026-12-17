@@ -34,6 +34,14 @@ pub struct DesktopApp {
     pub main_window: Option<gpui::AnyWindowHandle>,
     pub shell_view: Option<Entity<ShellView>>,
     pub theme_pref: ThemePref,
+    /// Last console geometry observed by the 1.5 s sampler; a change is only
+    /// persisted once a second identical sample arrives (i.e. the user has
+    /// stopped dragging for one interval).
+    pub console_observed: Option<palmpad_server::WindowRect>,
+    /// Console geometry already written to settings.json.
+    pub console_persisted: palmpad_server::ConsoleWindowSettings,
+    /// Last time the console swept expired revoked devices.
+    pub last_device_purge: std::time::Instant,
 }
 
 impl Global for DesktopApp {}
@@ -109,8 +117,17 @@ impl DesktopApp {
                     .try_global::<DesktopApp>()
                     .map(|desktop| (desktop.main_window, desktop.shell.bind.clone()))
                     .unwrap_or((None, String::new()));
-                let shown = main.is_some_and(|handle| window_ctl::show_and_focus(handle, cx));
-                if shown {
+                let alive = main.is_some_and(|handle| window_ctl::window_alive(handle, cx));
+                if alive {
+                    let handle = main.expect("checked alive");
+                    // A hidden X11 window keeps the geometry it was hidden
+                    // with, but a WM or display change may have moved it.
+                    // Re-apply the saved rectangle before mapping it so wake-up
+                    // resumes exactly where the user left the console.
+                    if let Some(rect) = saved_console_rect(cx) {
+                        window_ctl::apply_console_rect(handle, cx, rect);
+                    }
+                    window_ctl::show_and_focus(handle, cx);
                     tracing::info!("main window restored from background");
                 } else if !bind.is_empty() {
                     // The window was destroyed (WM or an older build path):
@@ -153,6 +170,9 @@ impl DesktopApp {
                 }
             }
             UiEvent::RestartApp => {
+                // Remember where the console is before the process exits; the
+                // replacement restores it from settings.json.
+                save_console_now(cx);
                 // `restart` exits on success; only a failure returns and needs
                 // to be surfaced in the console.
                 if let Err(error) = crate::restart::restart() {
@@ -330,6 +350,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let bind = shell.bind.clone();
     let theme_pref = DesktopApp::load_theme_pref(&shell.settings());
+    let initial_console = shell.settings().console_window;
 
     crate::single_instance::bind({
         let events = events_tx.clone();
@@ -369,6 +390,9 @@ pub fn run() -> anyhow::Result<()> {
             main_window: None,
             shell_view: None,
             theme_pref,
+            console_observed: initial_console.bounds,
+            console_persisted: initial_console,
+            last_device_purge: std::time::Instant::now(),
         });
 
         // Windows open asynchronously in gpui 0.3; the wiring below runs once
@@ -532,6 +556,8 @@ pub fn run() -> anyhow::Result<()> {
                 if let Some(view) = shell_view(cx) {
                     view.update(cx, |shell, cx| shell.refresh_live(cx));
                 }
+                sample_console_geometry(cx);
+                purge_revoked_if_due(cx);
             });
         })
         .detach();
@@ -624,7 +650,11 @@ fn spawn_hud_window(cx: &mut App) {
 fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
     main_handle
         .update(cx, |_, window, cx| {
+            // GPUI's X11 backend writes `window_min_size` as physical pixels;
+            // re-apply the logical minimum once the scale factor is known.
+            window_ctl::apply_min_size(window, CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT);
             window.on_window_should_close(cx, |window, cx| {
+                save_console_from_window(window, cx);
                 let tray_ready = cx
                     .try_global::<DesktopApp>()
                     .map(|d| d.tray_ready.load(Ordering::SeqCst))
@@ -677,16 +707,16 @@ fn open_main_window(
     bind: String,
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<gpui_kit::component::Root>>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds {
-            origin: gpui::point(gpui::px(120.), gpui::px(80.)),
-            size: gpui::size(gpui::px(980.), gpui::px(700.)),
-        })),
+        window_bounds: Some(console_window_bounds(cx)),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("PalmPad".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
-        window_min_size: Some(gpui::size(gpui::px(720.), gpui::px(540.))),
+        window_min_size: Some(gpui::size(
+            gpui::px(CONSOLE_MIN_WIDTH),
+            gpui::px(CONSOLE_MIN_HEIGHT),
+        )),
         kind: WindowKind::Normal,
         show: true,
         app_id: Some("PalmPad".into()),
@@ -697,4 +727,218 @@ fn open_main_window(
         cx.global_mut::<DesktopApp>().shell_view = Some(view.clone());
         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
     })
+}
+
+/// Smallest console the five pages render without clipping.
+const CONSOLE_MIN_WIDTH: f32 = 560.;
+const CONSOLE_MIN_HEIGHT: f32 = 480.;
+/// First-run geometry, centered-ish on the primary display.
+const CONSOLE_DEFAULT: palmpad_server::WindowRect = palmpad_server::WindowRect {
+    x: 120.,
+    y: 80.,
+    width: 980.,
+    height: 700.,
+};
+
+fn rect_from_bounds(bounds: gpui::Bounds<gpui::Pixels>) -> palmpad_server::WindowRect {
+    palmpad_server::WindowRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
+fn display_rect(display: &dyn gpui::PlatformDisplay) -> (f32, f32, f32, f32) {
+    let bounds = display.visible_bounds();
+    (
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    )
+}
+
+/// The saved console rectangle clamped to the display it will appear on. A
+/// rectangle from an unplugged monitor or a changed resolution cannot land
+/// completely off-screen.
+fn saved_console_rect(cx: &App) -> Option<palmpad_server::WindowRect> {
+    let settings = cx
+        .try_global::<DesktopApp>()
+        .map(|desktop| desktop.console_persisted.clone())
+        .unwrap_or_default();
+    if settings.maximized {
+        // A maximized window is restored as maximized; a windowed rectangle
+        // would only fight the WM.
+        return None;
+    }
+    settings
+        .bounds
+        .map(|wanted| clamp_to_current_display(cx, wanted))
+}
+
+fn clamp_to_current_display(
+    cx: &App,
+    wanted: palmpad_server::WindowRect,
+) -> palmpad_server::WindowRect {
+    let display = cx
+        .primary_display()
+        .or_else(|| cx.displays().into_iter().next());
+    match display {
+        Some(display) => window_ctl::clamp_console_rect(
+            wanted,
+            display_rect(display.as_ref()),
+            (CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT),
+        ),
+        None => wanted,
+    }
+}
+
+fn console_window_bounds(cx: &App) -> WindowBounds {
+    let settings = cx
+        .try_global::<DesktopApp>()
+        .map(|desktop| desktop.console_persisted.clone())
+        .unwrap_or_default();
+    // For a maximized window `bounds` is the restore size; clamp it too so a
+    // rectangle from an unplugged monitor still restores sensibly.
+    let rect = clamp_to_current_display(cx, settings.bounds.unwrap_or(CONSOLE_DEFAULT));
+    let bounds = gpui::Bounds {
+        origin: gpui::point(gpui::px(rect.x), gpui::px(rect.y)),
+        size: gpui::size(gpui::px(rect.width), gpui::px(rect.height)),
+    };
+    if settings.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
+/// Persist a geometry snapshot. Unless `force` is set, a windowed rectangle is
+/// only written after two consecutive identical samples, so dragging the
+/// window does not touch the disk on every tick.
+fn record_console_bounds(cx: &mut App, bounds: WindowBounds, force: bool) {
+    let (rect, maximized) = match bounds {
+        WindowBounds::Windowed(bounds) => (rect_from_bounds(bounds), false),
+        WindowBounds::Maximized(bounds) => (rect_from_bounds(bounds), true),
+        WindowBounds::Fullscreen(bounds) => (rect_from_bounds(bounds), true),
+    };
+    let (observed, persisted) = {
+        let desktop = cx.global_mut::<DesktopApp>();
+        (desktop.console_observed, desktop.console_persisted.clone())
+    };
+    if maximized {
+        // Store the last windowed size as the restore size; the maximized
+        // bounds may be the full screen.
+        let mut next = persisted.clone();
+        next.maximized = true;
+        if next.bounds.is_none() {
+            next.bounds = Some(rect);
+        }
+        if next != persisted {
+            store_console_settings(cx, next, None);
+        }
+        return;
+    }
+    if !force && observed != Some(rect) {
+        cx.global_mut::<DesktopApp>().console_observed = Some(rect);
+        return;
+    }
+    let next = palmpad_server::ConsoleWindowSettings {
+        bounds: Some(rect),
+        maximized: false,
+    };
+    if next != persisted {
+        store_console_settings(cx, next, Some(rect));
+    } else {
+        cx.global_mut::<DesktopApp>().console_observed = Some(rect);
+    }
+}
+
+fn store_console_settings(
+    cx: &mut App,
+    next: palmpad_server::ConsoleWindowSettings,
+    observed: Option<palmpad_server::WindowRect>,
+) {
+    let mut settings = {
+        let desktop = cx.global_mut::<DesktopApp>();
+        desktop.shell.settings()
+    };
+    settings.console_window = next.clone();
+    let result = {
+        let desktop = cx.global_mut::<DesktopApp>();
+        desktop.shell.store_settings(settings)
+    };
+    match result {
+        Ok(_) => {
+            let desktop = cx.global_mut::<DesktopApp>();
+            desktop.console_persisted = next;
+            if let Some(rect) = observed {
+                desktop.console_observed = Some(rect);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "cannot persist the console window geometry"),
+    }
+}
+
+/// One tick of the refresh loop: debounce and save the live console geometry.
+fn sample_console_geometry(cx: &mut App) {
+    let handle = cx
+        .try_global::<DesktopApp>()
+        .and_then(|desktop| desktop.main_window);
+    let Some(handle) = handle else {
+        return;
+    };
+    let Ok(bounds) = handle.update(cx, |_, window, _| window.window_bounds()) else {
+        return;
+    };
+    record_console_bounds(cx, bounds, false);
+}
+
+/// Save immediately (close-to-background, restart, tray quit).
+fn save_console_from_window(window: &gpui::Window, cx: &mut App) {
+    record_console_bounds(cx, window.window_bounds(), true);
+}
+
+pub(crate) fn save_console_now(cx: &mut App) {
+    let handle = cx
+        .try_global::<DesktopApp>()
+        .and_then(|desktop| desktop.main_window);
+    let Some(handle) = handle else {
+        return;
+    };
+    if let Ok(bounds) = handle.update(cx, |_, window, _| window.window_bounds()) {
+        record_console_bounds(cx, bounds, true);
+    }
+}
+
+/// How often the console itself re-checks the revoked-device retention window
+/// while it stays open. Startup already sweeps once.
+const DEVICE_PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+fn purge_revoked_if_due(cx: &mut App) {
+    let due = {
+        let desktop = cx.global_mut::<DesktopApp>();
+        if desktop.last_device_purge.elapsed() < DEVICE_PURGE_INTERVAL {
+            false
+        } else {
+            desktop.last_device_purge = std::time::Instant::now();
+            true
+        }
+    };
+    if !due {
+        return;
+    }
+    let (days, devices) = {
+        let desktop = cx.global_mut::<DesktopApp>();
+        (
+            desktop.shell.settings().devices.revoked_retention_days,
+            desktop.shell.app_state.devices.clone(),
+        )
+    };
+    let removed = palmpad_server::purge_revoked(devices.as_ref(), days);
+    if removed > 0 {
+        if let Some(view) = shell_view(cx) {
+            view.update(cx, |shell, cx| shell.refresh_devices(cx));
+        }
+    }
 }

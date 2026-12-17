@@ -199,13 +199,68 @@ builds of the same commit only as a smoke test, not as a reproducibility claim.
 ## Install and run
 
 ```bash
-# Debian/Ubuntu
-sudo apt install ./target/debian/palm-pad_0.1.0-1_amd64.deb
-palmpad-desktop          # or launch "PalmPad" from the menu
+# Debian/Ubuntu: install from the terminal without the `_apt` sandbox warning
+scripts/install-desktop.sh                 # copies the .deb to /tmp, then apt installs it
+scripts/install-desktop.sh --run           # …and starts PalmPad afterwards
+palmpad-desktop                            # or launch "PalmPad" from the menu
 
 # AppImage, no root
 chmod +x target/appimage/PalmPad_0.1.0_amd64.AppImage
 ./target/appimage/PalmPad_0.1.0_amd64.AppImage
+```
+
+Three names are easy to mix up:
+
+| Name | What it is |
+|---|---|
+| `palm-pad` | Debian package name (`dpkg -l palm-pad`) |
+| `palmpad-desktop` | executable / command / desktop-entry `Exec=` |
+| `PalmPad` | display name in the application menu and window title |
+
+### Why `sudo apt install ./target/…deb` can fail with `_apt`
+
+`apt` downloads local `./file.deb` paths through its unprivileged `_apt`
+sandbox user. A package under `/home/<user>/…` or inside a git worktree is not
+readable by `_apt`, so apt aborts with:
+
+```
+pkgAcquire::Run (13: 权限不够)
+```
+
+`scripts/install-desktop.sh` fixes this by copying the `.deb` into a
+`mktemp -d /tmp/palmpad-install.XXXXXX` directory with mode 0755 and the file
+with 0644, then installing that copy. If you prefer a manual one-off:
+
+```bash
+tmp="$(mktemp -d /tmp/palmpad-install.XXXXXX)"
+cp target/debian/palm-pad_*.deb "$tmp/"
+chmod 0644 "$tmp"/*.deb
+sudo apt install "$tmp"/palm-pad_*.deb
+rm -rf "$tmp"
+```
+
+`sudo dpkg -i <path>` bypasses the sandbox user, and
+`sudo apt -o APT::Sandbox::User=root install ./…deb` also avoids the warning;
+both are acceptable alternatives, but keep the file world-readable.
+
+### Start from a development checkout
+
+`scripts/run-desktop.sh` starts the GUI without root and prints the state that
+usually explains a failed terminal launch:
+
+```bash
+scripts/run-desktop.sh                 # target/release/debug binary, then cargo run
+scripts/run-desktop.sh --minimized     # forwarded to palmpad-desktop
+```
+
+It checks `web/dist` (and sets `PALMPAD_WEB_DIR`), shows whether a
+`palmpad-desktop` process is already running (a second launch is redirected to
+the first through the single-instance socket), prints `DISPLAY` /
+`WAYLAND_DISPLAY` / the data-directory owner, and refuses to start when
+`~/.local/share/palmpad` belongs to root. Build the PWA first if needed:
+
+```bash
+cd web && npm install && npm run build
 ```
 
 `apt install` is the only step needed for input injection: the deb ships the

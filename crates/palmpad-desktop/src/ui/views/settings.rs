@@ -14,7 +14,7 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title};
+use crate::ui::components::{card, card_hint, card_title, segmented};
 use crate::ui::theme::Palette;
 
 const PRECISION: (f32, f32, f32) = (1.15, 0.15, 0.);
@@ -26,6 +26,7 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<ShellView>,
     p: &Palette,
+    _layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
     div()
         .v_flex()
@@ -187,7 +188,7 @@ fn touchpad_card(
         ("fast", "大屏极速", FAST),
     ];
     let near = |a: f32, b: f32| (a - b).abs() < 0.03;
-    let mut preset_row = div().flex().flex_row().gap_2();
+    let mut preset_row = div().flex().flex_row().flex_wrap().gap_2();
     for (key, label, values) in presets {
         let active = near(shell.pointer_sensitivity, values.0)
             && near(shell.pointer_acceleration, values.1)
@@ -209,20 +210,29 @@ fn touchpad_card(
                       min: f32,
                       max: f32,
                       p: &Palette| {
+        // Two rows instead of three fixed-width columns: the label/value line
+        // can shrink and the track always fills the card, so nothing is
+        // clipped at the 560px minimum window width.
         div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(div().w(px(88.)).text_size(px(13.)).child(label))
-            .child(Slider::new(state).w(px(240.)))
+            .v_flex()
+            .gap_1()
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .w(px(64.))
-                    .child(format!("{value:.2} / {max:.2} min {min:.2}")),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_size(px(13.)).child(label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(format!("{value:.2} · {min:.2}–{max:.2}")),
+                    ),
             )
+            .child(Slider::new(state).w_full())
             .when(id.is_empty(), |row| row.child(""))
     };
 
@@ -264,8 +274,9 @@ fn touchpad_card(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_wrap()
                 .gap_3()
-                .child(div().w(px(88.)).text_size(px(13.)).child("边缘手势"))
+                .child(div().text_size(px(13.)).child("边缘手势"))
                 .child(
                     Switch::new("pointer-gestures")
                         .checked(shell.pointer_gestures)
@@ -563,56 +574,6 @@ fn mini_phone(mode: palmpad_server::HudMode, opacity: f32, p: &Palette) -> gpui:
                 .child("预览"),
         )
         .into_any_element()
-}
-
-/// A compact segmented control: choices sit inside one rounded track, with
-/// the active option highlighted in the accent soft tint.
-fn segmented(
-    id: &'static str,
-    options: &[(&'static str, &'static str, bool)],
-    p: &Palette,
-    cx: &mut Context<ShellView>,
-    on_pick: fn(&mut ShellView, &'static str, &mut Context<ShellView>),
-) -> gpui::AnyElement {
-    let mut group = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.))
-        .p(px(3.))
-        .rounded(px(11.))
-        .bg(p.fill)
-        .border_1()
-        .border_color(p.line);
-    for (key, text, active) in options {
-        group = group.child(
-            div()
-                .id(gpui::ElementId::Name(format!("{id}-{key}").into()))
-                .cursor_pointer()
-                .px(px(14.))
-                .py(px(6.))
-                .rounded(px(8.))
-                .text_size(px(13.))
-                .when(*active, |option| {
-                    option
-                        .bg(p.accent_soft)
-                        .text_color(p.accent)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                })
-                .when(!*active, |option| {
-                    option.text_color(p.ink_2).hover(|s| s.bg(p.surface_3))
-                })
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener({
-                        let key = *key;
-                        move |shell, _, _, cx| on_pick(shell, key, cx)
-                    }),
-                )
-                .child(text.to_string()),
-        );
-    }
-    group.into_any_element()
 }
 
 // ---- actions -------------------------------------------------------------

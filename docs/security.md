@@ -159,6 +159,11 @@ demo.
   injection and audio capture immediately.
 - Device administration (`GET /devices`, scope replacement, revoke) is
   loopback-only; revoking a device drops its open session on the next frame.
+  Revoked records are kept for 3 or 7 days (default 7) and then purged from
+  `devices.db`; the console's device page exposes the same retention choice
+  (including "永久" to keep them). Legacy rows are backfilled with their revoke
+  time on the first start after upgrading, so an upgrade never deletes an old
+  record immediately.
 - Every pairing, permission denial, control takeover, scope change, revoke,
   text commit (including its attachment count), file offer/result, app
   activation and audio start/stop is appended to `audit.jsonl` (JSON Lines,

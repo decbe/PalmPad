@@ -48,6 +48,7 @@
   import VideoViewer from "./components/VideoViewer.svelte";
   import {
     DEFAULT_MAGNIFIER_SIZE,
+    sanitizeMagnifierScale,
     sanitizeMagnifierSize,
     sanitizeVideoCursor,
     type MagnifierSize,
@@ -60,6 +61,7 @@
     type PointerConfig,
   } from "./lib/pointer";
   import { TouchpadTracker, type TouchpadEvent } from "./lib/touchpad";
+  import { connectionTone } from "./lib/status";
   import { forget, loadState, save, type StoredState } from "./lib/storage";
   import { fromBase64Url, toBase64Url } from "./lib/bytes";
   import {
@@ -114,6 +116,8 @@
     haptics: boolean;
     /** Row font size of the ambient history list. */
     historyFont: HistoryFont;
+    /** Phone-local magnifier size multiplier (0.6–1.8). */
+    magnifierScale: number;
   }
 
   interface RippleItem {
@@ -128,6 +132,7 @@
     scrollRail: true,
     haptics: true,
     historyFont: "m",
+    magnifierScale: 1,
   };
 
   let stored = $state<StoredState | null>(null);
@@ -545,6 +550,7 @@
   // `connected` stays the input gate so nothing is sent into a dead socket.
   const sessionActive = $derived(phase === "connected");
   const connected = $derived(phase === "connected" && !linkDown);
+  const connectionToneValue = $derived(connectionTone(phase, linkDown, error));
   // Seconds until the next retry; `hudTick` (4 Hz) drives the countdown.
   const reconnectCountdown = $derived.by(() => {
     hudTick;
@@ -659,6 +665,7 @@
         scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
         haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
         historyFont: isHistoryFont(parsed.historyFont) ? parsed.historyFont : "m",
+        magnifierScale: sanitizeMagnifierScale(parsed.magnifierScale),
       };
     } catch {
       return { ...DEFAULT_PREFS };
@@ -2145,11 +2152,19 @@
       <button
         type="button"
         class="top-pill"
+        class:ok={connectionToneValue === "ok"}
+        class:warn={connectionToneValue === "warn"}
+        class:danger={connectionToneValue === "danger"}
         class:down={linkDown}
         onclick={() => openSheet("session")}
         aria-label={linkDown ? "连接已断开，正在重连" : "当前连接与偏好设置"}
       >
-        <span class="dot" class:idle={linkDown}></span>
+        <span
+          class="dot"
+          class:ok={connectionToneValue === "ok"}
+          class:warn={connectionToneValue === "warn"}
+          class:danger={connectionToneValue === "danger"}
+        ></span>
         <strong class="conn-name">{serverName}</strong>
         {#if linkDown}
           <span class="history-sub">重连中…</span>
@@ -2257,8 +2272,17 @@
         </button>
       </div>
     {:else}
-      <div class="top-pill" style="pointer-events:none">
-        <span class="dot idle"></span>
+      <div
+        class="top-pill"
+        class:idle={connectionToneValue === "idle"}
+        class:danger={connectionToneValue === "danger"}
+        style="pointer-events:none"
+      >
+        <span
+          class="dot"
+          class:idle={connectionToneValue === "idle"}
+          class:danger={connectionToneValue === "danger"}
+        ></span>
         <strong class="conn-name">PalmPad</strong>
         <span class="history-sub">{status}</span>
       </div>
@@ -2429,11 +2453,13 @@
           phase={videoPhase}
           detail={videoDetail}
           magnifierSize={magnifierSize}
+          magnifierScale={prefs.magnifierScale}
           cursor={videoCursor}
           cursorAvailable={cursorAvailable}
           mode={magnifierMode}
           finger={finger}
           onFrameBottom={(bottom) => (videoBottom = bottom)}
+          onMagnifierScale={(scale) => savePrefs({ ...prefs, magnifierScale: scale })}
         />
       {/if}
       <HistoryStrip
