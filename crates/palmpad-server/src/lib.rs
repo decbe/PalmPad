@@ -5,6 +5,7 @@
 //! arrive in later milestones.
 
 pub mod apps;
+pub mod attachments;
 pub mod audit;
 pub mod commands;
 pub mod devices;

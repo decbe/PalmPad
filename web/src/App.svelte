@@ -27,6 +27,20 @@
     type HistoryFont,
     type HistoryItem,
   } from "./lib/history";
+  import {
+    uploadErrorText,
+    uploadKindFor,
+    uploadPercent,
+    type UploadItem,
+  } from "./lib/upload";
+  import {
+    DEFAULT_ATTACHMENT_LIMITS,
+    acceptFiles,
+    composeCommitText,
+    sanitizeAttachmentLimits,
+    type AttachmentLimits,
+    type FileLike,
+  } from "./lib/attachments";
   import AppsPanel from "./components/AppsPanel.svelte";
   import KeyboardDrawer from "./components/KeyboardDrawer.svelte";
   import HistoryStrip from "./components/HistoryStrip.svelte";
@@ -123,6 +137,7 @@
   let error = $state("");
   let notice = $state("");
   let text = $state("");
+  // Host-owned send mode (desktop `send_mode`); the phone only displays it.
   let autoSend = $state(true);
   let latency = $state<number | null>(null);
   let token = $state("");
@@ -193,11 +208,11 @@
   let appsOpen = $state(false);
   let historyOpen = $state(false);
 
-  // The composer is a persistent bottom card. `composerPanel` opens a tools
-  // grid or the on-screen keyboard below it; `composerH` feeds the bottom
+  // The composer is a persistent bottom card. `composerPanel` opens the
+  // on-screen keyboard as an in-card overlay; `composerH` feeds the bottom
   // offsets of the ambient history/mouse rail; `kbInset` is the iOS fallback
   // for browsers that overlay the layout viewport with the system keyboard.
-  let composerPanel = $state<"tools" | "keyboard" | null>(null);
+  let composerPanel = $state<"keyboard" | null>(null);
   let composerH = $state(198);
   let kbInset = $state(0);
   let submitBusy = $state(false);
@@ -498,6 +513,24 @@
   let previewActive = $state(false);
   let draftId = newId();
   let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
+  let fileInputEl = $state<HTMLInputElement | undefined>(undefined);
+
+  // Files uploaded for the current draft. The host returns an absolute path
+  // per file; it is sent with the next text commit and inserted after the
+  // typed text. Chips stay until the draft is sent or removed.
+  let attachLimits = $state<AttachmentLimits>({ ...DEFAULT_ATTACHMENT_LIMITS });
+  let uploads = $state<UploadItem[]>([]);
+  let uploadSeq = 0;
+  let uploadRunning = false;
+  const uploadTasks = new Map<number, { file: File; controller: AbortController }>();
+  const uploadsPending = $derived(
+    uploads.some((item) => item.status === "queued" || item.status === "uploading"),
+  );
+  const uploadedPaths = $derived(
+    uploads
+      .filter((item) => item.status === "done" && item.detail)
+      .map((item) => item.detail as string),
+  );
 
   let sheet = $state<"error" | "session" | null>(null);
   let toastText = $state("");
@@ -758,6 +791,7 @@
       discoveryHandle?.stop();
       releaseDrag(true);
       detachRtcMedia();
+      clearUploads();
       audio.dispose();
       client?.close();
     };
@@ -1196,6 +1230,8 @@
                 motion.setConfig(pointerConfig);
               } else if (key === "rtc" && value && typeof value === "object") {
                 rtcStatus = value as Record<string, unknown>;
+              } else if (key === "attachments") {
+                attachLimits = sanitizeAttachmentLimits(value);
               } else if (key === "magnifier") {
                 magnifierSize = sanitizeMagnifierSize(value);
               } else if (key === "cursor") {
@@ -1490,6 +1526,9 @@
       audio.detach();
     releaseDrag(true);
     padCancel();
+    // Paths belong to the old PC's download root; never carry them across.
+    clearUploads();
+    attachLimits = { ...DEFAULT_ATTACHMENT_LIMITS };
     client?.close();
     client = null;
     linkDown = false;
@@ -1554,16 +1593,16 @@
     textareaEl?.focus();
   }
 
-  /** The tools grid and the shortcut keyboard share one slot below the card. */
-  function toggleComposerPanel(panel: "tools" | "keyboard"): void {
+  /** The on-screen keyboard replaces the card content while it is open. */
+  function toggleKeyboard(): void {
     haptic(5);
-    if (composerPanel === panel) {
+    if (composerPanel === "keyboard") {
       composerPanel = null;
       return;
     }
-    // The system IME and a custom panel must never be open together.
+    // The system IME and the shortcut keyboard must never be open together.
     textareaEl?.blur();
-    composerPanel = panel;
+    composerPanel = "keyboard";
   }
 
   function onComposerFocus(): void {
@@ -1573,7 +1612,7 @@
   function onComposerKeydown(event: KeyboardEvent): void {
     if (event.key !== "Enter" || event.shiftKey) return;
     if (event.isComposing || event.keyCode === 229) return;
-    if (!text.trim() || submitBusy || !connected) return;
+    if ((!text.trim() && uploads.length === 0) || submitBusy || !connected) return;
     event.preventDefault();
     sendFromComposer();
   }
@@ -1590,9 +1629,148 @@
     client?.requestHistory(80);
   }
 
+  function pickFiles(): void {
+    if (!connected || submitBusy) return;
+    haptic(5);
+    if (!attachLimits.available) {
+      notice = attachLimits.detail ?? "当前电脑未启用附件";
+      return;
+    }
+    // The system picker would otherwise sit behind the IME/tools panel.
+    composerPanel = null;
+    textareaEl?.blur();
+    fileInputEl?.click();
+  }
+
+  function onFilesPicked(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement | null;
+    if (!input) return;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (files.length === 0) return;
+    // The host caps one commit at max_files/max_bytes. Reject before uploading
+    // so the picker never leaves a file the commit would refuse.
+    const existing: FileLike[] = uploads.map((item) => ({
+      name: item.name,
+      size: item.total,
+      type: "",
+      lastModified: item.lastModified,
+    }));
+    const { accepted, rejected } = acceptFiles(files, existing, attachLimits);
+    if (rejected.length > 0) notice = rejected[0].reason;
+    if (accepted.length > 0) enqueueUploads(accepted);
+  }
+
+  function enqueueUploads(files: File[]): void {
+    if (!connected) {
+      notice = "未连接电脑";
+      return;
+    }
+    for (const file of files) {
+      const id = ++uploadSeq;
+      const kind = uploadKindFor(file.type);
+      const item: UploadItem = {
+        id,
+        name: file.name || (kind === "image" ? "图片" : "文件"),
+        kind,
+        sent: 0,
+        total: file.size,
+        lastModified: file.lastModified,
+        status: "queued",
+        detail: null,
+      };
+      uploads = [...uploads, item];
+      uploadTasks.set(id, { file, controller: new AbortController() });
+    }
+    void pumpUploads();
+  }
+
+  /** Upload picked media sequentially; the control lane carries the chunks. */
+  async function pumpUploads(): Promise<void> {
+    if (uploadRunning) return;
+    uploadRunning = true;
+    try {
+      while (true) {
+        const next = uploads.find((item) => item.status === "queued");
+        if (!next) break;
+        const task = uploadTasks.get(next.id);
+        if (!task) {
+          dismissUpload(next.id);
+          continue;
+        }
+        next.status = "uploading";
+        next.sent = 0;
+        next.detail = null;
+        try {
+          if (!client || !connected) throw new Error("not connected");
+          const result = await client.uploadFile(task.file, {
+            signal: task.controller.signal,
+            onProgress: (sent, total) => {
+              if (!uploadTasks.has(next.id)) return;
+              next.sent = sent;
+              next.total = total;
+            },
+          });
+          if (!uploadTasks.has(next.id)) continue;
+          uploadTasks.delete(next.id);
+          if (result.status === "done") {
+            next.sent = next.total;
+            next.status = "done";
+            next.detail = result.path;
+            // Keep the chip (and the absolute path) until the draft is sent.
+          } else {
+            next.status = "failed";
+            next.detail = result.detail || "发送失败";
+            notice = `发送失败：${next.detail}`;
+          }
+        } catch (cause) {
+          if (!uploadTasks.has(next.id)) continue;
+          uploadTasks.delete(next.id);
+          if (task.controller.signal.aborted) {
+            dismissUpload(next.id);
+            continue;
+          }
+          next.status = "failed";
+          next.detail = uploadErrorText(cause);
+          notice = `发送失败：${next.detail}`;
+        }
+      }
+    } finally {
+      uploadRunning = false;
+    }
+  }
+
+  function cancelUpload(id: number): void {
+    haptic(4);
+    const task = uploadTasks.get(id);
+    task?.controller.abort();
+    dismissUpload(id);
+  }
+
+  function dismissUpload(id: number): void {
+    uploadTasks.delete(id);
+    uploads = uploads.filter((item) => item.id !== id);
+  }
+
+  /** Drop every queued/uploaded file, e.g. after a successful send. */
+  function clearUploads(): void {
+    for (const task of uploadTasks.values()) task.controller.abort();
+    uploadTasks.clear();
+    uploads = [];
+  }
+
   async function submitDraft(force: boolean): Promise<void> {
     const body = text.trim();
-    if (!body || !connected || !client || submitBusy) return;
+    if (uploadsPending) {
+      notice = "请等待附件上传完成";
+      return;
+    }
+    if (uploads.some((item) => item.status === "failed")) {
+      notice = "有附件上传失败，请先移除后再发送";
+      return;
+    }
+    const paths = uploadedPaths;
+    if ((!body && paths.length === 0) || !connected || !client || submitBusy) return;
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
@@ -1602,27 +1780,35 @@
     notice = "";
     submitBusy = true;
     try {
-      const result = await client.commit(id, body, autoSend);
+      // The host composes `body + "\n" + paths` and inserts it with the normal
+      // text pipeline; text-only commits keep the old packet byte for byte.
+      const result = await client.commit(id, body, autoSend, paths);
       if (result.status !== "failed") {
         text = "";
         previewActive = false;
         counters.commits += 1;
         syncTextareaHeight();
         draftId = newId();
+        clearUploads();
+        if (paths.length > 0) {
+          notice = `已填入${result.app ? ` ${result.app}` : "电脑"}（${paths.length} 个附件）`;
+        }
         if (result.entryId !== undefined && result.at !== undefined) {
           historyEntries = mergeEntries(historyEntries, [
             {
               id: result.entryId,
               app: result.app ?? "",
-              text: body,
+              text: composeCommitText(body, paths),
               status: result.status,
               at: result.at,
             },
           ]);
         }
+      } else {
+        error = result.detail ?? "填入失败";
       }
-      // A failed commit keeps the draft id: the user can fix the cause and
-      // retry the same id without a double insert.
+      // A failed commit keeps the draft id and the uploaded paths: fixing the
+      // cause and sending again neither re-uploads nor double-inserts.
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     } finally {
@@ -1990,6 +2176,23 @@
             </svg>
           </button>
         {/if}
+        {#if videoOpen}
+          <button
+            type="button"
+            class="icon-btn magnifier"
+            class:on={magnifierOn}
+            aria-pressed={magnifierOn}
+            onclick={toggleMagnifier}
+            aria-label={magnifierOn ? "关闭放大镜" : "开启放大镜"}
+            title={magnifierOn ? "关闭放大镜" : "开启放大镜"}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="m16 16 4.5 4.5" />
+              <path d="M11 8.2v5.6M8.2 11h5.6" />
+            </svg>
+          </button>
+        {/if}
         <button
           type="button"
           class="icon-btn audio-toggle"
@@ -2319,80 +2522,136 @@
     {/if}
 
     <div class="composer-shell" class:kb-open={kbInset > 0} bind:clientHeight={composerH}>
-      <!-- The drag latch and (while the viewer is open) the magnifier toggle
-           share the left capsule; the two text keys mirror it at the right.
-           The space between the groups stays live touchpad. -->
-      <div class="pad-actions">
-        <div
-          class="pad-action-group"
-          role="group"
-          aria-label={videoOpen ? "拖拽与放大镜" : "拖拽锁"}
+      <!-- Floating controls above the card: history on the left; drag and
+           keyboard on the right. They sit on the canvas, not inside the card. -->
+      <div class="composer-toolbar">
+        <button
+          type="button"
+          class="composer-tool history"
+          onclick={openHistoryFromComposer}
+          aria-label="会话记录"
+          title="会话记录"
         >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7" />
+            <path d="M3 4v5h5" />
+            <path d="M12 8v4.5l3 1.8" />
+          </svg>
+          <span>记录</span>
+        </button>
+
+        <div class="composer-tools" role="group" aria-label="输入辅助">
           <button
             type="button"
-            class="pad-action drag"
+            class="composer-tool icon drag"
             class:on={dragLocked}
             aria-pressed={dragLocked}
+            onclick={toggleDrag}
             aria-label={dragLocked ? "结束拖拽" : "开启拖拽"}
             title={dragLocked ? "结束拖拽" : "开启拖拽"}
-            onclick={toggleDrag}
           >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18 11V6a2 2 0 0 0-4 0v5" />
               <path d="M14 10V4a2 2 0 0 0-4 0v7" />
               <path d="M10 10.5V6a2 2 0 0 0-4 0v8" />
               <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
             </svg>
           </button>
-          {#if videoOpen}
-            <span class="pad-action-sep" aria-hidden="true"></span>
-            <button
-              type="button"
-              class="pad-action magnifier"
-              class:on={magnifierOn}
-              aria-pressed={magnifierOn}
-              onclick={toggleMagnifier}
-              aria-label={magnifierOn ? "关闭放大镜" : "开启放大镜"}
-              title={magnifierOn ? "关闭放大镜" : "开启放大镜"}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="6.5" />
-                <path d="m16 16 4.5 4.5" />
-                <path d="M11 8.2v5.6M8.2 11h5.6" />
-              </svg>
-            </button>
-          {/if}
-        </div>
-
-        <div class="pad-action-group" role="group" aria-label="编辑按键">
           <button
             type="button"
-            class="pad-action"
-            onclick={() => press("backspace")}
-            aria-label="退格"
-            title="退格"
+            class="composer-tool icon kbd"
+            class:on={composerPanel === "keyboard"}
+            aria-expanded={composerPanel === "keyboard"}
+            aria-controls="composerKeyboard"
+            onclick={toggleKeyboard}
+            aria-label="屏幕键盘"
+            title="屏幕键盘"
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
-              <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="pad-action"
-            onclick={() => press("enter")}
-            aria-label="回车"
-            title="回车"
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
-              <path d="m9 11.5-4 4 4 4" />
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2.5" y="6" width="19" height="12" rx="2.6" />
+              <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 13.5h.01M10 13.5h.01M14 13.5h.01M18 13.5h.01M8 16.4h8" />
             </svg>
           </button>
         </div>
       </div>
 
-      <section class="composer-card" aria-label="输入文字">
+      <section
+        class="composer-card"
+        class:keyboard-open={composerPanel === "keyboard"}
+        aria-label="输入文字"
+      >
+        {#if uploads.length > 0}
+          <div class="composer-uploads" aria-label="待发送附件">
+            {#each uploads as item (item.id)}
+              <div
+                class="upload-item"
+                class:done={item.status === "done"}
+                class:failed={item.status === "failed"}
+                title={item.detail ?? item.name}
+              >
+                <span class="upload-icon" aria-hidden="true">
+                  {#if item.kind === "image"}
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="5" width="18" height="14" rx="2.5" />
+                      <circle cx="8.5" cy="10" r="1.4" />
+                      <path d="m4 17 5-4.5 3.5 3 2.5-2 5 4" />
+                    </svg>
+                  {:else}
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+                      <path d="M14 3v5h5M9 13h6M9 17h4" />
+                    </svg>
+                  {/if}
+                </span>
+                <span class="upload-name">{item.name}</span>
+                <span class="upload-state">
+                  {#if item.status === "queued"}
+                    等待
+                  {:else if item.status === "uploading"}
+                    {uploadPercent(item.sent, item.total)}%
+                  {:else if item.status === "done"}
+                    已上传
+                  {:else}
+                    失败
+                  {/if}
+                </span>
+                {#if item.status === "uploading" || item.status === "queued"}
+                  <button
+                    type="button"
+                    class="upload-cancel"
+                    onclick={() => cancelUpload(item.id)}
+                    aria-label={`取消上传 ${item.name}`}
+                    title="取消上传"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="upload-cancel"
+                    onclick={() => dismissUpload(item.id)}
+                    aria-label={`移除 ${item.name}`}
+                    title="移除"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                  </button>
+                {/if}
+                {#if item.status === "uploading" || item.status === "queued"}
+                  <span
+                    class="upload-progress"
+                    style={`width:${uploadPercent(item.sent, item.total)}%`}
+                    aria-hidden="true"
+                  ></span>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+
         <div class="composer-input">
           {#if previewActive}
             <span class="preview-pulse" title="正在同步至电脑浮窗"></span>
@@ -2421,112 +2680,93 @@
           <button
             type="button"
             class="composer-circle plus"
-            class:on={composerPanel === "tools"}
-            aria-expanded={composerPanel === "tools"}
-            aria-controls="composerTools"
-            onclick={() => toggleComposerPanel("tools")}
-            aria-label="更多工具"
-            title="更多工具"
+            disabled={!connected}
+            onclick={pickFiles}
+            aria-label="添加附件"
+            title={attachLimits.available
+              ? "添加图片 / 视频 / 文件"
+              : (attachLimits.detail ?? "当前电脑未启用附件")}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
               <path d="M12 5v14M5 12h14" />
             </svg>
           </button>
 
-          <div class="composer-actions">
-            {#if text.trim().length > 0}
-              <button
-                type="button"
-                class="send-pill"
-                disabled={submitBusy || !connected}
-                onclick={sendFromComposer}
-                aria-label="发送"
-                title="发送"
-              >
-                <span>发送</span>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" />
-                </svg>
-              </button>
-            {/if}
+          <div class="composer-actions" role="group" aria-label="编辑与发送">
             <button
               type="button"
-              class="composer-circle kbd"
-              class:on={composerPanel === "keyboard"}
-              aria-expanded={composerPanel === "keyboard"}
-              aria-controls="composerKeyboard"
-              onclick={() => toggleComposerPanel("keyboard")}
-              aria-label="屏幕键盘"
-              title="屏幕键盘"
+              class="composer-circle"
+              onclick={() => press("backspace")}
+              aria-label="退格"
+              title="退格（电脑）"
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2.5" y="6" width="19" height="12" rx="2.6" />
-                <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 13.5h.01M10 13.5h.01M14 13.5h.01M18 13.5h.01M8 16.4h8" />
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
+                <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
               </svg>
             </button>
             <button
               type="button"
-              class="composer-circle voice"
-              disabled
-              aria-label="语音输入（即将开放）"
-              title="语音输入（即将开放）"
+              class="composer-circle"
+              onclick={() => press("enter")}
+              aria-label="回车"
+              title="回车（电脑）"
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="3" width="6" height="11" rx="3" />
-                <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
+                <path d="m9 11.5-4 4 4 4" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="composer-circle send"
+              disabled={submitBusy ||
+                !connected ||
+                (text.trim().length === 0 && uploads.length === 0) ||
+                uploadsPending}
+              onclick={sendFromComposer}
+              aria-label="发送"
+              title="发送"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" />
               </svg>
             </button>
           </div>
         </div>
+
+        {#if composerPanel === "keyboard"}
+          <div class="composer-panel keyboard" id="composerKeyboard">
+            <KeyboardDrawer
+              {ctrl}
+              {alt}
+              {shift}
+              onToggleMod={(key) => {
+                haptic(5);
+                if (key === "ctrl") ctrl = !ctrl;
+                else if (key === "alt") alt = !alt;
+                else shift = !shift;
+              }}
+              onPress={press}
+              onCombo={pressCombo}
+              onClose={() => {
+                haptic(5);
+                composerPanel = null;
+              }}
+            />
+          </div>
+        {/if}
       </section>
 
-      {#if composerPanel === "tools"}
-        <div class="composer-panel tools" id="composerTools">
-          <button type="button" class="tool-tile" onclick={openHistoryFromComposer}>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 12a9 9 0 1 0 3-6.7" />
-              <path d="M3 4v5h5" />
-              <path d="M12 8v4.5l3 1.8" />
-            </svg>
-            <span>发送记录</span>
-          </button>
-          <button
-            type="button"
-            class="tool-tile"
-            class:on={autoSend}
-            aria-pressed={autoSend}
-            onclick={() => {
-              haptic(5);
-              autoSend = !autoSend;
-            }}
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z" />
-            </svg>
-            <span>{autoSend ? "自动发送" : "手动发送"}</span>
-          </button>
-        </div>
-      {:else if composerPanel === "keyboard"}
-        <div class="composer-panel keyboard" id="composerKeyboard">
-          <KeyboardDrawer
-            {ctrl}
-            {alt}
-            {shift}
-            onToggleMod={(key) => {
-              haptic(5);
-              if (key === "ctrl") ctrl = !ctrl;
-              else if (key === "alt") alt = !alt;
-              else shift = !shift;
-            }}
-            onPress={press}
-            onCombo={pressCombo}
-            onClose={() => {
-              haptic(5);
-              composerPanel = null;
-            }}
-          />
-        </div>
-      {/if}
+      <input
+        bind:this={fileInputEl}
+        class="file-input"
+        type="file"
+        multiple
+        tabindex="-1"
+        aria-hidden="true"
+        onchange={onFilesPicked}
+      />
     </div>
 
     {#if appsOpen}

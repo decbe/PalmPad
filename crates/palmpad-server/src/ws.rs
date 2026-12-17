@@ -371,6 +371,43 @@ async fn handle_frame(
             if let Some(result) = state.result_for(&device.id, &commit.id) {
                 return Ok(vec![ControlMessage::TextResult(result)]);
             }
+            let attachments = commit.attachments.clone();
+            if !attachments.is_empty() {
+                if !device.has_scope("files") {
+                    state.audit(
+                        "denied",
+                        Some(device),
+                        serde_json::json!({ "scope": "files" }),
+                    );
+                    return Ok(vec![ControlMessage::TextResult(failed_result(
+                        &commit.id,
+                        "电脑未授予文件权限，无法发送附件",
+                    ))]);
+                }
+                let Some(root) = state.downloads_dir() else {
+                    return Ok(vec![ControlMessage::TextResult(failed_result(
+                        &commit.id,
+                        "电脑未开启文件接收，无法发送附件",
+                    ))]);
+                };
+                // The phone echoes paths the host returned, but they are still
+                // client input: keep them absolute, single-line and inside the
+                // transfer root before they become part of the inserted text.
+                if let Err(detail) = crate::attachments::validate(&attachments, &root) {
+                    state.audit(
+                        "text_commit",
+                        Some(device),
+                        serde_json::json!({
+                            "attachments": attachments.len(),
+                            "status": "failed",
+                            "detail": detail,
+                        }),
+                    );
+                    return Ok(vec![ControlMessage::TextResult(failed_result(
+                        &commit.id, &detail,
+                    ))]);
+                }
+            }
             // Two frames with the same id must not both insert. The guard
             // releases the id on every exit path, including failures, so a
             // failed commit can be retried.
@@ -388,6 +425,11 @@ async fn handle_frame(
             let sink = state.text.clone();
             let device_for_commit = device.clone();
             let text = commit.text.clone();
+            // Attachment commits insert the typed text followed by one absolute
+            // path per line. The sink composes it again with the dictionary
+            // applied to the text; both use the same helper, and history keeps
+            // the original (pre-dictionary) composed text like it does today.
+            let composed = crate::attachments::compose(&text, &attachments);
             // Resolve the foreground app before injection: the commit may move
             // focus (paste + Enter), and the label must describe the window the
             // text went to. A missing answer stays empty, never guessed.
@@ -406,10 +448,11 @@ async fn handle_frame(
                 }
             }
             let commit_started = SystemTime::now();
-            let outcome =
-                tokio::task::spawn_blocking(move || sink.commit(&device_for_commit, &text))
-                    .await
-                    .map_err(|e| SessionError::Task(e.to_string()))?;
+            let outcome = tokio::task::spawn_blocking(move || {
+                sink.commit_with_attachments(&device_for_commit, &text, &attachments)
+            })
+            .await
+            .map_err(|e| SessionError::Task(e.to_string()))?;
             if let Ok(elapsed) = commit_started.elapsed() {
                 if elapsed > Duration::from_secs(1) {
                     tracing::warn!(elapsed_ms = elapsed.as_millis(), "text insertion was slow");
@@ -430,7 +473,7 @@ async fn handle_frame(
                     device_name: &device.name,
                     app: focus.as_ref().map(|app| app.app.as_str()).unwrap_or(""),
                     title: focus.as_ref().and_then(|app| app.title.as_deref()),
-                    text: &commit.text,
+                    text: &composed,
                     status,
                 }),
             };
@@ -452,7 +495,8 @@ async fn handle_frame(
                 "text_commit",
                 Some(device),
                 serde_json::json!({
-                    "chars": commit.text.chars().count(),
+                    "chars": composed.chars().count(),
+                    "attachments": commit.attachments.len(),
                     "status": format!("{status:?}").to_lowercase(),
                 }),
             );
@@ -805,6 +849,17 @@ async fn handle_frame(
                     serde_json::json!({ "limit": limit, "entries": entries.len() }),
                 );
                 return Ok(vec![ControlMessage::HistoryList(HistoryList { entries })]);
+            }
+            if config.key == "attachments" {
+                // The phone composer asks for the host's attachment policy
+                // once after auth. Keeping it a request leaves the fixed
+                // auto_send/input_warning pair at session start untouched.
+                let (available, detail) =
+                    crate::attachments::availability(device, state.transfers().is_some());
+                return Ok(vec![ControlMessage::Config(Config {
+                    key: "attachments".into(),
+                    value: crate::attachments::config_json(available, detail),
+                })]);
             }
             if config.key == "control" {
                 match config.value.as_str() {

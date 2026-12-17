@@ -97,6 +97,12 @@ pub struct TextCommit {
     pub id: String,
     pub text: String,
     pub auto_send: bool,
+    /// Absolute paths of files the phone uploaded for this commit, in order.
+    /// The host appends one path per line after `text` and inserts the result
+    /// through the normal text pipeline. Empty for a text-only commit and for
+    /// older clients that predate the field.
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

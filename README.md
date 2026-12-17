@@ -22,6 +22,16 @@ What the phone does today:
 
 - **Text**: phone IME voice/keyboard → encrypted `text_commit` → PC insertion
   (clipboard+paste, Unicode typing or direct diff).
+- **Attachments**: the composer's `+` picks images, videos or any file (one
+  file ≤ 1 GB, up to three per draft). Each picked file uploads immediately
+  with the existing resumable `file_*` lane and the host returns its absolute
+  path in `file_result`; the chip stays in the composer until the draft is sent
+  or removed. Sending commits the typed text plus `attachments`; the host
+  appends one path per line and inserts the result through the same text
+  pipeline (current focus, HUD guard, history), and a paths-only send is valid.
+  The target app receives a text path, not an embedded media object; the files
+  stay in the PC's download directory. Requires the `text` + `files` scopes
+  (both granted by default).
 - **App switching**: the PC discovers its applications and the user ticks the
   ones to expose; the phone shows only `{id, name, icon?}` and sends
   `app_activate`. Linux resolves each `.desktop` `Icon=` through the icon theme
@@ -61,16 +71,20 @@ the virtual joystick, the letter keyboard page and the eight-tab navigation.
 The `InputBackend` clipboard primitives stay because paste-mode insertion uses
 them.
 
-**File transfer is hidden, not deleted.** The transfer/share code, `file_*`
-messages, the `files` scope and their tests all remain; the phone simply has no
-entry point for them yet, so they can be re-exposed without protocol work.
+**File upload is exposed through the composer; browsing/download is still
+hidden.** The `file_offer`/`file_chunk`/`file_complete` messages and their tests
+now back the attachment picker, including `.part` resume and BLAKE3
+verification. The PC → phone shared folder (`file_list`/`file_fetch`) still has
+no phone entry point.
 
 `PROTOCOL_VERSION` is **6**: v6 adds the WebRTC media plane (`rtc_offer`,
 `rtc_answer`, `rtc_error`, `rtc_stop`), the `video` device scope, H.264 screen
 video and RTC Opus audio with the v4 `/ws/media` audio lane as fallback. v5
 removed live text (the `text_live_v1` capability, the `text_bind`/`text_target`/
 `text_sync` message family and the `fields` scope) along with the
-`live_id`/`force`/`composing`/`seq` fields on the text messages.
+`live_id`/`force`/`composing`/`seq` fields on the text messages. The optional
+`text_commit.attachments` field and the `config {key:"attachments"}` request
+are additive, so the version stays 6.
 
 What is implemented:
 
@@ -214,7 +228,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --exclude palmpad-desktop   # live audio tests need pw-record or parec
 cargo test --workspace --exclude palmpad-desktop --all-features  # includes H.264/Opus RTC tests
-cd web && npm run check && npm test && npm run build           # 117 tests
+cd web && npm run check && npm test && npm run build           # 163 tests
 
 # Discovery smoke test: start the server in one terminal, then
 cargo run -p palmpad-cli -- 0.0.0.0:12000
@@ -227,7 +241,7 @@ scripts/verify-bundle.sh
 
 The workspace test suite passes today (a few live audio tests are ignored
 without `pw-record`/`parec`; linking `palmpad-desktop` needs the
-`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 117 web
+`libxkbcommon-x11` dev symlink described in `docs/packaging.md`), and 163 web
 tests run. See `docs/m1-status.md`, `docs/m2-status.md`, `docs/m3-status.md`
 and `docs/protocol.md` for usage and limits; `docs/packaging.md` covers the
 installers and `docs/plan-status.md` audits every milestone. Live GNOME portal
@@ -238,9 +252,9 @@ screen to share).
 
 - Default voice input is still the phone IME; there is no ASR pipeline in this
   workspace any more.
-- The phone UI is deliberately single-screen; file transfer and clipboard
-  controls are not exposed, though their implementation (files) or primitives
-  (clipboard) remain.
+- The phone UI is deliberately single-screen; the composer can upload
+  attachments, but the PC → phone file browser and clipboard controls are not
+  exposed (their implementation or primitives remain).
 - The WeChat mini program is **not** in the MVP. The LAN `ws://` exception is
   documented for a future text/control/files companion, not for audio.
 - No production deployment is performed by this workspace.

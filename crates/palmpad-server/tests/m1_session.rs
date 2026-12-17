@@ -194,6 +194,7 @@ async fn first_pairing_then_text_commit_is_idempotent() {
         id: "commit-1".into(),
         text: "你好，电脑".into(),
         auto_send: true,
+        attachments: vec![],
     };
     send_lane(
         &mut ws,
@@ -288,6 +289,7 @@ async fn paired_device_reconnects_with_ik() {
             id: "commit-2".into(),
             text: "reconnect works".into(),
             auto_send: false,
+            attachments: vec![],
         }),
     )
     .await;

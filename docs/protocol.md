@@ -114,7 +114,7 @@ All messages are defined in `crates/palmpad-core/src/protocol.rs`.
 | type | direction | fields |
 |---|---|---|
 | `text_preview` | phone → PC | `id`, `text` |
-| `text_commit` | phone → PC | `id`, `text`, `auto_send` |
+| `text_commit` | phone → PC | `id`, `text`, `auto_send`, `attachments?` |
 | `text_result` | PC → phone | `id`, `status` (`inserted`/`command`/`failed`), `detail?`, `app?`, `entry_id?`, `at?` |
 
 `text_preview` may arrive at IME frequency. It is not persisted and does not
@@ -126,6 +126,19 @@ may be retried with the same id (nothing was inserted).
 time (empty/absent when the platform cannot tell, e.g. native Wayland). When
 the host stores send history, `entry_id` and `at` (Unix milliseconds) identify
 the row so the phone can insert it without asking again.
+
+`attachments` is an optional, additive list of **absolute paths** the phone got
+from `file_result.path` after uploading files for this commit. The host builds
+the inserted text as `text.trim_end()` followed by one path per line (paths
+only when `text` is blank), then hands that string to the normal text pipeline.
+The target application therefore receives text, not a media object. The field
+is accepted only when the device has `text` + `files` and a transfer root is
+configured; at most 3 paths are accepted, each non-empty, ≤ 4096 characters,
+single-line (no CR/LF/NUL), absolute, without `.`/`..` components and inside
+the host's download root. Attachment commits never run configured commands (a
+command action would replace the message and drop the media), while the
+dictionary rewrites only `text`, never the paths. A host that predates the
+field ignores it.
 
 ### History
 
@@ -224,8 +237,12 @@ not extracted there yet). `status` is `launched` or a readable failure.
 | `file_list_result` | PC → phone | `entries` (`name`, `size`, `modified`, `dir`), `detail?` |
 | `file_fetch` | phone → PC | `id`, `name`, `path?` (folder containing `name`) |
 
-- File transfer is currently **hidden in the phone UI but fully implemented**;
-  the messages below stay stable so it can be re-exposed without protocol work.
+- **Uploads back the phone's attachment composer; browsing/download stays
+  hidden.** The `+` picker starts `file_offer`/`file_chunk`/`file_complete` as
+  each file is chosen; the returned absolute `path` values are held in the
+  composer and committed in `text_commit.attachments`. The PC → phone shared
+  folder (`file_list`/`file_fetch`) still has no phone entry point, so those
+  messages stay stable for a future UI.
 - Chunk size is chosen by the phone; the server accepts at most 4 MiB per
   chunk and 8 GiB per file. The server writes the chunk, then acks;
   `file_complete` flushes with `sync_all()` before hashing.
@@ -243,6 +260,26 @@ not extracted there yet). `status` is `launched` or a readable failure.
 - `file_complete` verifies BLAKE3 (64 hex chars); a size or hash mismatch
   deletes the `.part` file and returns `failed`. Names are reduced to their
   final path component, sanitised, and made unique before the atomic rename.
+
+### Attachments (phone composer)
+
+The phone asks for the host's policy with
+`config {key:"attachments", value:"on"}` after `auth_ok`. The host replies
+`config {key:"attachments", value:{available, max_files, max_bytes, detail}}`.
+`available` requires the device's `text` + `files` scopes and a configured
+transfer root; `max_files` is 3 and `max_bytes` is 1 GiB for the composer (the
+transfer lane itself still accepts up to 8 GiB); `detail` explains an
+unavailable host in Chinese. A host that predates the request echoes the
+unknown config; the phone treats attachments as unavailable and shows the
+reason when `+` is tapped.
+
+The flow is upload-then-commit: a file is saved under the host's download root
+and its absolute path appears in `file_result.path`; the phone keeps that path
+with the draft and sends it in `text_commit.attachments` when the user sends,
+and the host inserts the composed text. Upload success alone does not insert
+anything. A failed commit inserts nothing, so the phone keeps its draft and
+paths and may retry; successful commits are cached by `(device, commit id)`
+exactly like text-only commits.
 
 ### Audio (legacy WebSocket fallback)
 
@@ -501,6 +538,9 @@ used for the QR URI, mDNS SRV and beacon reply.
   negotiation. The PWA and the native shell are bundled with the same version
   as the server they connect to, so this only matters for stale pages.
 - New optional fields are additive; unknown fields are ignored by both sides.
+  The optional `text_commit.attachments` field and the
+  `config {key:"attachments"}` request/reply are additive, so they do not bump
+  the version.
 - Removing a field or changing semantics bumps the protocol version.
 
 ---

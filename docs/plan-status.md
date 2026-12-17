@@ -71,7 +71,7 @@ audio continuity, and Windows `ShellExecuteW` runtime behaviour.
 | macOS CGEvent | implemented, unverified at runtime | `macos.rs`; `cargo check/clippy --target aarch64-apple-darwin` clean; focus fingerprint needs Accessibility |
 | SQLite device registry | done | `store.rs` reopen/revoke tests |
 | PWA (pair, SAS, text, reconnect) | done | `web/src/lib/*`, `npm test`, `npm run build` |
-| PWA remote/files/clipboard tabs | superseded by the v2 consolidation: single home screen; files UI hidden, clipboard UI removed |
+| PWA remote/files/clipboard tabs | superseded by the v2 consolidation: single home screen; uploads live in the composer as attachments, the PC → phone file browser and clipboard UI remain removed |
 | PWA preview tab | removed in v2 |
 | Rust↔TS cross-language tests | done | `web/tests/cross-language.test.ts` |
 | Android native shell | partial | Tauri v2 debug APK built; emulator verified XX pairing, text commit, IK reconnect. Transport still in WebView; QR scan/foreground service/Rust host pending |

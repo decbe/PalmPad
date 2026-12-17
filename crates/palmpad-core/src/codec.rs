@@ -39,11 +39,52 @@ mod tests {
             id: "8f14e45f".into(),
             text: "你好，PalmPad".into(),
             auto_send: true,
+            attachments: vec![],
         });
 
         let bytes = encode_control(&msg).expect("encode");
         let decoded = decode_control(&bytes).expect("decode");
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn text_commit_keeps_attachment_paths_in_order() {
+        let msg = ControlMessage::TextCommit(TextCommit {
+            id: "8f14e45f".into(),
+            text: "看看这两张图".into(),
+            auto_send: false,
+            attachments: vec![
+                "/home/me/Downloads/PalmPad/a.png".into(),
+                "/home/me/Downloads/PalmPad/b (1).jpg".into(),
+            ],
+        });
+
+        let bytes = encode_control(&msg).expect("encode");
+        let decoded = decode_control(&bytes).expect("decode");
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn text_commit_without_attachments_decodes_as_empty() {
+        // A v6 client that predates the field sends the same map without it.
+        let mut bytes = Vec::new();
+        rmp::encode::write_map_len(&mut bytes, 4).unwrap();
+        rmp::encode::write_str(&mut bytes, "type").unwrap();
+        rmp::encode::write_str(&mut bytes, "text_commit").unwrap();
+        rmp::encode::write_str(&mut bytes, "id").unwrap();
+        rmp::encode::write_str(&mut bytes, "old-1").unwrap();
+        rmp::encode::write_str(&mut bytes, "text").unwrap();
+        rmp::encode::write_str(&mut bytes, "旧客户端").unwrap();
+        rmp::encode::write_str(&mut bytes, "auto_send").unwrap();
+        rmp::encode::write_bool(&mut bytes, false).unwrap();
+
+        match decode_control(&bytes).expect("decode") {
+            ControlMessage::TextCommit(commit) => {
+                assert_eq!(commit.id, "old-1");
+                assert!(commit.attachments.is_empty());
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 
     #[test]

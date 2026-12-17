@@ -636,6 +636,27 @@ impl TextSink for CommandTextSink {
         }
         self.inner.commit(device, &rewritten)
     }
+
+    fn commit_with_attachments(
+        &self,
+        device: &Device,
+        text: &str,
+        attachments: &[String],
+    ) -> TextOutcome {
+        if attachments.is_empty() {
+            return self.commit(device, text);
+        }
+        // A command action replaces the whole commit and would silently drop
+        // the media, so attachment commits never run commands. The dictionary
+        // still applies, but only to the typed text: paths are appended
+        // verbatim afterwards and must not be rewritten.
+        let rewritten = match self.pipeline.lock() {
+            Ok(pipeline) => pipeline.apply_dictionary(text),
+            Err(_) => text.to_owned(),
+        };
+        let combined = crate::attachments::compose(&rewritten, attachments);
+        self.inner.commit(device, &combined)
+    }
 }
 
 /// Load `dictionary.json` and `commands.json` from `dir` when present.
@@ -893,6 +914,41 @@ mod tests {
         let device = Device::new("phone", vec![1u8; 32]);
         assert_eq!(sink.commit(&device, "写扣的"), TextOutcome::Inserted);
         assert_eq!(inner.commits(), vec!["写code"]);
+    }
+
+    #[test]
+    fn attachments_skip_commands_and_keep_paths_verbatim() {
+        use crate::text::RecordingTextSink;
+        let backend = Arc::new(RecordingBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let inner = Arc::new(RecordingTextSink::new());
+        let sink = CommandTextSink::new(
+            Arc::new(Mutex::new(CommandPipeline::new(
+                dictionary(&[("literal", "扣的", "code")]),
+                vec![command("prefix", "say ", "key", "\"{content}\", enter")],
+            ))),
+            Arc::new(CommandRunner::new(backend.clone())),
+            inner.clone(),
+        );
+        let device = Device::new("phone", vec![2u8; 32]);
+        let paths = vec!["/home/me/Downloads/PalmPad/say hello.png".to_owned()];
+
+        assert_eq!(
+            sink.commit_with_attachments(&device, "say 扣的", &paths),
+            TextOutcome::Inserted
+        );
+
+        // The dictionary rewrote the typed text, the prefix command did not
+        // run, and the path (which itself starts with "say ") stayed raw.
+        assert_eq!(
+            inner.commits(),
+            vec!["say code\n/home/me/Downloads/PalmPad/say hello.png"]
+        );
+        assert!(backend.calls.lock().unwrap().is_empty());
+
+        // Without attachments the same text still runs the command.
+        assert_eq!(sink.commit(&device, "say 扣的"), TextOutcome::Command);
     }
 
     #[test]

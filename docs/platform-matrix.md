@@ -17,12 +17,13 @@ hardware".
 | Capability | Windows | macOS | Linux X11 | Linux Wayland | iOS native | Android native | PWA |
 |---|---|---|---|---|---|---|---|
 | Text paste | ✅ SendInput + clipboard | ✅ CGEvent + clipboard | ✅ XTest + clipboard | ✅ wl-clipboard + uinput paste | ✅ host API | ✅ host API | ✅ (HTTP: clipboard restricted) |
+| Attachment composer | ✅ upload + path text | ✅ upload + path text | ✅ upload + path text | ✅ upload + path text | n/a (phone is client) | n/a | ✅ (uploads via control lane) |
 | Unicode typing | ✅ SendInput | ✅ CGEvent | ⚠️ xdotool/wtype | ⚠️ wtype/uinput keymap | ✅ host API | ✅ host API | ❌ |
 | Direct preview typing | ✅ | ✅ | ⚠️ | ❌/limited | ✅ host API | ✅ host API | ❌ |
 | Key/mouse injection | ✅ | ✅ Accessibility | ✅ XTest/uinput | ✅ uinput | n/a (phone is client) | n/a | n/a |
 | Focus detection | ✅ GetForegroundWindow + GetGUIThreadInfo | ✅ AXUIElement | ✅ `_NET_ACTIVE_WINDOW` | ⚠️ compositor/AT-SPI | n/a | n/a | n/a |
 | Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context |
-| Clipboard image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ |
+| Clipboard image | ❌ not implemented | ❌ | ❌ | ❌ | n/a | n/a | n/a |
 | Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames |
 | System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | RTC Opus (legacy WS fallback) |
 | Screen video (RTC) | ❌ not wired | ❌ not wired | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 |

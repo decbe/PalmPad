@@ -19,6 +19,25 @@ pub trait TextSink: Send + Sync {
     fn preview(&self, device: &Device, id: &str, text: &str);
     fn commit(&self, device: &Device, text: &str) -> TextOutcome;
 
+    /// Commit typed text plus the absolute paths of files the phone uploaded.
+    ///
+    /// The default stays on the text primitive: the paths are appended with
+    /// [`crate::attachments::compose`] and inserted as ordinary text, so a
+    /// backend that only knows how to type text needs no new capability. The
+    /// command layer overrides this so commands never swallow the media and the
+    /// dictionary only rewrites the typed text.
+    fn commit_with_attachments(
+        &self,
+        device: &Device,
+        text: &str,
+        attachments: &[String],
+    ) -> TextOutcome {
+        if attachments.is_empty() {
+            return self.commit(device, text);
+        }
+        self.commit(device, &crate::attachments::compose(text, attachments))
+    }
+
     /// Configured insertion primitive. `None` keeps commit on clipboard paste,
     /// which works for every script.
     fn insert_mode(&self) -> Option<TextMode> {
@@ -225,6 +244,38 @@ mod tests {
         );
         assert_eq!(sink.commit(&device, "你好"), TextOutcome::Inserted);
         assert_eq!(sink.commits(), vec!["你好"]);
+    }
+
+    #[test]
+    fn default_commit_appends_attachment_paths_as_text() {
+        let sink = RecordingTextSink::new();
+        let device = Device::new("phone", vec![6u8; 32]);
+        let paths = vec![
+            "/home/me/Downloads/PalmPad/a.png".to_owned(),
+            "/home/me/Downloads/PalmPad/b.pdf".to_owned(),
+        ];
+
+        assert_eq!(
+            sink.commit_with_attachments(&device, "看看这两个", &paths),
+            TextOutcome::Inserted
+        );
+        assert_eq!(
+            sink.commits(),
+            vec!["看看这两个\n/home/me/Downloads/PalmPad/a.png\n/home/me/Downloads/PalmPad/b.pdf"]
+        );
+
+        // Only paths is a valid commit: the composer allows media without text.
+        let sink = RecordingTextSink::new();
+        sink.commit_with_attachments(&device, "", &paths);
+        assert_eq!(
+            sink.commits(),
+            vec!["/home/me/Downloads/PalmPad/a.png\n/home/me/Downloads/PalmPad/b.pdf"]
+        );
+
+        // No attachments keeps the old path byte for byte.
+        let sink = RecordingTextSink::new();
+        sink.commit_with_attachments(&device, "hello\n", &[]);
+        assert_eq!(sink.commits(), vec!["hello\n"]);
     }
 }
 

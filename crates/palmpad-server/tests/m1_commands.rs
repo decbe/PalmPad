@@ -267,6 +267,7 @@ async fn commit(
             id: id.into(),
             text: text.into(),
             auto_send: true,
+            attachments: vec![],
         }),
     )
     .await;

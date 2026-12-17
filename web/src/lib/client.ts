@@ -116,6 +116,10 @@ export interface UploadOptions {
   chunkSize?: number;
   onProgress?: (sent: number, total: number) => void;
   signal?: AbortSignal;
+  /** Reuse a hash computed by a previous attempt; skips a full re-read. */
+  hash?: string;
+  /** Called with the BLAKE3 the offer uses, so a retry can cache it. */
+  onHash?: (hash: string) => void;
 }
 
 export interface UploadResult {
@@ -317,6 +321,9 @@ export class PalmpadClient {
     if (config.type !== "config") {
       throw new Error(`expected config, got ${String(config.type)}`);
     }
+    // The first config is normally `auto_send`, but forward every key: the
+    // phone's UI must see the host-owned mode before `connect()` resolves.
+    this.handlers.onConfig?.(String(config.key ?? ""), config.value);
 
     const serverPublicKey =
       noise.remoteStaticKey ?? options.serverPublicKey;
@@ -342,6 +349,9 @@ export class PalmpadClient {
     this.sendLane({ type: "config", key: "telemetry", value: "on" });
     // The app shortcut row is a PC-owned list; only ids and names come back.
     this.sendLane({ type: "config", key: "apps", value: "on" });
+    // Attachment support/limits are host policy; the reply enables the
+    // composer picker and carries max_files/max_bytes.
+    this.sendLane({ type: "config", key: "attachments", value: "on" });
     // Recent sent-text history lives on the host; this is the first page.
     this.requestHistory(80);
     this.handlers.onState?.("connected");
@@ -359,7 +369,12 @@ export class PalmpadClient {
     this.sendLane(message);
   }
 
-  async commit(id: string, text: string, autoSend: boolean): Promise<CommitResult> {
+  async commit(
+    id: string,
+    text: string,
+    autoSend: boolean,
+    attachments: string[] = [],
+  ): Promise<CommitResult> {
     if (!this.tx) throw new Error("not connected");
 
     const existing = this.pendingText.get(id);
@@ -376,12 +391,16 @@ export class PalmpadClient {
       this.pendingText.set(id, { resolve, reject, timer });
     });
 
-    this.sendLane({
+    const message: WireMessage = {
       type: "text_commit",
       id,
       text,
       auto_send: autoSend,
-    });
+    };
+    // Keep text-only commits byte-identical to the pre-attachment protocol;
+    // the host defaults a missing field to an empty list.
+    if (attachments.length > 0) message.attachments = attachments;
+    this.sendLane(message);
     return result;
   }
 
@@ -601,9 +620,25 @@ export class PalmpadClient {
     const total = file.size;
     const channel = new TransferChannel();
     this.transfers.set(id, channel);
+    let offered = false;
+    const onAbort = () => {
+      try {
+        if (offered) this.cancelFile(id);
+      } finally {
+        channel.fail(new Error("upload cancelled"));
+      }
+    };
+    if (options.signal?.aborted) {
+      this.transfers.delete(id);
+      throw new Error("upload cancelled");
+    }
+    options.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const hash = await hashFile(file, chunkSize);
+      const hash = options.hash ?? (await hashFile(file, chunkSize, options.signal));
+      options.onHash?.(hash);
+      if (options.signal?.aborted) throw new Error("upload cancelled");
+      offered = true;
       this.sendLane({
         type: "file_offer",
         id,
@@ -646,6 +681,7 @@ export class PalmpadClient {
       }
       return fileResult(message);
     } finally {
+      options.signal?.removeEventListener("abort", onAbort);
       this.transfers.delete(id);
     }
   }
@@ -1242,9 +1278,14 @@ class TransferChannel {
   }
 }
 
-async function hashFile(file: File, blockSize: number): Promise<string> {
+async function hashFile(
+  file: File,
+  blockSize: number,
+  signal?: AbortSignal,
+): Promise<string> {
   const hasher = blake3.create();
   for (let offset = 0; offset < file.size; offset += blockSize) {
+    if (signal?.aborted) throw new Error("upload cancelled");
     const end = Math.min(offset + blockSize, file.size);
     const block = new Uint8Array(await file.slice(offset, end).arrayBuffer());
     hasher.update(block);

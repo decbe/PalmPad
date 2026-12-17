@@ -119,7 +119,7 @@ Each paired phone has a static X25519 keypair and a device record:
 
 - New devices get the scopes the single-screen phone uses; `video` is **not**
   granted by default and must be enabled explicitly per device. The `files`
-  scope is retained for the hidden transfer feature; the `apps` scope only
+  scope gates uploads and the attachment composer; the `apps` scope only
   allows activating ids the PC user selected, so it grants no new capability on
   its own.
 - The phone never gets the ability to create or modify commands. It can execute
@@ -134,6 +134,15 @@ Each paired phone has a static X25519 keypair and a device record:
 - Transfer ids are client-chosen, so the server binds every upload and download
   to the device that created it: only that device may chunk, complete, cancel or
   ack, and `file_ack`/`file_cancel` also require the `files` scope.
+- Attachment commits (`text_commit.attachments`) require both `text` and
+  `files`. The host accepts at most 3 paths; each must be absolute, non-empty,
+  at most 4096 characters, single-line (no CR/LF/NUL), free of `.`/`..`
+  components and inside the host's own download root, so the field can only
+  reference files the host just received. The composed text is inserted into
+  the focused app exactly like ordinary text; a chat target therefore sees the
+  PC's absolute path (including the download directory), which is the
+  documented behavior of this feature. Attachment commits do not run
+  configured commands, and the dictionary rewrites only the typed text.
 
 ### Control lease
 
@@ -151,8 +160,8 @@ demo.
 - Device administration (`GET /devices`, scope replacement, revoke) is
   loopback-only; revoking a device drops its open session on the next frame.
 - Every pairing, permission denial, control takeover, scope change, revoke,
-  text commit, file offer/result, app activation and audio start/stop is appended
-  to `audit.jsonl` (JSON Lines,
+  text commit (including its attachment count), file offer/result, app
+  activation and audio start/stop is appended to `audit.jsonl` (JSON Lines,
   under the data dir). Entries carry a timestamp, device id/name and a small
   detail object; text and file bytes are never logged.
 - Media lanes are authorized by one-time tickets (60 s, single use, bound to the

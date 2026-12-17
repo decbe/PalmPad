@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
     decode_control, encode_control, Auth, AuthChallenge, ClientRole, Config, ControlMessage,
     FileAccept, FileAck, FileCancel, FileChunk, FileComplete, FileOffer, FileResult, FileStatus,
-    Hello, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseEvent, TextStatus,
+    Hello, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseEvent, TextResult, TextStatus,
     PROTOCOL_VERSION,
 };
 use palmpad_crypto::{Direction, Handshake, LaneCipher, StaticKeypair};
@@ -68,6 +68,7 @@ struct TestServer {
     url: String,
     state: Arc<AppState>,
     input: Arc<MockInput>,
+    text: Arc<RecordingTextSink>,
     downloads: std::path::PathBuf,
     audit: std::path::PathBuf,
 }
@@ -89,12 +90,13 @@ async fn start() -> TestServer {
     let downloads = temp_dir("downloads");
     let audit = temp_dir("audit").join("audit.jsonl");
     let approver: Arc<dyn PairingApprover> = Arc::new(AutoApprover);
+    let text = Arc::new(RecordingTextSink::new());
     let state = AppState::new(
         addr.ip().to_string(),
         addr.port(),
         Arc::new(MemoryDeviceStore::new()),
         input.clone(),
-        Arc::new(RecordingTextSink::new()),
+        text.clone(),
         approver,
     );
     state.configure_downloads(&downloads).unwrap();
@@ -109,6 +111,7 @@ async fn start() -> TestServer {
         url: format!("ws://{addr}/ws/control"),
         state,
         input,
+        text,
         downloads,
         audit,
     }
@@ -638,6 +641,7 @@ async fn scope_edits_apply_on_the_next_connection() {
             id: "after-scope-edit".into(),
             text: "should not insert".into(),
             auto_send: true,
+            attachments: vec![],
         }),
     )
     .await;
@@ -683,6 +687,7 @@ async fn scope_edits_apply_without_reconnect() {
             id: "live-scope-denied".into(),
             text: "should not insert".into(),
             auto_send: true,
+            attachments: vec![],
         }),
     )
     .await;
@@ -706,6 +711,7 @@ async fn scope_edits_apply_without_reconnect() {
             id: "live-scope-granted".into(),
             text: "inserted".into(),
             auto_send: true,
+            attachments: vec![],
         }),
     )
     .await;
@@ -973,6 +979,231 @@ async fn app_shortcuts_follow_the_pc_selection() {
         }
         other => panic!("expected app result, got {other:?}"),
     }
+
+    let _ = std::fs::remove_dir_all(&server.downloads);
+    let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());
+}
+
+/// Upload one small file through the real chunked path and return its saved
+/// absolute path, exactly as the phone receives it in `file_result`.
+async fn upload_file(
+    ws: &mut Ws,
+    tx: &mut LaneCipher,
+    rx: &mut LaneCipher,
+    id: &str,
+    name: &str,
+    body: &[u8],
+) -> String {
+    let hash = blake3::hash(body).to_hex().to_string();
+    send_lane(
+        ws,
+        tx,
+        &ControlMessage::FileOffer(FileOffer {
+            id: id.into(),
+            name: name.into(),
+            size: body.len() as u64,
+            mime: Some("application/octet-stream".into()),
+            hash: Some(hash.clone()),
+        }),
+    )
+    .await;
+    match recv_lane(ws, rx).await {
+        ControlMessage::FileAccept(FileAccept { offset, .. }) => assert_eq!(offset, 0),
+        other => panic!("expected file accept, got {other:?}"),
+    }
+    send_lane(
+        ws,
+        tx,
+        &ControlMessage::FileChunk(FileChunk {
+            id: id.into(),
+            offset: 0,
+            data: body.to_vec(),
+        }),
+    )
+    .await;
+    match recv_lane(ws, rx).await {
+        ControlMessage::FileAck(FileAck { offset, .. }) => assert_eq!(offset, body.len() as u64),
+        other => panic!("expected file ack, got {other:?}"),
+    }
+    send_lane(
+        ws,
+        tx,
+        &ControlMessage::FileComplete(FileComplete {
+            id: id.into(),
+            hash,
+        }),
+    )
+    .await;
+    match recv_lane(ws, rx).await {
+        ControlMessage::FileResult(FileResult {
+            status: FileStatus::Done,
+            path: Some(path),
+            ..
+        }) => path,
+        other => panic!("expected completed file, got {other:?}"),
+    }
+}
+
+async fn attachment_config(
+    ws: &mut Ws,
+    tx: &mut LaneCipher,
+    rx: &mut LaneCipher,
+) -> serde_json::Value {
+    send_lane(
+        ws,
+        tx,
+        &ControlMessage::Config(Config {
+            key: "attachments".into(),
+            value: serde_json::json!("on"),
+        }),
+    )
+    .await;
+    match recv_lane(ws, rx).await {
+        ControlMessage::Config(config) => {
+            assert_eq!(config.key, "attachments");
+            config.value
+        }
+        other => panic!("expected attachments config, got {other:?}"),
+    }
+}
+
+async fn commit(
+    ws: &mut Ws,
+    tx: &mut LaneCipher,
+    rx: &mut LaneCipher,
+    id: &str,
+    text: &str,
+    attachments: Vec<String>,
+) -> TextResult {
+    send_lane(
+        ws,
+        tx,
+        &ControlMessage::TextCommit(palmpad_core::TextCommit {
+            id: id.into(),
+            text: text.into(),
+            auto_send: false,
+            attachments,
+        }),
+    )
+    .await;
+    match recv_lane(ws, rx).await {
+        ControlMessage::TextResult(result) => result,
+        other => panic!("expected text result, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn attachment_config_reports_limits_and_permission_reasons() {
+    let server = start().await;
+    let keys = StaticKeypair::generate().unwrap();
+    let (mut ws, mut tx, mut rx, device_id) = pair(&server, &keys).await;
+
+    let value = attachment_config(&mut ws, &mut tx, &mut rx).await;
+    assert_eq!(value["available"], serde_json::json!(true));
+    assert_eq!(value["max_files"], serde_json::json!(3));
+    assert_eq!(value["max_bytes"], serde_json::json!(1024u64 * 1024 * 1024));
+    assert!(value["detail"].is_null());
+
+    server
+        .state
+        .set_scopes(&device_id, &["text".into()])
+        .unwrap();
+    let value = attachment_config(&mut ws, &mut tx, &mut rx).await;
+    assert_eq!(value["available"], serde_json::json!(false));
+    assert_eq!(value["detail"], serde_json::json!("电脑未授予文件权限"));
+
+    server
+        .state
+        .set_scopes(&device_id, &["files".into()])
+        .unwrap();
+    let value = attachment_config(&mut ws, &mut tx, &mut rx).await;
+    assert_eq!(value["available"], serde_json::json!(false));
+    assert_eq!(value["detail"], serde_json::json!("电脑未授予文本权限"));
+
+    let _ = std::fs::remove_dir_all(&server.downloads);
+    let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());
+}
+
+#[tokio::test]
+async fn commit_inserts_the_typed_text_and_uploaded_absolute_paths() {
+    let server = start().await;
+    let keys = StaticKeypair::generate().unwrap();
+    let (mut ws, mut tx, mut rx, device_id) = pair(&server, &keys).await;
+
+    let path = upload_file(&mut ws, &mut tx, &mut rx, "a1", "photo.png", b"png-bytes").await;
+    assert!(
+        std::path::Path::new(&path).is_absolute(),
+        "the phone inserts this path verbatim: {path}"
+    );
+
+    let result = commit(
+        &mut ws,
+        &mut tx,
+        &mut rx,
+        "attach-1",
+        "看看这个",
+        vec![path.clone()],
+    )
+    .await;
+    assert_eq!(result.status, TextStatus::Inserted, "{result:?}");
+    assert_eq!(
+        server.text.commits(),
+        vec![format!("看看这个\n{path}")],
+        "the typed text comes first, then one absolute path per line"
+    );
+
+    // Media without text is valid: the composed message is just the path.
+    let empty_text = commit(
+        &mut ws,
+        &mut tx,
+        &mut rx,
+        "attach-2",
+        "",
+        vec![path.clone()],
+    )
+    .await;
+    assert_eq!(empty_text.status, TextStatus::Inserted, "{empty_text:?}");
+    assert_eq!(server.text.commits().last(), Some(&path));
+
+    // Paths are client input: outside the transfer root, relative, and more
+    // than the advertised count are refused without inserting anything.
+    for (id, attachments) in [
+        ("bad-outside", vec!["/etc/passwd".to_owned()]),
+        ("bad-relative", vec!["Downloads/PalmPad/a.png".to_owned()]),
+        (
+            "bad-count",
+            vec![path.clone(), path.clone(), path.clone(), path.clone()],
+        ),
+    ] {
+        let result = commit(&mut ws, &mut tx, &mut rx, id, "nope", attachments).await;
+        assert_eq!(result.status, TextStatus::Failed, "{id}: {result:?}");
+        assert!(
+            result.detail.as_deref().unwrap_or("").contains("附件"),
+            "{id}: {result:?}"
+        );
+    }
+    assert_eq!(
+        server.text.commits().len(),
+        2,
+        "rejected attachments must not reach the sink"
+    );
+
+    // Revoking the files scope is re-read on the next frame.
+    server
+        .state
+        .set_scopes(&device_id, &["text".into()])
+        .unwrap();
+    let denied = commit(
+        &mut ws,
+        &mut tx,
+        &mut rx,
+        "attach-denied",
+        "nope",
+        vec![path.clone()],
+    )
+    .await;
+    assert_eq!(denied.status, TextStatus::Failed, "{denied:?}");
+    assert!(denied.detail.unwrap().contains("文件权限"));
 
     let _ = std::fs::remove_dir_all(&server.downloads);
     let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());

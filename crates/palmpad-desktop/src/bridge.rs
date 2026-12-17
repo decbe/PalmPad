@@ -173,6 +173,20 @@ impl HudTextSink {
             focus,
         }
     }
+
+    /// Commits while one of PalmPad's own windows owns the keyboard would land
+    /// inside PalmPad instead of the user's target. The phone keeps the draft
+    /// on this failure, so it can click the target field and send again.
+    fn focus_blocked() -> TextOutcome {
+        TextOutcome::Failed("电脑焦点在 PalmPad 窗口上，请先在电脑上点一下要输入的位置".into())
+    }
+
+    fn after(&self, outcome: TextOutcome) -> TextOutcome {
+        if !matches!(outcome, TextOutcome::Failed(_)) {
+            let _ = self.events.try_send(UiEvent::HudPreview(String::new()));
+        }
+        outcome
+    }
 }
 
 impl TextSink for HudTextSink {
@@ -183,20 +197,81 @@ impl TextSink for HudTextSink {
 
     fn commit(&self, device: &Device, text: &str) -> TextOutcome {
         if self.focus.blocked() {
-            // The phone keeps the draft on a failed result, so the user can
-            // click the target field and send again.
-            return TextOutcome::Failed(
-                "电脑焦点在 PalmPad 窗口上，请先在电脑上点一下要输入的位置".into(),
-            );
+            return Self::focus_blocked();
         }
         let outcome = self.inner.commit(device, text);
-        if !matches!(outcome, TextOutcome::Failed(_)) {
-            let _ = self.events.try_send(UiEvent::HudPreview(String::new()));
+        self.after(outcome)
+    }
+
+    fn commit_with_attachments(
+        &self,
+        device: &Device,
+        text: &str,
+        attachments: &[String],
+    ) -> TextOutcome {
+        if self.focus.blocked() {
+            return Self::focus_blocked();
         }
-        outcome
+        let outcome = self
+            .inner
+            .commit_with_attachments(device, text, attachments);
+        self.after(outcome)
     }
 
     fn insert_mode(&self) -> Option<TextMode> {
         self.inner.insert_mode()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palmpad_server::RecordingTextSink;
+
+    fn hud(
+        focus: ShellFocus,
+    ) -> (
+        HudTextSink,
+        Arc<RecordingTextSink>,
+        async_channel::Receiver<UiEvent>,
+    ) {
+        let inner = Arc::new(RecordingTextSink::new());
+        let (events, receiver) = async_channel::unbounded();
+        (
+            HudTextSink::new(inner.clone(), events, focus),
+            inner,
+            receiver,
+        )
+    }
+
+    #[test]
+    fn attachments_are_blocked_while_palmpad_owns_focus() {
+        let focus = ShellFocus::new();
+        focus.observe_main(true);
+        let (sink, inner, _events) = hud(focus);
+        let device = Device::new("phone", vec![9u8; 32]);
+
+        let outcome = sink.commit_with_attachments(&device, "看看", &["/tmp/palmpad/a.png".into()]);
+
+        assert!(matches!(outcome, TextOutcome::Failed(_)));
+        assert!(inner.commits().is_empty());
+    }
+
+    #[test]
+    fn attachments_reach_the_inner_sink_and_clear_the_hud_preview() {
+        let (sink, inner, events) = hud(ShellFocus::new());
+        let device = Device::new("phone", vec![9u8; 32]);
+
+        let outcome = sink.commit_with_attachments(&device, "看看", &["/tmp/palmpad/a.png".into()]);
+
+        assert_eq!(outcome, TextOutcome::Inserted);
+        assert_eq!(inner.commits(), vec!["看看\n/tmp/palmpad/a.png"]);
+        let mut cleared = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, UiEvent::HudPreview(text) if text.is_empty()) {
+                cleared = true;
+            }
+        }
+        assert!(cleared, "a successful commit must clear the HUD preview");
     }
 }
