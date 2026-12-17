@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::asr::{
+    AsrEngine, AsrError, AsrStatus, MAX_ASR_AUDIO_MS, MAX_ASR_PCM_BYTES, MIN_ASR_PCM_BYTES,
+};
 use palmpad_core::{ControlMessage, ErrorMessage, TextResult};
 use palmpad_crypto::Identity;
 use palmpad_input::InputBackend;
@@ -19,6 +22,7 @@ use crate::pairing::{
 use crate::settings::Settings;
 use crate::share::ShareFolder;
 use crate::text::TextSink;
+use crate::tls::CaBundle;
 use crate::transfer::TransferManager;
 
 const MAX_REMEMBERED_RESULTS: usize = 4096;
@@ -71,6 +75,20 @@ struct MediaTicket {
 struct FetchAck {
     device_id: String,
     sender: tokio::sync::oneshot::Sender<u64>,
+}
+
+/// PCM being captured for one device's `asr_start` .. `asr_stop`.
+struct AsrCapture {
+    id: String,
+    generation: u64,
+    pcm: Vec<u8>,
+}
+
+/// A transcription job in flight for one device. `cancel` wakes the job so it
+/// stops waiting, ignores the result and kills the helper process.
+struct AsrJob {
+    id: String,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 struct SessionEntry {
@@ -128,6 +146,10 @@ pub struct AppState {
     pub identity: Identity,
     pub host: String,
     pub port: u16,
+    /// HTTPS listener port once TLS is active; `None` keeps pairing HTTP-only.
+    tls_port: Mutex<Option<u16>>,
+    /// Public CA material served by `/palm-pad-ca.crt` and `.mobileconfig`.
+    tls_ca: Mutex<Option<Arc<CaBundle>>>,
     /// Display name used by discovery and `/health`; the hostname by default,
     /// overridable with `PALMPAD_NAME`.
     server_name: Mutex<String>,
@@ -164,6 +186,13 @@ pub struct AppState {
     audio: Mutex<Option<Arc<dyn AudioSourceFactory>>>,
     /// Where screen video comes from. `None` disables the WebRTC video track.
     video: Mutex<Option<Arc<dyn VideoBackend>>>,
+    /// Local speech-to-text engine. `None` means voice transcription is not
+    /// configured on this host.
+    asr: Mutex<Option<Arc<dyn AsrEngine>>>,
+    /// One in-progress utterance per device, keyed by device id.
+    asr_captures: Mutex<HashMap<String, AsrCapture>>,
+    /// Transcription jobs currently running, keyed by device id.
+    asr_jobs: Mutex<HashMap<String, AsrJob>>,
     /// Active WebRTC media sessions keyed by device id.
     rtc: Mutex<HashMap<String, ActiveRtc>>,
     rtc_ids: AtomicU64,
@@ -208,6 +237,8 @@ impl AppState {
             identity,
             host: host.into(),
             port,
+            tls_port: Mutex::new(None),
+            tls_ca: Mutex::new(None),
             server_name: Mutex::new("PalmPad".to_owned()),
             pairing: Mutex::new(None),
             devices,
@@ -226,6 +257,9 @@ impl AppState {
             pointer_errors: AtomicU64::new(0),
             audio: Mutex::new(None),
             video: Mutex::new(None),
+            asr: Mutex::new(None),
+            asr_captures: Mutex::new(HashMap::new()),
+            asr_jobs: Mutex::new(HashMap::new()),
             rtc: Mutex::new(HashMap::new()),
             rtc_ids: AtomicU64::new(1),
             settings: Mutex::new(Settings::default()),
@@ -256,7 +290,30 @@ impl AppState {
     pub fn rotate_pairing_token(&self) -> PairingInfo {
         let token = generate_token();
         *self.pairing.lock().unwrap() = Some(PairingToken::new(token.clone(), PAIRING_TOKEN_TTL));
-        PairingInfo::new(&self.identity, &self.host, self.port, &token)
+        let info = PairingInfo::new(&self.identity, &self.host, self.port, &token);
+        match self.tls_port() {
+            Some(tls_port) => info.with_tls(tls_port),
+            None => info,
+        }
+    }
+
+    /// Remember the HTTPS listener port so pairing links carry `https://…`.
+    pub fn set_tls_port(&self, port: u16) {
+        *self.tls_port.lock().unwrap() = Some(port);
+    }
+
+    pub fn tls_port(&self) -> Option<u16> {
+        *self.tls_port.lock().unwrap()
+    }
+
+    /// Publish the public CA certificate for download. The CA private key is
+    /// never stored here.
+    pub fn configure_tls_ca(&self, ca: CaBundle) {
+        *self.tls_ca.lock().unwrap() = Some(Arc::new(ca));
+    }
+
+    pub fn tls_ca(&self) -> Option<Arc<CaBundle>> {
+        self.tls_ca.lock().unwrap().clone()
     }
 
     /// Validate and burn the one-time token used by a first pairing.
@@ -368,6 +425,9 @@ impl AppState {
         if !device.has_scope("video") {
             self.cancel_rtc(id, "permission");
         }
+        if !device.has_scope("asr") {
+            self.cancel_asr(id, None, "permission");
+        }
         self.audit(
             "device_scopes",
             Some(&device),
@@ -384,6 +444,7 @@ impl AppState {
         }
         self.revoked_now.lock().unwrap().insert(id.to_owned());
         self.cancel_rtc(id, "revoked");
+        self.cancel_asr(id, None, "revoked");
         if let Some(device) = device {
             self.audit("device_revoked", Some(&device), serde_json::json!({}));
         }
@@ -445,6 +506,7 @@ impl AppState {
         drop(sessions);
         // A replacement control session retires the old media planes.
         self.cancel_rtc(device_id, "superseded");
+        self.cancel_asr(device_id, None, "superseded");
         (rx, generation)
     }
 
@@ -467,6 +529,7 @@ impl AppState {
         };
         if removed {
             self.cancel_rtc(device_id, "control_closed");
+            self.cancel_asr(device_id, None, "control_closed");
         }
         removed
     }
@@ -958,6 +1021,228 @@ impl AppState {
             value: self.rtc_config_json(),
         });
         self.broadcast(config);
+    }
+
+    /// Install the local speech-to-text engine.
+    pub fn configure_asr(&self, engine: Arc<dyn AsrEngine>) {
+        *self.asr.lock().unwrap() = Some(engine);
+    }
+
+    pub fn asr_engine(&self) -> Option<Arc<dyn AsrEngine>> {
+        self.asr.lock().unwrap().clone()
+    }
+
+    /// Whether the host can currently transcribe, and why not when it cannot.
+    pub fn asr_status(&self) -> AsrStatus {
+        match self.asr_engine() {
+            Some(engine) => engine.status(),
+            None => AsrStatus {
+                available: false,
+                detail: Some("电脑端未配置本地语音识别".into()),
+            },
+        }
+    }
+
+    /// Start buffering a new utterance, replacing any capture or job the
+    /// device still had in flight.
+    pub fn begin_asr_capture(
+        &self,
+        device_id: &str,
+        generation: u64,
+        id: &str,
+    ) -> Result<(), AsrError> {
+        if !self.session_current(device_id, generation) {
+            return Err(AsrError::new(
+                "not_ready",
+                "控制会话已失效，请重新连接后再试",
+            ));
+        }
+        self.cancel_asr(device_id, None, "replaced");
+        let mut captures = self.asr_captures.lock().unwrap();
+        captures.insert(
+            device_id.to_owned(),
+            AsrCapture {
+                id: id.to_owned(),
+                generation,
+                pcm: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Append PCM bytes to the device's active capture, enforcing the
+    /// utterance length cap.
+    pub fn append_asr_chunk(
+        &self,
+        device_id: &str,
+        generation: u64,
+        id: &str,
+        data: &[u8],
+    ) -> Result<(), AsrError> {
+        if !self.session_current(device_id, generation) {
+            return Err(AsrError::new(
+                "not_ready",
+                "控制会话已失效，请重新连接后再试",
+            ));
+        }
+        let too_long = {
+            let mut captures = self.asr_captures.lock().unwrap();
+            let Some(capture) = captures.get_mut(device_id) else {
+                return Err(AsrError::new(
+                    "invalid_state",
+                    "没有进行中的录音，请重新开始",
+                ));
+            };
+            if capture.id != id || capture.generation != generation {
+                return Err(AsrError::new("invalid_state", "录音会话不匹配，请重新开始"));
+            }
+            if capture.pcm.len().saturating_add(data.len()) > MAX_ASR_PCM_BYTES {
+                captures.remove(device_id);
+                true
+            } else {
+                capture.pcm.extend_from_slice(data);
+                false
+            }
+        };
+        if too_long {
+            return Err(AsrError::new(
+                "too_long",
+                format!("单次语音最长 {} 秒，已自动结束", MAX_ASR_AUDIO_MS / 1000),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Finish the capture and hand its PCM to the transcription job. Empty or
+    /// too-short recordings are rejected before the engine is involved.
+    pub fn finish_asr_capture(
+        &self,
+        device_id: &str,
+        generation: u64,
+        id: &str,
+    ) -> Result<Vec<u8>, AsrError> {
+        if !self.session_current(device_id, generation) {
+            return Err(AsrError::new(
+                "not_ready",
+                "控制会话已失效，请重新连接后再试",
+            ));
+        }
+        let capture = {
+            let mut captures = self.asr_captures.lock().unwrap();
+            if captures
+                .get(device_id)
+                .is_some_and(|capture| capture.id == id && capture.generation == generation)
+            {
+                captures.remove(device_id)
+            } else {
+                None
+            }
+        };
+        let Some(mut capture) = capture else {
+            return Err(AsrError::new(
+                "invalid_state",
+                "没有进行中的录音，请重新开始",
+            ));
+        };
+        if capture.pcm.len() % 2 == 1 {
+            capture.pcm.pop();
+        }
+        if capture.pcm.len() < MIN_ASR_PCM_BYTES {
+            return Err(AsrError::new("empty_audio", "录音太短或没有声音，请重试"));
+        }
+        Ok(capture.pcm)
+    }
+
+    /// Register a running transcription job and get the channel that cancels
+    /// it. Returns `None` when the control session is stale.
+    pub fn begin_asr_job(
+        &self,
+        device_id: &str,
+        generation: u64,
+        id: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        if !self.session_current(device_id, generation) {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let previous = {
+            let mut jobs = self.asr_jobs.lock().unwrap();
+            jobs.insert(
+                device_id.to_owned(),
+                AsrJob {
+                    id: id.to_owned(),
+                    cancel: Some(tx),
+                },
+            )
+        };
+        if let Some(mut previous) = previous {
+            if let Some(engine) = self.asr_engine() {
+                engine.cancel(&previous.id);
+            }
+            if let Some(tx) = previous.cancel.take() {
+                let _ = tx.send(());
+            }
+        }
+        Some(rx)
+    }
+
+    /// Remove the job entry only when it still belongs to `id`.
+    pub fn finish_asr_job(&self, device_id: &str, id: &str) {
+        let mut jobs = self.asr_jobs.lock().unwrap();
+        if jobs.get(device_id).is_some_and(|job| job.id == id) {
+            jobs.remove(device_id);
+        }
+    }
+
+    /// Drop a device's capture and/or cancel its transcription job. `id`
+    /// limits the action to one request; `None` cancels whatever is active.
+    /// Returns whether anything was actually cancelled.
+    pub fn cancel_asr(&self, device_id: &str, id: Option<&str>, reason: &str) -> bool {
+        let capture_removed = {
+            let mut captures = self.asr_captures.lock().unwrap();
+            if captures
+                .get(device_id)
+                .is_some_and(|capture| id.is_none_or(|want| want == capture.id))
+            {
+                captures.remove(device_id);
+                true
+            } else {
+                false
+            }
+        };
+        let cancelled_job = {
+            let mut jobs = self.asr_jobs.lock().unwrap();
+            if jobs
+                .get(device_id)
+                .is_some_and(|job| id.is_none_or(|want| want == job.id))
+            {
+                jobs.remove(device_id)
+            } else {
+                None
+            }
+        };
+        let job_cancelled = cancelled_job.is_some();
+        if let Some(mut job) = cancelled_job {
+            if let Some(engine) = self.asr_engine() {
+                engine.cancel(&job.id);
+            }
+            if let Some(tx) = job.cancel.take() {
+                let _ = tx.send(());
+            }
+        }
+        let changed = capture_removed || job_cancelled;
+        if changed {
+            let device = self.devices.find_by_id(device_id);
+            self.audit(
+                "asr_cancel",
+                device.as_ref(),
+                serde_json::json!({
+                    "reason": reason,
+                    "phase": if job_cancelled { "transcribing" } else { "recording" },
+                }),
+            );
+        }
+        changed
     }
 
     pub fn result_for(&self, device_id: &str, id: &str) -> Option<TextResult> {

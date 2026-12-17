@@ -54,8 +54,17 @@ pub struct PairingInfo {
     /// Same pairing parameters as a browser URL for the PWA fallback. The
     /// token is in the fragment so it never reaches the server's access log.
     pub web_url: String,
+    /// HTTPS pairing URL on the TLS listener, when HTTPS is enabled. Preferred
+    /// on iPhone because the microphone (secure context) only works there.
+    pub web_url_tls: Option<String>,
+    /// HTTPS listener port when enabled.
+    pub tls_port: Option<u16>,
     pub token: String,
     pub fingerprint: String,
+    /// Host used for `web_url` / `web_url_tls`.
+    pub host: String,
+    /// HTTP listener port embedded in the base `palmpad://pair` URI.
+    pub port: u16,
 }
 
 impl PairingInfo {
@@ -69,9 +78,31 @@ impl PairingInfo {
         Self {
             uri,
             web_url,
+            web_url_tls: None,
+            tls_port: None,
             token: token.to_owned(),
             fingerprint,
+            host: host.to_owned(),
+            port,
         }
+    }
+
+    /// Add the HTTPS listener to this pairing: appends `tls=1&tls_port=…` to
+    /// the `palmpad://pair` URI and builds the `https://host:tls_port/#token=`
+    /// browser URL. Existing HTTP fields stay intact for older clients.
+    pub fn with_tls(mut self, tls_port: u16) -> Self {
+        self.tls_port = Some(tls_port);
+        self.web_url_tls = Some(format!(
+            "https://{}:{}/#token={}",
+            self.host, tls_port, self.token
+        ));
+        self.uri = format!("{}&tls=1&tls_port={tls_port}", self.uri);
+        self
+    }
+
+    /// The recommended browser URL: HTTPS when TLS is enabled, HTTP otherwise.
+    pub fn preferred_web_url(&self) -> &str {
+        self.web_url_tls.as_deref().unwrap_or(&self.web_url)
     }
 }
 
@@ -122,5 +153,29 @@ mod tests {
         assert!(info.uri.contains("&fp="));
         assert!(info.uri.ends_with("&token=tok"));
         assert_eq!(info.fingerprint.len(), 16);
+        assert_eq!(info.web_url, "http://192.168.1.20:12000/#token=tok");
+        assert!(info.web_url_tls.is_none());
+        assert_eq!(info.preferred_web_url(), info.web_url);
+    }
+
+    #[test]
+    fn pairing_with_tls_advertises_the_https_entry_point() {
+        let identity = Identity::generate().unwrap();
+        let info = PairingInfo::new(&identity, "192.168.1.20", 12000, "tok").with_tls(12443);
+        assert_eq!(info.tls_port, Some(12443));
+        assert_eq!(
+            info.web_url_tls.as_deref(),
+            Some("https://192.168.1.20:12443/#token=tok")
+        );
+        assert_eq!(info.web_url, "http://192.168.1.20:12000/#token=tok");
+        assert_eq!(
+            info.preferred_web_url(),
+            "https://192.168.1.20:12443/#token=tok"
+        );
+        assert!(info.uri.contains("&tls=1"));
+        assert!(info.uri.contains("&tls_port=12443"));
+        assert!(info
+            .uri
+            .starts_with("palmpad://pair?v=1&host=192.168.1.20&port=12000"));
     }
 }

@@ -3,12 +3,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Scopes the server understands. Anything else is rejected by the admin API.
 pub const ALLOWED_SCOPES: &[&str] = &[
-    "text", "pointer", "files", "audio", "video", "apps", "commands",
+    "text", "pointer", "files", "audio", "asr", "video", "apps", "commands",
 ];
 
 /// Scopes a newly paired phone gets. The file scope is retained for the
 /// hidden file-transfer feature; the phone UI does not expose it yet.
-pub const DEFAULT_SCOPES: &[&str] = &["text", "pointer", "files", "audio", "apps", "commands"];
+pub const DEFAULT_SCOPES: &[&str] = &[
+    "text", "pointer", "files", "audio", "asr", "apps", "commands",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {

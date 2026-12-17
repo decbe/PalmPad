@@ -5,7 +5,7 @@
 //! unicast deep scan. The WebView only ranks the results and runs the Noise
 //! handshake — discovery never authenticates anything by itself.
 //!
-//! Microphone access for the ASR tab goes through the WebView's `getUserMedia`.
+//! Microphone access for the composer's voice button goes through the WebView's `getUserMedia`.
 //! The generated `RustWebChromeClient` maps `RESOURCE_AUDIO_CAPTURE` to the
 //! Android `RECORD_AUDIO`/`MODIFY_AUDIO_SETTINGS` runtime permissions, so the
 //! manifest declares them and nothing else is needed in this file.

@@ -126,6 +126,15 @@ pub struct ShellView {
     /// Pairing card state (QR, addresses, TTL countdown).
     pub pairing: Option<palmpad_server::PairingInfo>,
     pub pairing_addresses: Vec<String>,
+    /// HTTPS pairing URLs aligned with `pairing_addresses`; empty when the
+    /// TLS listener is unavailable.
+    pub pairing_tls_addresses: Vec<String>,
+    /// CA mobileconfig download URLs aligned with `pairing_addresses`.
+    pub pairing_ca_urls: Vec<String>,
+    /// Whether the HTTPS listener is active for the current pairing.
+    pub pairing_tls: bool,
+    /// The user picked the HTTPS variant (default when TLS is available).
+    pub pairing_tls_selected: bool,
     /// Interface labels aligned with `pairing_addresses`, for the compact
     /// address picker (the full URL is never shown on screen).
     pub pairing_endpoints: Vec<crate::runtime::AdvertisedEndpoint>,
@@ -137,6 +146,8 @@ pub struct ShellView {
     pub pointer_errors: u64,
     /// "已复制 ✓" feedback deadline for the pairing URL box.
     pub copied_until: Option<std::time::Instant>,
+    /// "已复制 ✓" feedback deadline for the CA download URL.
+    pub copied_ca_until: Option<std::time::Instant>,
     /// Devices page search box (lazily created — InputState needs a Window).
     pub device_search: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     /// Device pending revoke confirmation: (id, name).
@@ -264,6 +275,10 @@ impl ShellView {
             pending_pairing_at: None,
             pairing: None,
             pairing_addresses: Vec::new(),
+            pairing_tls_addresses: Vec::new(),
+            pairing_ca_urls: Vec::new(),
+            pairing_tls: false,
+            pairing_tls_selected: false,
             pairing_endpoints: Vec::new(),
             pairing_selected: 0,
             ttl: 0,
@@ -271,6 +286,7 @@ impl ShellView {
             pointer_frames: 0,
             pointer_errors: 0,
             copied_until: None,
+            copied_ca_until: None,
             device_search: None,
             pending_revoke: None,
             sensitivity,
@@ -385,30 +401,85 @@ impl ShellView {
         } else {
             0
         };
+        let had_pairing = self.pairing.is_some();
+        let tls_was_selected = self.pairing_tls && self.pairing_tls_selected;
         let desktop = cx.global_mut::<crate::app::DesktopApp>();
         let state = &desktop.shell.app_state;
         let info = state.rotate_pairing_token();
         let port = desktop.shell.port;
+        let tls_port = desktop.shell.tls_port;
         let token = info.token.clone();
         let endpoints = crate::runtime::advertised_endpoints();
         let addresses: Vec<String> = endpoints
             .iter()
             .map(|endpoint| format!("http://{}:{port}/#token={token}", endpoint.host))
             .collect();
+        let tls_addresses: Vec<String> = match tls_port {
+            Some(tls_port) => endpoints
+                .iter()
+                .map(|endpoint| format!("https://{}:{tls_port}/#token={token}", endpoint.host))
+                .collect(),
+            None => Vec::new(),
+        };
+        let ca_urls: Vec<String> = endpoints
+            .iter()
+            .map(|endpoint| format!("http://{}:{port}/palm-pad-ca.mobileconfig", endpoint.host))
+            .collect();
         self.pairing = Some(info);
+        self.pairing_tls = tls_port.is_some();
+        self.pairing_tls_selected = self.pairing_tls && (!had_pairing || tls_was_selected);
         self.pairing_addresses = addresses;
+        self.pairing_tls_addresses = tls_addresses;
+        self.pairing_ca_urls = ca_urls;
         self.pairing_endpoints = endpoints;
         self.pairing_selected = selected_before.min(self.pairing_addresses.len().saturating_sub(1));
         self.start_ttl_countdown(cx);
         cx.notify();
     }
 
+    /// Whether the selected pairing link uses HTTPS/WSS.
+    pub fn pairing_selected_tls(&self) -> bool {
+        self.pairing_tls && self.pairing_tls_selected
+    }
+
     /// The selected address as a complete copy/open URL (never shown on the
     /// pairing card, because it embeds the one-time token).
     pub fn pairing_selected_url(&self) -> Option<&str> {
-        self.pairing_addresses
+        if self.pairing_selected_tls() {
+            self.pairing_tls_addresses
+                .get(self.pairing_selected)
+                .map(String::as_str)
+        } else {
+            self.pairing_addresses
+                .get(self.pairing_selected)
+                .map(String::as_str)
+        }
+    }
+
+    /// CA configuration-profile URL for the selected network (HTTP works
+    /// before the phone trusts the CA).
+    pub fn pairing_ca_url(&self) -> Option<&str> {
+        if !self.pairing_tls {
+            return None;
+        }
+        self.pairing_ca_urls
             .get(self.pairing_selected)
             .map(String::as_str)
+    }
+
+    pub fn ca_copied(&self) -> bool {
+        self.copied_ca_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// Toggle the pairing link between HTTPS (voice input) and HTTP (legacy).
+    pub fn set_pairing_scheme(&mut self, tls: bool, cx: &mut Context<Self>) {
+        if !self.pairing_tls || self.pairing_tls_selected == tls {
+            return;
+        }
+        self.pairing_tls_selected = tls;
+        self.copied_until = None;
+        cx.notify();
     }
 
     pub fn copy_pairing_url(&mut self, cx: &mut Context<Self>) {
@@ -424,6 +495,28 @@ impl ShellView {
                         .is_some_and(|until| std::time::Instant::now() >= until)
                     {
                         shell.copied_until = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Copy the CA download URL for the selected address.
+    pub fn copy_ca_url(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self.pairing_ca_url().map(str::to_owned) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+            self.copied_ca_until = Some(std::time::Instant::now() + COPIED_FOR);
+            cx.notify();
+            cx.spawn(async move |shell, cx| {
+                cx.background_executor().timer(COPIED_FOR).await;
+                let _ = shell.update(cx, |shell, cx| {
+                    if shell
+                        .copied_ca_until
+                        .is_some_and(|until| std::time::Instant::now() >= until)
+                    {
+                        shell.copied_ca_until = None;
                         cx.notify();
                     }
                 });

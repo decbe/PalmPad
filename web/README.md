@@ -19,8 +19,9 @@ npm run check
 
 ## Notes
 
-- The PWA is the zero-install fallback. Microphone ASR, clipboard read, Wake
-  Lock, and Service Worker require a secure context (HTTPS or localhost), so
-  they are hidden or disabled on plain LAN HTTP.
+- The PWA is the zero-install fallback. Microphone capture (the composer's
+  dictation button), clipboard read, Wake Lock, and Service Worker require a
+  secure context (HTTPS or localhost), so they are hidden or disabled on plain
+  LAN HTTP; the native shell (`tauri.localhost`) counts as secure.
 - Protocol types will be generated from Rust with `ts-rs`; the current
   `src/lib/protocol/types.ts` is a placeholder.

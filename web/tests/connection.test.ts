@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  candidateFromKnown,
   pickAutoTarget,
   rankTargets,
   sameSubnet,
@@ -77,6 +78,54 @@ describe("rankTargets", () => {
     expect(ranked[0].reachable).toBe(true);
     expect(ranked[0].rttMs).toBe(8);
     expect(ranked[0].sources).toEqual(["beacon", "history", "mdns"]);
+  });
+});
+
+describe("tls addresses", () => {
+  it("keeps the tls flag on a saved server and discovered addresses", () => {
+    const savedTls: KnownServer = { ...known, port: 12443, tls: true };
+    expect(candidateFromKnown(savedTls).addresses).toEqual([
+      { host: "192.168.1.5", port: 12443, tls: true },
+    ]);
+    expect(candidateFromKnown(known).addresses).toEqual([
+      { host: "192.168.1.5", port: 12000 },
+    ]);
+
+    const ranked = rankTargets(
+      [
+        found({ source: "history", address: { host: "192.168.1.5", port: 12000 } }),
+        found({
+          source: "history",
+          address: { host: "192.168.1.5", port: 12443, tls: true },
+        }),
+      ],
+      [savedTls],
+      "192.168.1.5",
+      "http:",
+    );
+    expect(ranked[0].addresses).toHaveLength(2);
+    expect(ranked[0].addresses.some((address) => address.tls === true)).toBe(true);
+  });
+
+  it("prefers TLS addresses when the page itself is HTTPS", () => {
+    const savedTls: KnownServer = { ...known, port: 12443, tls: true };
+    const ranked = rankTargets(
+      [
+        found({ source: "history", address: { host: "192.168.1.5", port: 12000 } }),
+        found({
+          source: "history",
+          address: { host: "192.168.1.5", port: 12443, tls: true },
+        }),
+      ],
+      [savedTls],
+      "192.168.1.5",
+      "https:",
+    );
+    expect(ranked[0].addresses[0]).toEqual({
+      host: "192.168.1.5",
+      port: 12443,
+      tls: true,
+    });
   });
 });
 

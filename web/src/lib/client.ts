@@ -60,6 +60,20 @@ export interface ClientHandlers {
   onHistory?: (entries: HistoryItem[]) => void;
   /** The PC pushed `rtc_stop` (sharing stopped, session superseded, revoked). */
   onRtcStop?: (reason: string) => void;
+  /** An `asr_error` arrived outside an `asrStop` wait (while still recording). */
+  onAsrError?: (error: { id: string; code: string; message: string }) => void;
+}
+
+export interface AsrResultPayload {
+  id: string;
+  text: string;
+  language?: string | null;
+}
+
+interface PendingAsr {
+  resolve: (result: AsrResultPayload) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export interface RtcOptions {
@@ -220,9 +234,15 @@ export class PalmpadClient {
     }
   >();
   private rtcSeq = 0;
+  private asrWaiters = new Map<string, PendingAsr>();
 
   get deviceId(): string | undefined {
     return this.session?.deviceId;
+  }
+
+  /** Feature advertised by the host in its `hello.capabilities`. */
+  supports(feature: string): boolean {
+    return this.serverCapabilities.includes(feature);
   }
 
   get serverPublicKey(): Uint8Array | undefined {
@@ -274,7 +294,7 @@ export class PalmpadClient {
       device_id: options.deviceId ?? null,
       device_name: options.deviceName ?? "Browser",
       role: "pwa",
-      capabilities: ["text", "pointer", "audio", "video", "rtc", "files"],
+      capabilities: ["text", "pointer", "audio", "video", "rtc", "files", "asr"],
     });
 
     const serverHello = await this.nextPlain();
@@ -352,6 +372,12 @@ export class PalmpadClient {
     // Attachment support/limits are host policy; the reply enables the
     // composer picker and carries max_files/max_bytes.
     this.sendLane({ type: "config", key: "attachments", value: "on" });
+    // Ask whether this PC has the local ASR engine/model ready to transcribe.
+    // Older hosts do not advertise the capability and would reply with a
+    // plain echo (or mishandle `asr_*`), so only ask when it is supported.
+    if (this.supports("asr")) {
+      this.sendLane({ type: "config", key: "asr", value: "on" });
+    }
     // Recent sent-text history lives on the host; this is the first page.
     this.requestHistory(80);
     this.handlers.onState?.("connected");
@@ -569,6 +595,59 @@ export class PalmpadClient {
 
   stopAudio(): void {
     this.sendRemote({ type: "audio_stop", stream: 1 });
+  }
+
+  /**
+   * Voice dictation on the PC's local engine. Capture is streamed as
+   * `asr_chunk` (16 kHz mono s16le in MessagePack `bin`) between `asr_start`
+   * and `asr_stop`; the result arrives on the control lane.
+   */
+  asrStart(id: string): void {
+    this.sendLane({ type: "asr_start", id });
+  }
+
+  asrChunk(id: string, data: Uint8Array): void {
+    this.sendLane({ type: "asr_chunk", id, data });
+  }
+
+  asrStop(id: string, timeoutMs = 60_000): Promise<AsrResultPayload> {
+    if (!this.tx) return Promise.reject(new Error("not connected"));
+    const existing = this.asrWaiters.get(id);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.asrWaiters.delete(id);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.asrWaiters.delete(id);
+        reject(new RequestError("语音识别超时，请重试", "engine_timeout"));
+      }, timeoutMs);
+      const pending: PendingAsr = { resolve, reject, timer };
+      this.asrWaiters.set(id, pending);
+      try {
+        this.sendLane({ type: "asr_stop", id });
+      } catch (error) {
+        clearTimeout(timer);
+        this.asrWaiters.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  asrCancel(id: string): void {
+    const pending = this.asrWaiters.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.asrWaiters.delete(id);
+      pending.reject(new RequestError("cancelled", "cancelled"));
+    }
+    if (this.tx) {
+      try {
+        this.sendLane({ type: "asr_cancel", id });
+      } catch {
+        // The lane may have just closed.
+      }
+    }
   }
 
   /**
@@ -832,6 +911,14 @@ export class PalmpadClient {
     }
     for (const channel of this.transfers.values()) channel.fail(error);
     this.rejectRtcRequests(error);
+    if (this.asrWaiters.size > 0) {
+      for (const pending of this.asrWaiters.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+      }
+      this.asrWaiters.clear();
+      consumed = true;
+    }
     return consumed;
   }
 
@@ -939,6 +1026,34 @@ export class PalmpadClient {
           };
           pending.resolve(result);
           this.handlers.onTextResult?.({ ...result, id });
+        }
+        break;
+      }
+      case "asr_result": {
+        const id = String(message.id ?? "");
+        const pending = this.asrWaiters.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.asrWaiters.delete(id);
+          pending.resolve({
+            id,
+            text: String(message.text ?? ""),
+            language: typeof message.language === "string" ? message.language : null,
+          });
+        }
+        break;
+      }
+      case "asr_error": {
+        const id = String(message.id ?? "");
+        const code = String(message.code ?? "engine_error");
+        const text = String(message.message ?? code);
+        const pending = this.asrWaiters.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.asrWaiters.delete(id);
+          pending.reject(new RequestError(text, code));
+        } else {
+          this.handlers.onAsrError?.({ id, code, message: text });
         }
         break;
       }

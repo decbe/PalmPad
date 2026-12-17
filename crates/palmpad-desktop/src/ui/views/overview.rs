@@ -9,7 +9,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::assets::qr_canvas;
-use crate::ui::components::{card, card_hint, card_title, pill, stat_tile};
+use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
 use crate::ui::theme::Palette;
 
 pub fn render(
@@ -70,6 +70,15 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
         .on_click(cx.listener(|shell, _, _, cx| shell.rotate_pairing(cx)));
 
     let copied = shell.copied();
+    let tls_available = shell.pairing_tls;
+    let tls_selected = shell.pairing_selected_tls();
+    let ca_url = shell.pairing_ca_url().map(str::to_owned);
+    let ca_copied = shell.ca_copied();
+    let hint = if tls_selected {
+        "扫码或粘贴链接；语音输入推荐 HTTPS，首次需在手机安装并信任 PalmPad CA"
+    } else {
+        "手机浏览器 / PWA 扫码，令牌 120 秒有效"
+    };
     let address_count = shell.pairing_addresses.len();
     let selected = shell.pairing_selected;
     let mut picker = div().v_flex().gap_1().w_full();
@@ -161,8 +170,31 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
         .flex_1()
         .v_flex()
         .gap(px(10.))
-        .child(card_title("扫码配对", p))
-        .child(card_hint("手机浏览器 / PWA 扫码，令牌 120 秒有效", p))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(card_title("扫码配对", p))
+                .when(tls_available, |row| {
+                    row.child(pill("HTTPS 已启用", p.accent_soft, p.accent))
+                }),
+        )
+        .child(card_hint(hint, p))
+        .when(tls_available, |card| {
+            card.child(segmented(
+                "pair-scheme",
+                &[
+                    ("https", "HTTPS · 语音推荐", tls_selected),
+                    ("http", "HTTP · 兼容", !tls_selected),
+                ],
+                p,
+                cx,
+                |shell, key, cx| shell.set_pairing_scheme(key == "https", cx),
+            ))
+        })
         .child(
             div()
                 .flex()
@@ -288,6 +320,68 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                         }),
                 ),
         )
+        .when_some(ca_url, |card, ca_url| {
+            card.child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .bg(p.fill)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.ink_2)
+                            .child("iPhone 语音输入：先安装并信任根证书"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Noto Sans Mono")
+                                    .text_size(px(10.))
+                                    .text_color(p.muted)
+                                    .overflow_hidden()
+                                    .child(ca_url),
+                            )
+                            .child(
+                                div()
+                                    .id("copy-ca-url")
+                                    .cursor_pointer()
+                                    .flex_none()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(11.))
+                                    .text_color(if ca_copied { p.accent } else { p.ink_2 })
+                                    .hover(|s| s.bg(p.surface_3))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| shell.copy_ca_url(cx)),
+                                    )
+                                    .child(if ca_copied { "已复制 ✓" } else { "复制" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(15.))
+                            .text_color(p.muted)
+                            .child("Safari 打开后：设置 → 已下载描述文件 → 安装；再到 通用 → 关于本机 → 证书信任设置 打开完全信任"),
+                    ),
+            )
+        })
 }
 
 fn overview_side(

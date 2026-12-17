@@ -62,6 +62,7 @@ assets = [
     ["linux/PalmPad.desktop", "usr/share/applications/", "644"],
     ["linux/99-palmpad-uinput.rules", "usr/lib/udev/rules.d/99-palmpad-uinput.rules", "644"],
     ["../../web/dist/**/*", "usr/lib/PalmPad/web/", "644"],
+    ["../../scripts/asr-helper.mjs", "usr/lib/PalmPad/scripts/asr-helper.mjs", "644"],
 ]
 maintainer-scripts = "linux/"
 conf-files = ["/usr/lib/udev/rules.d/99-palmpad-uinput.rules"]

@@ -109,8 +109,11 @@ sudo usermod -aG input "$USER"
   会收到 `unsupported`。这是已知限制，不是本次输入修复的一部分。
 - **PC → 手机音频**：需要运行中的 PipeWire/PulseAudio 和可用的输出设备；
   没有声音服务器时会返回采集错误。
-- **手机麦克风 ASR**：当前只有 `echo`/`silent` 引擎，没有真实模型；要真正
-  识别需要 sherpa/whisper 模型或云端密钥（见 `docs/m3-status.md`）。
+- **手机语音输入（本地 ASR）**：走本机 Orca 已安装的 transcribe-cpp +
+  SenseVoice 模型（`scripts/asr-helper.mjs`），不依赖云服务/API key，也不需要
+  Orca 桌面在运行；需要 Node.js 与模型文件，可用 `PALMPAD_ASR_NODE`、
+  `PALMPAD_ASR_ENGINE_PATH`、`PALMPAD_ASR_MODEL`、`PALMPAD_ASR=off` 调整，
+  详见 `docs/protocol.md`。不依赖 uinput 或 cpal。
 - **文件传输**：只走网络，不依赖输入后端；共享目录默认
   `~/Downloads/PalmPad/share`，可在桌面壳「设置」里看到实际路径。
 

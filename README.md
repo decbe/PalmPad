@@ -22,6 +22,22 @@ What the phone does today:
 
 - **Text**: phone IME voice/keyboard → encrypted `text_commit` → PC insertion
   (clipboard+paste, Unicode typing or direct diff).
+- **Local voice input**: the composer's microphone button records 16 kHz mono
+  PCM and streams it to the PC (`asr_start` / `asr_chunk` / `asr_stop`); the PC
+  transcribes it locally with the transcribe-cpp engine and SenseVoice model
+  that Orca already installed (`scripts/asr-helper.mjs`, no cloud service, no
+  API key, Orca desktop does not need to run). The recognised text is appended
+  to the current draft; it is never sent automatically, and the phone IME
+  path is unchanged. Needs the `asr` scope (granted by default; toggle in the
+  desktop device page). Also expects Node.js (`PALMPAD_ASR_NODE` or `node` on
+  PATH, falling back to `/opt/Orca/orca-ide`) and the model under
+  `~/.config/orca/speech-models` (override with `PALMPAD_ASR_ENGINE_PATH`,
+  `PALMPAD_ASR_MODEL`, `PALMPAD_ASR_HELPER`; `PALMPAD_ASR=off` disables it).
+  Recordings are capped at 60 s; the helper splits >30 s audio into ≤29 s
+  pieces at low-energy points. The model understands Mandarin/Cantonese/English/
+  Japanese/Korean. On iPhone Safari the microphone requires a secure context:
+  PalmPad also serves LAN HTTPS (port 12443) with a local CA and `wss`; see
+  `docs/https-lan.md` for installing/trusting the CA and pairing over HTTPS.
 - **Attachments**: the composer's `+` picks images, videos or any file (one
   file ≤ 1 GB, up to three per draft). Each picked file uploads immediately
   with the existing resumable `file_*` lane and the host returns its absolute
@@ -65,11 +81,12 @@ What the phone does today:
   PLI/FIR keyframe requests and TWCC/REMB bitrate adaptation. No DataChannel,
   no TURN/STUN, no relay. Failed video never blocks touch, text, or audio.
 
-Removed from the phone (and from the protocol): speech recognition (ASR),
-window preview/video capture, the clipboard control plane, declarative panels,
-the virtual joystick, the letter keyboard page and the eight-tab navigation.
-The `InputBackend` clipboard primitives stay because paste-mode insertion uses
-them.
+Removed from the phone (and from the protocol): the old cloud-style ASR
+uplink/tab, window preview/video capture, the clipboard control plane,
+declarative panels, the virtual joystick, the letter keyboard page and the
+eight-tab navigation. The `InputBackend` clipboard primitives stay because
+paste-mode insertion uses them. The local `asr_*` control-lane messages and
+the `asr` scope were restored additively in v6 (see `docs/protocol.md`).
 
 **File upload is exposed through the composer; browsing/download is still
 hidden.** The `file_offer`/`file_chunk`/`file_complete` messages and their tests
@@ -106,11 +123,13 @@ What is implemented:
 - `palmpad-discovery`: DNS-SD advertisement/browsing, a UDP broadcast beacon,
   a `/health` probe and /24 deep scan, plus the candidate ranking rules.
 - `palmpad-server`: pairing tokens, device registry with scopes
-  (`text/pointer/files/audio/video/apps/commands`), idempotent text pipeline,
+  (`text/pointer/files/audio/asr/video/apps/commands`), idempotent text pipeline,
   resumable BLAKE3-verified file receive, shared-folder downloads, one-time
   media tickets, `/ws/control` and `/ws/media` loops, WebRTC signaling and
-  session tasks (`rtc` module), dictionary/commands, app registry, audit log,
-  SQLite device store, PWA hosting, HUD/pointer settings pushed to the phone.
+  session tasks (`rtc` module), local ASR control messages and the persistent
+  Node helper (`asr` module + `scripts/asr-helper.mjs`), dictionary/commands,
+  app registry, audit log, SQLite device store, PWA hosting, HUD/pointer
+  settings pushed to the phone.
 - `palmpad`: prints the pairing URI/URL and a terminal QR, prompts for SAS
   approval, serves, persists pairings under `$XDG_DATA_HOME/palmpad`, has a
   `migrate` subcommand that imports the Python app's config, a `diagnose`
@@ -137,11 +156,13 @@ What is implemented:
   pipeline is deprecated.
 - `web/`: Svelte 5 PWA with a TypeScript Noise/IK implementation, lane cipher,
   MessagePack client, SAS display, one home screen, the full-screen touchpad,
-  the HUD, the app row, the system-audio toggle and the screen-video panel.
+  the HUD, the app row, the system-audio toggle, the screen-video panel and
+  the composer microphone button for local PC dictation (`web/src/lib/asr.ts`).
   RTC signaling rides the encrypted client; unit tests cover the RTC
-  controller, audio RTC-first/fallback state machine, touchpad gesture model,
-  pointer acceleration/inertia, the HUD formatter and keyboard model;
-  cross-language tests cover pairing, text, upload, download and audio.
+  controller, audio RTC-first/fallback state machine, dictation controller and
+  PCM resampler (mocked microphone), touchpad gesture model, pointer
+  acceleration/inertia, the HUD formatter and keyboard model; cross-language
+  tests cover pairing, text, upload, download and audio.
 
 ## Layout
 
@@ -161,7 +182,7 @@ apps/
   mobile/               Tauri v2 Android/iOS shell (M1/M2)
 web/                    Svelte 5 PWA: home screen, full-screen touchpad, HUD
 docs/
-  protocol.md           wire protocol v6 (RTC media plane + legacy WS audio)
+  protocol.md           wire protocol v6 (RTC media plane, WS audio, local ASR)
   security.md           threat model + handshake + scopes
   platform-matrix.md    per-OS capability matrix and fallbacks
   m0-status.md          toolchain and spike status
@@ -173,6 +194,7 @@ docs/
   security-review.md    M4 audit: findings, fixes and residual risks
   packaging.md          building/verifying the Linux deb and AppImage
   linux-input.md        Wayland/uinput permissions and injection troubleshooting
+  https-lan.md          LAN HTTPS (local CA, iPhone trust steps, wss, ports)
   plan-status.md        milestone-by-milestone completion audit
 ```
 
@@ -230,7 +252,11 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --exclude palmpad-desktop   # live audio tests need pw-record or parec
 cargo test --workspace --exclude palmpad-desktop --all-features  # includes H.264/Opus RTC tests
-cd web && npm run check && npm test && npm run build           # 163 tests
+cd web && npm run check && npm test && npm run build           # 185 tests
+
+# Real local-ASR end-to-end check (needs Orca's transcribe-cpp + SenseVoice
+# model and /home/bbc/.omnivoice/outputs/2e42f81a.wav; ignored by default)
+cargo test -p palmpad-server --test m6_asr -- --ignored real_speech
 
 # Discovery smoke test: start the server in one terminal, then
 cargo run -p palmpad-cli -- 0.0.0.0:12000
@@ -257,8 +283,9 @@ screen to share).
 
 ## Scope guard
 
-- Default voice input is still the phone IME; there is no ASR pipeline in this
-  workspace any more.
+- Default voice input is still the phone IME; the composer additively offers
+  local PC transcription (transcribe-cpp + SenseVoice on this machine, no cloud
+  or API key), and the recognised text is only appended to the draft.
 - The phone UI is deliberately single-screen; the composer can upload
   attachments, but the PC → phone file browser and clipboard controls are not
   exposed (their implementation or primitives remain).

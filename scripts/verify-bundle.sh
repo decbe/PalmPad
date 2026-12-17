@@ -87,6 +87,9 @@ ok "installs the uinput udev rule"
 printf '%s\n' "$contents" | grep -q 'usr/lib/PalmPad/web/index\.html$' ||
   fail "the deb is missing the bundled PWA (usr/lib/PalmPad/web/index.html)"
 ok "bundles the PWA at usr/lib/PalmPad/web/index.html"
+printf '%s\n' "$contents" | grep -q 'usr/lib/PalmPad/scripts/asr-helper\.mjs$' ||
+  fail "the deb is missing the local ASR helper (usr/lib/PalmPad/scripts/asr-helper.mjs)"
+ok "bundles the local ASR helper script"
 
 # Unpack the payload to check the binary is really an ELF and sized sensibly.
 tmp="$(mktemp -d)"
@@ -171,6 +174,9 @@ else
   [ -f "$appdir/usr/lib/PalmPad/web/index.html" ] ||
     fail "the AppImage payload has no bundled PWA at usr/lib/PalmPad/web/index.html"
   ok "AppImage payload contains the bundled PWA"
+  [ -f "$appdir/usr/lib/PalmPad/scripts/asr-helper.mjs" ] ||
+    fail "the AppImage payload has no local ASR helper script"
+  ok "AppImage payload contains the local ASR helper script"
   for marker in apps-panel history-strip composer-card composer-circle hud-vars PALMPAD_TEXT_MODE; do
     grep -Rq -- "$marker" "$appdir/usr/lib/PalmPad/web/assets" ||
       fail "the AppImage PWA lacks the current UI marker: $marker"
