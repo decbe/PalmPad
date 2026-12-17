@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use palmpad_input::{InputBackend, TextMode};
 use palmpad_server::{
-    app_with_assets, AppState, BackendTextSink, DeviceStore, InsertMode, MemoryDeviceStore,
-    Settings, SqliteDeviceStore,
+    app_with_assets, AppState, AsrEngine as _, BackendTextSink, DeviceStore, InsertMode,
+    MemoryDeviceStore, Settings, SqliteDeviceStore,
 };
 
 /// Everything the UI and the commands need from the shell side of the server.
@@ -22,6 +22,8 @@ pub struct Shell {
     pub text_sink: Arc<BackendTextSink>,
     pub bind: String,
     pub port: u16,
+    /// HTTPS listener port when TLS started successfully.
+    pub tls_port: Option<u16>,
     pub downloads: PathBuf,
     pub audit: PathBuf,
     pub settings_path: PathBuf,
@@ -277,6 +279,30 @@ fn configure_audio(state: &Arc<AppState>) {
     }
 }
 
+/// PC → phone local speech recognition. `PALMPAD_ASR=off` disables it;
+/// otherwise the helper probes Orca's transcribe-cpp engine + SenseVoice model
+/// on this machine (no cloud service, no API key).
+fn configure_asr(state: &Arc<AppState>) {
+    match std::env::var("PALMPAD_ASR").as_deref() {
+        Ok("off") | Ok("0") => {
+            tracing::info!("local ASR disabled (PALMPAD_ASR=off)");
+            state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(
+                "电脑端已关闭语音识别（PALMPAD_ASR=off）",
+            )));
+        }
+        _ => {
+            let engine = palmpad_server::LocalAsr::from_env();
+            let status = engine.status();
+            if status.available {
+                tracing::info!("local ASR ready (transcribe-cpp + SenseVoice)");
+            } else {
+                tracing::info!(detail = ?status.detail, "local ASR unavailable");
+            }
+            state.configure_asr(Arc::new(engine));
+        }
+    }
+}
+
 /// PC → phone screen video. `PALMPAD_VIDEO=off` disables it, `synthetic` uses
 /// test frames, otherwise the Linux portal/PipeWire/H.264 backend is selected.
 fn configure_video(state: &Arc<AppState>, runtime: &ServerRuntime, data_dir: &Path) {
@@ -384,6 +410,7 @@ pub fn start_server(
     let bind = format!("0.0.0.0:{port}");
 
     let host = advertised_host();
+    let advertised = host.clone();
     tracing::info!(%host, port, "advertised address");
     // The QR carries the PC public key and every paired phone stores it, so a
     // malformed identity file must stop startup instead of re-keying devices.
@@ -419,7 +446,35 @@ pub fn start_server(
         .configure_audit(&audit)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     configure_audio(&app_state);
+    configure_asr(&app_state);
     configure_video(&app_state, &runtime, &data_dir);
+
+    // LAN HTTPS for the phone PWA (iPhone microphone needs a secure context).
+    // A certificate or bind failure degrades to HTTP-only with a warning; it
+    // must never stop the plain server from starting.
+    let tls_startup = if palmpad_server::tls::tls_enabled_from_env() {
+        let requested_tls = palmpad_server::tls::tls_port_from_env();
+        let tls_dir = data_dir.join(palmpad_server::tls::TLS_DIR_NAME);
+        match runtime.handle().block_on(palmpad_server::tls::bind_startup(
+            &tls_dir,
+            std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            requested_tls,
+        )) {
+            Ok(startup) => {
+                app_state.configure_tls_ca(startup.material.ca.clone());
+                app_state.set_tls_port(startup.port);
+                Some(startup)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "https unavailable; continuing with http only");
+                None
+            }
+        }
+    } else {
+        tracing::info!("https disabled (PALMPAD_TLS=off)");
+        None
+    };
+    let tls_port = tls_startup.as_ref().map(|startup| startup.port);
 
     let server_name = std::env::var("PALMPAD_NAME")
         .ok()
@@ -448,9 +503,10 @@ pub fn start_server(
     }
     let server_state = app_state.clone();
     let web_dir_for_server = web_dir.clone();
+    let router = app_with_assets(server_state, web_dir_for_server);
+    let http_router = router.clone();
     runtime.handle().spawn(async move {
-        let app = app_with_assets(server_state, web_dir_for_server)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let app = http_router.into_make_service_with_connect_info::<std::net::SocketAddr>();
         let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::warn!(%error, "cannot set TCP_NODELAY");
@@ -460,6 +516,32 @@ pub fn start_server(
             tracing::error!(%error, "server stopped");
         }
     });
+    match tls_startup {
+        Some(startup) => {
+            let https_address = format!("https://0.0.0.0:{}", startup.port);
+            let material = &startup.material;
+            tracing::info!(
+                address = %https_address,
+                ca = if material.created_ca { "created" } else { "reused" },
+                leaf = if material.renewed_leaf { "renewed" } else { "reused" },
+                ca_cert = %material.ca_cert_path.display(),
+                san = ?material.san_names,
+                "https server listening"
+            );
+            tracing::info!(
+                "iPhone CA profile: http://{advertised}:{port}/palm-pad-ca.mobileconfig (also /palm-pad-ca.crt)"
+            );
+            let config = startup.material.server_config.clone();
+            runtime.handle().spawn(async move {
+                if let Err(error) =
+                    palmpad_server::tls::serve_tls(startup.listener, config, router).await
+                {
+                    tracing::error!(%error, "https server stopped");
+                }
+            });
+        }
+        None => tracing::info!("https listener inactive"),
+    }
 
     Ok(Shell {
         runtime,
@@ -467,6 +549,7 @@ pub fn start_server(
         text_sink: backend_text,
         bind,
         port,
+        tls_port,
         downloads,
         audit,
         settings_path: data_dir.join("settings.json"),

@@ -142,12 +142,11 @@ supported.
 
 ### Android native shell
 
-- The ASR tab captures through the WebView: the manifest declares
-  `RECORD_AUDIO`/`MODIFY_AUDIO_SETTINGS` and the generated Tauri
+- The composer microphone button captures through the WebView: the manifest
+  declares `RECORD_AUDIO`/`MODIFY_AUDIO_SETTINGS` and the generated Tauri
   `RustWebChromeClient` maps the WebView's audio-capture request to them, so the
-  OS prompt appears on the first tap. Verified on the emulator (812 frames
-  streamed). Moving capture into the Rust host with `cpal` plus a foreground
-  service is still the plan for background use.
+  OS prompt appears on the first tap. Moving capture into the Rust host with
+  `cpal` plus a foreground service is still the plan for background use.
 - Permissions: `RECORD_AUDIO`, `INTERNET`, `FOREGROUND_SERVICE`,
   `FOREGROUND_SERVICE_MICROPHONE`, and local network access as required by the
   target Android version.

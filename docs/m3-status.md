@@ -1,4 +1,12 @@
-# M3 status — PC audio (preview and ASR removed)
+# M3 status — PC audio (local ASR restored additively on v6)
+
+> **Update 2026-12-18.** Local speech recognition is back on the control lane
+> (`asr_start`/`asr_chunk`/`asr_stop`/`asr_cancel` → `asr_result`/`asr_error`,
+> `asr` scope) using this PC's transcribe-cpp + SenseVoice engine through
+> `scripts/asr-helper.mjs`; no cloud service or API key. The phone's mic
+> button streams 16 kHz mono s16le PCM and appends the text to the draft. See
+> `docs/protocol.md` §4 Voice input. The old "ASR uplink: no real engine yet"
+> section below is historical.
 
 > **Update 2026-12-10 (protocol v2).** Window preview and the ASR/PCM uplink
 > were removed with the phone's preview and recognition tabs. What remains from

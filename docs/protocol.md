@@ -1,12 +1,13 @@
 # PalmPad Wire Protocol v6
 
-Status: implemented. v2 removed the ASR, window-preview, clipboard-control and
-panel messages, and added app switching. v4 drops the audio source choice:
-`audio_start` always streams the PC's system audio, never its microphone. v6
-adds the WebRTC media plane (`rtc_*` signaling, `video` scope, H.264 screen
-video and Opus audio over the same peer connection) while keeping the v4
-WebSocket audio lane as the fallback. The Rust server, the PWA and the native
-host share this document.
+Status: implemented. v2 removed the old cloud-style ASR uplink, window-preview,
+clipboard-control and panel messages, and added app switching. v4 drops the
+audio source choice: `audio_start` always streams the PC's system audio, never
+its microphone. v6 adds the WebRTC media plane (`rtc_*` signaling, `video`
+scope, H.264 screen video and Opus audio over the same peer connection) while
+keeping the v4 WebSocket audio lane as the fallback. The `asr_*` messages
+(local PC speech-to-text, §4 Voice input) are additive on v6 and do not bump
+the version. The Rust server, the PWA and the native host share this document.
 
 This document is the single alignment source for the Rust server, the native
 mobile host, and the PWA. The TypeScript types are generated from the Rust
@@ -81,6 +82,11 @@ QR: palmpad://pair?v=1&host=192.168.1.20&port=12000&pk=<b64>&fp=<hex>&token=<one
   page opened by scanning carries it automatically, while a native app that
   only knows the PC address may omit it. When supplied, it must be valid and is
   burned; first pairing is still gated by the SAS approval on the PC.
+- When the LAN HTTPS listener is enabled, the URI may also carry optional
+  `tls=1&tls_port=12443` parameters and the server publishes
+  `https://host:tls_port/#token=<token>` alongside the HTTP `web_url`. The
+  HTTPS listener serves the same PWA and `/ws/control` (as `wss://`). See
+  `docs/https-lan.md`.
 - First pairing: Noise `XX`, then both sides display a **6-digit SAS** derived
   from the handshake transcript. The user confirms they match on the PC.
 - Paired reconnect: Noise `IK`; the phone knows the PC static key, the PC knows
@@ -280,6 +286,59 @@ and the host inserts the composed text. Upload success alone does not insert
 anything. A failed commit inserts nothing, so the phone keeps its draft and
 paths and may retry; successful commits are cached by `(device, commit id)`
 exactly like text-only commits.
+
+### Voice input (local PC speech recognition)
+
+The phone can dictate into the composer, but the recognition runs on the PC
+using this machine's local transcribe-cpp (SenseVoice) engine and model from
+Orca. There is no cloud service and no API key; the PC does not need Orca's
+desktop UI to be running. The phone's system IME and `text_*` path are
+unchanged: recognised text is appended to the draft and the user still taps
+send.
+
+| type | direction | fields |
+|---|---|---|
+| `asr_start` | phone → PC | `id` |
+| `asr_chunk` | phone → PC | `id`, `data` (bin) |
+| `asr_stop` | phone → PC | `id` |
+| `asr_cancel` | phone → PC | `id` |
+| `asr_result` | PC → phone | `id`, `text`, `language?` |
+| `asr_error` | PC → phone | `id`, `code`, `message` |
+
+- **Audio format.** 16 kHz mono signed 16-bit little-endian PCM in MessagePack
+  `bin` (never base64), streamed while recording. One capture per device; a
+  new `asr_start` replaces the previous one. Captures are capped at 60 s
+  (`1 920 000` bytes); exceeding it returns `asr_error {code:"too_long"}` and
+  drops the capture.
+- **Scope and audit.** Every ASR message requires the `asr` scope; a missing
+  scope returns the existing `error {code:"permission"}` and is audited as
+  `denied {scope:"asr"}`. Events `asr_start`, `asr_stop {bytes}`,
+  `asr_result {chars, language, ms}`, `asr_error {code, ms}` and
+  `asr_cancel {reason, phase}` are audited without storing recognised text.
+- **Capability and availability.** `hello.capabilities` includes `"asr"`.
+  After `auth_ok` the phone may ask `config {key:"asr", value:"on"}` and the
+  PC answers `config {key:"asr", value:{available, detail}}`; `detail` is a
+  readable Chinese explanation when the helper, Node, engine or model is
+  missing.
+- **Processing.** `asr_stop` queues a transcription off the control loop and
+  pushes `asr_result` or `asr_error` carrying the same `id`. The helper trims
+  leading/trailing silence, splits audio longer than the model's 30 s window
+  into ≤29 s pieces at the lowest-energy 20 ms frame near each boundary, and
+  concatenates the segment texts. Language is one of `zh`, `yue`, `en`, `ja`,
+  `ko` when detected (`language` is optional).
+- **Lifecycle.** `asr_cancel`, a control-session close/replacement, device
+  revocation or removing the `asr` scope cancels the capture and any running
+  transcription and kills the helper process. `asr_error` codes are
+  `asr_unavailable` (engine/model/Node missing or `PALMPAD_ASR=off`),
+  `too_long`, `empty_audio` (empty/too short/silent), `invalid_state`
+  (chunk/stop without a matching capture), `not_ready` (stale control
+  session), `engine_timeout` and `engine_error`.
+- **Host configuration.** Defaults probe `/opt/Orca` and
+  `~/.config/orca/speech-models/sense-voice-zh-en-ja-ko-yue/SenseVoiceSmall-Q8_0.gguf`;
+  `PALMPAD_ASR_NODE`, `PALMPAD_ASR_ENGINE_PATH`, `PALMPAD_ASR_MODEL`,
+  `PALMPAD_ASR_HELPER`, `PALMPAD_ASR_BACKEND` (default `cpu`) and
+  `PALMPAD_ASR=off` override them. The helper is `scripts/asr-helper.mjs`
+  (also bundled under `usr/lib/PalmPad/scripts/` in the deb/AppImage).
 
 ### Audio (legacy WebSocket fallback)
 
@@ -521,6 +580,12 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `unsupported` | platform/engine unavailable | fall back to the documented alternative |
 | `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
 | `audio_not_ready` | control session was replaced (reconnect race) | keep the intent and retry after reconnect |
+| `asr_unavailable` | host has no local ASR helper/Node/engine/model or `PALMPAD_ASR=off` | show the reason (`detail`); do not retry in a loop |
+| `too_long` | voice capture exceeded the 60 s cap (`1 920 000` bytes) | stop recording; let the user retry shorter |
+| `empty_audio` | capture was shorter than 0.2 s or silent | show "没有识别到语音"; let the user retry |
+| `invalid_state` | `asr_chunk`/`asr_stop` for an unknown or replaced capture | restart dictation |
+| `engine_timeout` | local transcription exceeded the 60 s job timeout | show the reason; let the user retry |
+| `engine_error` | helper or model failed while transcribing | show the reason; let the user retry |
 | `bad_offer` | invalid/oversized/unsupported RTC SDP | fall back to legacy audio; close/share UI shows error |
 | `capture_denied` | the share prompt was cancelled/failed or sharing stayed off | show the reason; let the user retry from the phone |
 | `rtc_unavailable` | RTC video backend/UDP bind unavailable | hide/disable video; keep audio fallback |
@@ -538,8 +603,9 @@ used for the QR URI, mDNS SRV and beacon reply.
   negotiation. The PWA and the native shell are bundled with the same version
   as the server they connect to, so this only matters for stale pages.
 - New optional fields are additive; unknown fields are ignored by both sides.
-  The optional `text_commit.attachments` field and the
-  `config {key:"attachments"}` request/reply are additive, so they do not bump
+  The optional `text_commit.attachments` field, the
+  `config {key:"attachments"}` request/reply, and the additive `asr_*` message
+  family + `asr` scope / `config {key:"asr"}` / `"asr"` capability do not bump
   the version.
 - Removing a field or changing semantics bumps the protocol version.
 

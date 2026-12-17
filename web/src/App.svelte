@@ -34,6 +34,13 @@
     type UploadItem,
   } from "./lib/upload";
   import {
+    DictationController,
+    appendDictation,
+    sanitizeAsrStatus,
+    type AsrHostStatus,
+    type DictationState,
+  } from "./lib/asr";
+  import {
     DEFAULT_ATTACHMENT_LIMITS,
     acceptFiles,
     composeCommitText,
@@ -65,9 +72,11 @@
   import { forget, loadState, save, type StoredState } from "./lib/storage";
   import { fromBase64Url, toBase64Url } from "./lib/bytes";
   import {
+    controlUrlFor,
     formatAddress,
     loadServers,
     migrateLegacy,
+    parsePairingLink,
     removeServer,
     shortFingerprint,
     splitHostPort,
@@ -148,6 +157,7 @@
   let token = $state("");
   let manualToken = $state("");
   let serverHost = $state(readHost());
+  let serverTls = $state(false);
   let serverName = $state("PalmPad");
 
   let prefs = $state<LocalPrefs>(loadPrefs());
@@ -232,6 +242,8 @@
 
   let audioStatus = $state<AudioStatus>("off");
   let audioTransport = $state<AudioTransport | null>(null);
+  let asrHost = $state<AsrHostStatus | null>(null);
+  let dictationState = $state<DictationState>("idle");
   let rtcStatus = $state<Record<string, unknown> | null>(null);
   let videoOpen = $state(false);
   let videoPhase = $state<RtcPhase>("idle");
@@ -301,6 +313,55 @@
       }
     },
   });
+
+  const dictation = new DictationController({
+    onState: (state) => {
+      dictationState = state;
+    },
+    onText: (recognized) => {
+      appendDictatedText(recognized);
+    },
+    onError: (message) => {
+      error = message;
+    },
+    onNotice: (message) => {
+      notice = message;
+    },
+  });
+
+  /** Append recognised speech to the draft (never sends automatically). */
+  function appendDictatedText(recognized: string): void {
+    const next = appendDictation(text, recognized);
+    if (next === text) return;
+    text = next;
+    previewActive = text.trim().length > 0;
+    syncTextareaHeight();
+    schedulePreview(150);
+    haptic(8);
+  }
+
+  /** Composer microphone button: start / stop & recognise / cancel. */
+  function toggleDictation(): void {
+    if (!connected || !client) {
+      notice = "未连接电脑";
+      return;
+    }
+    haptic(6);
+    if (dictationState === "idle") {
+      error = "";
+      if (!client.supports("asr")) {
+        error = "电脑端不支持语音识别，请更新电脑端 PalmPad 后重试";
+        return;
+      }
+      if (asrHost && !asrHost.available) {
+        error = asrHost.detail ?? "电脑端未配置本地语音识别";
+        return;
+      }
+      composerPanel = null;
+      textareaEl?.blur();
+    }
+    void dictation.toggle(client, connected);
+  }
 
   const rtc = new RtcController({
     onPhase: (phase, detail) => {
@@ -558,6 +619,17 @@
     return Math.max(0, Math.ceil((reconnectNextAt - Date.now()) / 1000));
   });
   const paired = $derived(knownServers.length > 0);
+  const asrButtonTitle = $derived(
+    dictationState === "recording"
+      ? "点击停止并识别"
+      : dictationState === "transcribing"
+        ? "正在识别，点击取消"
+        : dictationState === "starting"
+          ? "正在准备麦克风，点击取消"
+          : asrHost && !asrHost.available
+            ? (asrHost.detail ?? "电脑端未配置语音识别")
+            : "语音输入（电脑本地识别）",
+  );
   const formattedSas = $derived(sas.length === 6 ? `${sas.slice(0, 3)} ${sas.slice(3)}` : sas);
   const historyFontPx = $derived(HISTORY_FONT_PX[prefs.historyFont]);
   /** Ambient history rows that fit roughly a third of the screen. */
@@ -577,7 +649,11 @@
         pk: server.pk,
         fp: server.fp,
         name: server.name,
-        address: { host: server.host, port: server.port },
+        address: {
+          host: server.host,
+          port: server.port,
+          ...(server.tls ? { tls: true } : {}),
+        },
         source: "history" as const,
       }));
     const pageHost = typeof location !== "undefined" ? location.hostname : undefined;
@@ -592,27 +668,38 @@
       !location.hostname.endsWith("tauri.localhost")
     ) {
       const address = splitHostPort(location.host);
+      const pageTls = location.protocol === "https:";
       const matchesKnown = knownServers.some(
-        (server) => server.host === address.host && server.port === address.port,
+        (server) =>
+          server.host === address.host &&
+          server.port === address.port &&
+          (server.tls === true) === pageTls,
       );
       if (
         address.host &&
         !matchesKnown &&
         !live.some(
           (server) =>
-            server.address.host === address.host && server.address.port === address.port,
+            server.address.host === address.host &&
+            server.address.port === address.port &&
+            (server.address.tls === true) === pageTls,
         )
       ) {
         live.push({
           pk: "",
           fp: "",
           name: "这台电脑",
-          address,
+          address: { ...address, ...(pageTls ? { tls: true } : {}) },
           source: "manual",
         });
       }
     }
-    return rankTargets([...live, ...history], knownServers, pageHost);
+    return rankTargets(
+      [...live, ...history],
+      knownServers,
+      pageHost,
+      typeof location !== "undefined" ? location.protocol : undefined,
+    );
   });
 
   // One snapshot feeds both HUD forms. `hudTick` nudges it while the audio
@@ -705,8 +792,10 @@
     stored = loadState();
     knownServers = loadServers();
     if (knownServers.length === 0 && stored.deviceId && stored.serverPublicKey) {
+      const legacyHost = readHost();
       knownServers = migrateLegacy({
-        host: readHost(),
+        host: legacyHost,
+        tls: parseTarget(legacyHost).tls,
         deviceId: stored.deviceId,
         serverPublicKey: stored.serverPublicKey,
       });
@@ -715,7 +804,10 @@
     if (location.hostname.endsWith("tauri.localhost") && knownServers.length > 0) {
       const latest = [...knownServers].sort((left, right) => right.lastOk - left.lastOk)[0];
       serverHost = formatAddress(latest.host, latest.port);
+      serverTls = latest.tls === true;
       serverName = latest.name || "PalmPad";
+    } else {
+      serverTls = parseTarget(serverHost || location.host).tls;
     }
 
     hudTimer = setInterval(() => {
@@ -799,6 +891,7 @@
       releaseDrag(true);
       detachRtcMedia();
       clearUploads();
+      dictation.reset();
       audio.dispose();
       client?.close();
     };
@@ -830,15 +923,21 @@
     return new URLSearchParams(location.search).get("token") ?? "";
   }
 
-  function wsUrl(): string {
-    const { host, port } = splitHostPort(serverHost || location.host);
-    return wsUrlFor(host, port);
+  function parseTarget(value: string) {
+    return parsePairingLink(
+      value || (typeof location !== "undefined" ? location.host : ""),
+      typeof location !== "undefined" && location.protocol === "https:",
+    );
   }
 
-  function wsUrlFor(host: string, port: number): string {
-    const shown = formatAddress(host, port);
-    const scheme = shown === location.host && location.protocol === "https:" ? "wss" : "ws";
-    return `${scheme}://${shown}/ws/control`;
+  function wsUrl(): string {
+    const { host, port } = splitHostPort(serverHost || location.host);
+    return wsUrlFor(host, port, serverTls);
+  }
+
+  function wsUrlFor(host: string, port: number, tls = false): string {
+    const protocol = typeof location !== "undefined" ? location.protocol : "";
+    return controlUrlFor(host, port, tls, protocol);
   }
 
   function deviceName(): string {
@@ -928,8 +1027,9 @@
     if (!stored) return;
     void startDiscovery();
     const host = readHost();
-    const supplied = token || manualToken;
-    if (supplied && host) {
+    const parsedHost = parseTarget(host);
+    const supplied = token || manualToken || parsedHost.token || "";
+    if (supplied && parsedHost.host) {
       await connectTo(candidateForAddress(host, supplied), { token: supplied });
       return;
     }
@@ -982,18 +1082,26 @@
   }
 
   function candidateForAddress(value: string, suppliedToken?: string): Candidate {
-    const { host, port } = splitHostPort(value);
-    const known = knownServers.find((server) => server.host === host && server.port === port);
+    const parsed = parseTarget(value);
+    const { host, port, tls } = parsed;
+    const tokenSupplied = Boolean(suppliedToken || parsed.token);
+    const known = knownServers.find(
+      (server) =>
+        server.host === host &&
+        server.port === port &&
+        (server.tls === true) === tls,
+    );
     if (known) return candidateFromKnown(known);
+    const address = { host, port, ...(tls ? { tls: true } : {}) };
     // A legacy pairing at a new address: IK against the saved key is safe,
     // because a different PC fails the handshake instead of pairing silently.
     // With a QR token and no known PC, the user means a new first pairing.
-    if (!suppliedToken && stored?.deviceId && stored.serverPublicKey) {
+    if (!tokenSupplied && stored?.deviceId && stored.serverPublicKey) {
       return {
         pk: toBase64Url(stored.serverPublicKey),
         fp: shortFingerprint(stored.serverPublicKey),
         name: "已配对的电脑",
-        addresses: [{ host, port }],
+        addresses: [address],
         paired: true,
         reachable: true,
         inSubnet: false,
@@ -1006,7 +1114,7 @@
       pk: "",
       fp: "",
       name: "电脑",
-      addresses: [{ host, port }],
+      addresses: [address],
       paired: false,
       reachable: true,
       inSubnet: false,
@@ -1073,6 +1181,7 @@
     clearReconnect();
     if (!background) {
       detachRtcMedia();
+      dictation.reset();
       audio.detach();
       releaseDrag(true);
       currentPk = candidate.pk || null;
@@ -1084,6 +1193,7 @@
       leaseBlocked = false;
       inputWarning = "";
       apps = [];
+      asrHost = null;
       serverName = candidate.name && candidate.name !== "电脑" ? candidate.name : "PalmPad";
       linkDown = false;
       phase = "connecting";
@@ -1102,12 +1212,13 @@
         attempts,
         async (address) => {
         serverHost = formatAddress(address.host, address.port);
+        serverTls = address.tls === true;
         client?.close();
         const current = new PalmpadClient();
         client = current;
         let established = false;
         const connectOptions: ConnectOptions = {
-          url: wsUrlFor(address.host, address.port),
+          url: wsUrlFor(address.host, address.port, address.tls === true),
           token: connectToken,
           identity: stored!.identity,
           deviceId,
@@ -1148,6 +1259,7 @@
                 status = "已断开，正在重连…";
                 notice = "";
                 detachRtcMedia();
+      dictation.reset();
       audio.detach();
                 // The socket is gone; dropping the client keeps every guarded
                 // input from touching a closed lane (releaseDrag included).
@@ -1169,6 +1281,7 @@
               manualClose = true;
               clearReconnect();
               detachRtcMedia();
+      dictation.reset();
       audio.detach();
               releaseDrag(true);
               linkDown = false;
@@ -1187,7 +1300,14 @@
               }
             },
             onError: (message) => {
-              error = message;
+              if (dictation.handleHostError(message)) return;
+              error = /scope:\s*asr/i.test(message)
+                ? "电脑未授予语音识别权限，请在电脑端「设备」页开启「语音识别」"
+                : message;
+            },
+            onAsrError: (failure) => {
+              if (client !== current) return;
+              dictation.handleRemoteError(failure.id, failure.code, failure.message);
             },
             onWarning: (message) => {
               inputWarning = message;
@@ -1239,6 +1359,8 @@
                 rtcStatus = value as Record<string, unknown>;
               } else if (key === "attachments") {
                 attachLimits = sanitizeAttachmentLimits(value);
+              } else if (key === "asr") {
+                asrHost = sanitizeAsrStatus(value);
               } else if (key === "magnifier") {
                 magnifierSize = sanitizeMagnifierSize(value);
               } else if (key === "cursor") {
@@ -1280,6 +1402,7 @@
         name: resolvedName,
         host: parsed.host,
         port: parsed.port,
+        tls: serverTls,
         deviceId: info.deviceId,
         lastOk: Date.now(),
       });
@@ -1321,6 +1444,7 @@
           phase = "closed";
           error = describeConnectError(cause, isPaired);
           detachRtcMedia();
+      dictation.reset();
       audio.detach();
         } else {
           scheduleReconnect();
@@ -1331,6 +1455,7 @@
         status = "连接失败";
         error = describeConnectError(cause, isPaired);
         detachRtcMedia();
+      dictation.reset();
       audio.detach();
         // A first pairing that already showed a SAS must not retry by
         // itself: the PC would get another approval prompt.
@@ -1370,9 +1495,19 @@
     );
   }
 
-  function addressFrom(value: string): Array<{ host: string; port: number }> {
-    const { host, port } = splitHostPort(value || location.host);
-    return host ? [{ host, port }] : [];
+  function addressFrom(
+    value: string,
+  ): Array<{ host: string; port: number; tls?: boolean }> {
+    const parsed = parseTarget(value);
+    return parsed.host
+      ? [
+          {
+            host: parsed.host,
+            port: parsed.port,
+            ...(parsed.tls ? { tls: true } : {}),
+          },
+        ]
+      : [];
   }
 
   function describeConnectError(cause: unknown, isPaired: boolean): string {
@@ -1464,11 +1599,14 @@
       error = "请先填写电脑地址，例如 192.168.1.20:12000";
       return;
     }
+    if (!parseTarget(serverHost).host) {
+      error = "无法解析电脑地址，请检查 IP、端口或配对链接";
+      return;
+    }
+    const supplied = manualToken || token || parseTarget(serverHost).token || undefined;
     pairingRetries = 0;
     pendingPairing = null;
-    await connectTo(candidateForAddress(serverHost, manualToken || token || undefined), {
-      token: manualToken || token || undefined,
-    });
+    await connectTo(candidateForAddress(serverHost, supplied), { token: supplied });
   }
 
   function cancelPairing(): void {
@@ -1492,6 +1630,7 @@
     manualClose = true;
     clearReconnect();
     detachRtcMedia();
+      dictation.reset();
       audio.detach();
     releaseDrag(true);
     padCancel();
@@ -1530,12 +1669,14 @@
     manualClose = true;
     clearReconnect();
     detachRtcMedia();
+      dictation.reset();
       audio.detach();
     releaseDrag(true);
     padCancel();
     // Paths belong to the old PC's download root; never carry them across.
     clearUploads();
     attachLimits = { ...DEFAULT_ATTACHMENT_LIMITS };
+    asrHost = null;
     client?.close();
     client = null;
     linkDown = false;
@@ -2076,6 +2217,7 @@
     manualClose = true;
     clearReconnect();
     detachRtcMedia();
+      dictation.reset();
       audio.detach();
     releaseDrag(true);
     client?.close();
@@ -2109,8 +2251,10 @@
     if (knownServers.length > 0) {
       const latest = [...knownServers].sort((left, right) => right.lastOk - left.lastOk)[0];
       serverHost = formatAddress(latest.host, latest.port);
+      serverTls = latest.tls === true;
     } else {
       serverHost = readHost();
+      serverTls = parseTarget(serverHost || location.host).tls;
     }
     currentPk = null;
     foundServers = [];
@@ -2365,7 +2509,7 @@
                 </span>
                 <span class="server-addr">
                   {#if candidate.addresses[0]}
-                    {formatAddress(candidate.addresses[0].host, candidate.addresses[0].port)}
+                    {candidate.addresses[0].tls ? "https://" : ""}{formatAddress(candidate.addresses[0].host, candidate.addresses[0].port)}
                   {:else}
                     未广播地址
                   {/if}
@@ -2416,7 +2560,7 @@
             <summary>手动输入电脑地址</summary>
             <div class="field-row">
               <label for="host">电脑 IP 与端口</label>
-              <input id="host" bind:value={serverHost} placeholder="192.168.1.20:12000" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              <input id="host" bind:value={serverHost} placeholder="192.168.1.20:12000 或 https://…:12443" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
             </div>
             <div class="field-row">
               <label for="token">配对令牌（可选）</label>
@@ -2678,6 +2822,21 @@
           </div>
         {/if}
 
+        {#if dictationState !== "idle"}
+          <div class="asr-status" role="status" aria-live="polite">
+            {#if dictationState === "recording"}
+              <span class="asr-dot" aria-hidden="true"></span>
+              <span>正在聆听… 点按麦克风结束</span>
+            {:else if dictationState === "transcribing"}
+              <span class="asr-spinner" aria-hidden="true"></span>
+              <span>正在识别…</span>
+            {:else}
+              <span class="asr-spinner" aria-hidden="true"></span>
+              <span>准备麦克风…</span>
+            {/if}
+          </div>
+        {/if}
+
         <div class="composer-input">
           {#if previewActive}
             <span class="preview-pulse" title="正在同步至电脑浮窗"></span>
@@ -2716,6 +2875,37 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
               <path d="M12 5v14M5 12h14" />
             </svg>
+          </button>
+
+          <button
+            type="button"
+            class="composer-circle mic"
+            class:recording={dictationState === "recording"}
+            class:transcribing={dictationState === "transcribing" || dictationState === "starting"}
+            class:on={dictationState !== "idle"}
+            disabled={!connected}
+            onclick={toggleDictation}
+            aria-label={dictationState === "idle"
+              ? "语音输入"
+              : dictationState === "recording"
+                ? "停止录音并识别"
+                : dictationState === "transcribing"
+                  ? "取消识别"
+                  : "取消录音准备"}
+            title={asrButtonTitle}
+          >
+            {#if dictationState === "recording"}
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2.5" />
+              </svg>
+            {:else if dictationState === "transcribing" || dictationState === "starting"}
+              <span class="asr-inline-spinner" aria-hidden="true"></span>
+            {:else}
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="3" width="6" height="11" rx="3" />
+                <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
+              </svg>
+            {/if}
           </button>
 
           <div class="composer-actions" role="group" aria-label="编辑与发送">

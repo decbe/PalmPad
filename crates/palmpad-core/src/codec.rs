@@ -127,6 +127,80 @@ mod tests {
     }
 
     #[test]
+    fn asr_messages_round_trip_with_binary_chunks() {
+        let messages = vec![
+            ControlMessage::AsrStart(crate::AsrStart { id: "asr-1".into() }),
+            ControlMessage::AsrChunk(crate::AsrChunk {
+                id: "asr-1".into(),
+                data: vec![0x00, 0x80, 0xff, 0x7f, 0x10, 0x20],
+            }),
+            ControlMessage::AsrStop(crate::AsrStop { id: "asr-1".into() }),
+            ControlMessage::AsrCancel(crate::AsrCancel { id: "asr-1".into() }),
+            ControlMessage::AsrResult(crate::AsrResult {
+                id: "asr-1".into(),
+                text: "你好世界".into(),
+                language: Some("zh".into()),
+            }),
+            ControlMessage::AsrError(crate::AsrError {
+                id: "asr-1".into(),
+                code: "empty_audio".into(),
+                message: "没有听到语音".into(),
+            }),
+        ];
+        for message in messages {
+            let bytes = encode_control(&message).expect("encode");
+            let decoded = decode_control(&bytes).expect("decode");
+            assert_eq!(message, decoded);
+
+            // The discriminator is the snake_case wire name and the chunk
+            // payload is MessagePack bin, not a base64 string.
+            let raw = String::from_utf8_lossy(&bytes);
+            match &message {
+                ControlMessage::AsrStart(_) => assert!(raw.contains("asr_start")),
+                ControlMessage::AsrChunk(chunk) => {
+                    assert!(raw.contains("asr_chunk"));
+                    assert!(raw.contains("data"));
+                    // Base64 of the payload would be visible as text; the bin
+                    // header keeps the raw bytes in the stream instead.
+                    let encoded = base64_encode(&chunk.data);
+                    assert!(!raw.contains(&encoded));
+                    assert_eq!(chunk.data.len(), 6);
+                }
+                ControlMessage::AsrStop(_) => assert!(raw.contains("asr_stop")),
+                ControlMessage::AsrCancel(_) => assert!(raw.contains("asr_cancel")),
+                ControlMessage::AsrResult(_) => assert!(raw.contains("asr_result")),
+                ControlMessage::AsrError(_) => assert!(raw.contains("asr_error")),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let group = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((group >> 18) & 63) as usize] as char);
+            out.push(TABLE[((group >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((group >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(group & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
     fn unknown_type_is_rejected() {
         // A map with a discriminator but no matching variant.
         let mut bytes = Vec::new();

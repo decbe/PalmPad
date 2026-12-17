@@ -71,6 +71,47 @@ describe("probeKnown", () => {
     expect(calls.find((call) => call.url.startsWith("http://"))?.init?.mode).toBe("no-cors");
   });
 
+  it("uses https for a TLS server and avoids mixed content on an HTTPS page", async () => {
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { host: "192.168.1.5:12443", hostname: "192.168.1.5", protocol: "https:" },
+    });
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      calls.push(String(url));
+      if (String(url) === "/health") {
+        return {
+          ok: true,
+          json: async () => ({
+            service: "palmpad",
+            fp: "aabbccddeeff0011",
+            pk: "REAL_PK",
+            name: "Desk",
+          }),
+        };
+      }
+      return { ok: true };
+    });
+    const found = await probeKnown([
+      saved({ port: 12443, tls: true }),
+      saved({ pk: "PLAIN", fp: "FEDCBA9876543210", port: 12000 }),
+      saved({
+        pk: "OTHER_TLS",
+        fp: "0011223344556677",
+        host: "192.168.1.6",
+        port: 12443,
+        tls: true,
+      }),
+    ]);
+    // TLS same-origin uses /health; TLS cross-origin probes https; the plain
+    // HTTP entry is skipped because an HTTPS page cannot fetch it.
+    expect(found.find((item) => item.address.host === "192.168.1.5")?.pk).toBe("REAL_PK");
+    expect(found.find((item) => item.address.host === "192.168.1.6")?.address.tls).toBe(true);
+    expect(found.some((item) => item.address.port === 12000)).toBe(false);
+    expect(calls.every((url) => !url.startsWith("http://"))).toBe(true);
+    expect(calls).toContain("https://192.168.1.6:12443/health");
+  });
+
   it("skips a saved PC that is not reachable", async () => {
     vi.stubGlobal("fetch", async () => {
       throw new TypeError("connection refused");

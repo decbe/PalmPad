@@ -22,6 +22,7 @@ need a real phone.
 | Change | Status | Evidence |
 |---|---|---|
 | Remove ASR | done | `palmpad-asr` crate, `asr_*` messages, `web/src/lib/uplink.ts` and `docs/asr.md` are gone; `cargo test --workspace` |
+| Restore local ASR (v6 additive) | done | `scripts/asr-helper.mjs` (transcribe-cpp + SenseVoice), `palmpad-server/src/asr.rs`, `asr_*` control messages + `asr` scope, composer mic button (`web/src/lib/asr.ts`), `m6_asr.rs` + ignored real-audio test, vitest dictation/resampler tests; no cloud/API key |
 | Remove window preview | done | preview messages, `web/src/lib/preview.ts`, X11/JPEG capture and the `image`/`x11rb` dependencies removed from `palmpad-media` |
 | Remove clipboard control plane | done | three messages, watcher, scopes and desktop checkboxes removed; `InputBackend` clipboard primitives stay for paste insertion |
 | Remove panels, joystick, letter keyboard, tab bar | done | `panels.rs`, `macro_run`, `joystick.ts`, `MAIN_ROWS`, 8-tab `App.svelte` removed |

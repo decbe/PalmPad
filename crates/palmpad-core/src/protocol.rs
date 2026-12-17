@@ -579,6 +579,59 @@ pub struct RtcStop {
     pub reason: Option<String>,
 }
 
+/// Phone → PC: begin buffering one voice utterance for local transcription.
+/// The phone resamples its microphone to 16 kHz mono s16le PCM and streams it
+/// with `asr_chunk`; one capture is active per device and a new start replaces
+/// the previous one. Needs the `asr` scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrStart {
+    pub id: String,
+}
+
+/// Phone → PC: append 16 kHz mono s16le PCM (`bin`, never base64).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrChunk {
+    pub id: String,
+    #[serde(with = "serde_bytes")]
+    #[ts(type = "Uint8Array")]
+    pub data: Vec<u8>,
+}
+
+/// Phone → PC: finish the capture and transcribe it on the PC. The answer is
+/// an asynchronous `asr_result` or `asr_error` carrying the same `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrStop {
+    pub id: String,
+}
+
+/// Phone → PC: drop the capture and cancel any transcription in flight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrCancel {
+    pub id: String,
+}
+
+/// PC → phone: recognised text for the matching `asr_start`/`asr_stop`.
+/// The phone appends it to the draft; it never sends it automatically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrResult {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub language: Option<String>,
+}
+
+/// PC → phone: voice transcription failed or was refused. `code` is one of
+/// `asr_unavailable`, `too_long`, `empty_audio`, `invalid_state`, `not_ready`,
+/// `engine_timeout`, `engine_error` (a missing scope is the control `error`
+/// with code `permission`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrError {
+    pub id: String,
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Ping {
     pub t: u64,
@@ -632,6 +685,12 @@ pub enum ControlMessage {
     RtcAnswer(RtcAnswer),
     RtcError(RtcError),
     RtcStop(RtcStop),
+    AsrStart(AsrStart),
+    AsrChunk(AsrChunk),
+    AsrStop(AsrStop),
+    AsrCancel(AsrCancel),
+    AsrResult(AsrResult),
+    AsrError(AsrError),
     Ping(Ping),
     Pong(Pong),
     Error(ErrorMessage),

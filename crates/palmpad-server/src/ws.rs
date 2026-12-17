@@ -6,10 +6,10 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::response::Response;
 use palmpad_core::{
-    decode_control, encode_control, AppList, AudioTicket, AuthChallenge, AuthOk, ClientRole,
-    Config, ControlMessage, ErrorMessage, FileAccept, FileAck, FileListResult, FileResult,
-    FileStatus, Hello, HistoryList, MouseAction, MouseButton, MouseEvent, Pong, TextResult,
-    TextStatus, PROTOCOL_VERSION,
+    decode_control, encode_control, AppList, AsrCancel, AsrChunk, AsrError, AsrResult, AsrStart,
+    AsrStop, AudioTicket, AuthChallenge, AuthOk, ClientRole, Config, ControlMessage, ErrorMessage,
+    FileAccept, FileAck, FileListResult, FileResult, FileStatus, Hello, HistoryList, MouseAction,
+    MouseButton, MouseEvent, Pong, TextResult, TextStatus, PROTOCOL_VERSION,
 };
 use palmpad_crypto::{CryptoError, Direction, Handshake, LaneCipher};
 use palmpad_protocol::{FastPointer, KIND_FAST_POINTER};
@@ -113,7 +113,7 @@ async fn run(
             device_id: None,
             device_name: Some("PalmPad PC".into()),
             role: ClientRole::Desktop,
-            capabilities: vec!["text".into(), "pointer".into()],
+            capabilities: vec!["text".into(), "pointer".into(), "asr".into()],
         }),
     )
     .await?;
@@ -588,6 +588,16 @@ async fn handle_frame(
             crate::rtc::handle_offer(state.clone(), device, session_generation, offer).await,
         ]),
         ControlMessage::RtcStop(stop) => Ok(vec![crate::rtc::handle_stop(state, device, &stop)]),
+        ControlMessage::AsrStart(start) => {
+            Ok(handle_asr_start(state, device, session_generation, start))
+        }
+        ControlMessage::AsrChunk(chunk) => {
+            Ok(handle_asr_chunk(state, device, session_generation, chunk))
+        }
+        ControlMessage::AsrStop(stop) => {
+            Ok(handle_asr_stop(state, device, session_generation, stop))
+        }
+        ControlMessage::AsrCancel(cancel) => Ok(handle_asr_cancel(state, device, cancel)),
         ControlMessage::FileOffer(offer) => {
             if !device.has_scope("files") {
                 return Ok(denied(state, device, "files"));
@@ -861,6 +871,18 @@ async fn handle_frame(
                     value: crate::attachments::config_json(available, detail),
                 })]);
             }
+            if config.key == "asr" {
+                // Voice transcription status: whether this PC has the local
+                // engine/model/helper ready, and a readable reason otherwise.
+                let status = state.asr_status();
+                return Ok(vec![ControlMessage::Config(Config {
+                    key: "asr".into(),
+                    value: serde_json::json!({
+                        "available": status.available,
+                        "detail": status.detail,
+                    }),
+                })]);
+            }
             if config.key == "control" {
                 match config.value.as_str() {
                     Some("take") => {
@@ -999,6 +1021,271 @@ async fn stream_download(
         None,
         serde_json::json!({ "id": id, "bytes": offset, "complete": done }),
     );
+}
+
+fn asr_error_message(id: &str, code: &str, message: impl Into<String>) -> ControlMessage {
+    ControlMessage::AsrError(AsrError {
+        id: id.to_owned(),
+        code: code.to_owned(),
+        message: message.into(),
+    })
+}
+
+fn handle_asr_start(
+    state: &Arc<AppState>,
+    device: &Device,
+    generation: u64,
+    start: AsrStart,
+) -> Vec<ControlMessage> {
+    if !device.has_scope("asr") {
+        return denied(state, device, "asr");
+    }
+    let status = state.asr_status();
+    if !status.available {
+        let message = status
+            .detail
+            .unwrap_or_else(|| "电脑端本地语音识别不可用".into());
+        state.audit(
+            "asr_error",
+            Some(device),
+            serde_json::json!({ "phase": "start", "code": "asr_unavailable" }),
+        );
+        return vec![asr_error_message(&start.id, "asr_unavailable", message)];
+    }
+    if let Err(error) = state.begin_asr_capture(&device.id, generation, &start.id) {
+        state.audit(
+            "asr_error",
+            Some(device),
+            serde_json::json!({ "phase": "start", "code": error.code }),
+        );
+        return vec![asr_error_message(&start.id, &error.code, error.message)];
+    }
+    state.audit("asr_start", Some(device), serde_json::json!({}));
+    Vec::new()
+}
+
+fn handle_asr_chunk(
+    state: &Arc<AppState>,
+    device: &Device,
+    generation: u64,
+    chunk: AsrChunk,
+) -> Vec<ControlMessage> {
+    if !device.has_scope("asr") {
+        return denied(state, device, "asr");
+    }
+    match state.append_asr_chunk(&device.id, generation, &chunk.id, &chunk.data) {
+        Ok(()) => Vec::new(),
+        Err(error) => {
+            state.audit(
+                "asr_error",
+                Some(device),
+                serde_json::json!({
+                    "phase": "chunk",
+                    "code": error.code,
+                    "bytes": chunk.data.len(),
+                }),
+            );
+            vec![asr_error_message(&chunk.id, &error.code, error.message)]
+        }
+    }
+}
+
+fn handle_asr_stop(
+    state: &Arc<AppState>,
+    device: &Device,
+    generation: u64,
+    stop: AsrStop,
+) -> Vec<ControlMessage> {
+    if !device.has_scope("asr") {
+        return denied(state, device, "asr");
+    }
+    let Some(engine) = state.asr_engine() else {
+        state.cancel_asr(&device.id, Some(&stop.id), "unavailable");
+        state.audit(
+            "asr_error",
+            Some(device),
+            serde_json::json!({ "phase": "stop", "code": "asr_unavailable" }),
+        );
+        return vec![asr_error_message(
+            &stop.id,
+            "asr_unavailable",
+            "电脑端未配置本地语音识别",
+        )];
+    };
+    let status = engine.status();
+    if !status.available {
+        let message = status
+            .detail
+            .unwrap_or_else(|| "电脑端本地语音识别不可用".into());
+        state.cancel_asr(&device.id, Some(&stop.id), "unavailable");
+        state.audit(
+            "asr_error",
+            Some(device),
+            serde_json::json!({ "phase": "stop", "code": "asr_unavailable" }),
+        );
+        return vec![asr_error_message(&stop.id, "asr_unavailable", message)];
+    }
+    let pcm = match state.finish_asr_capture(&device.id, generation, &stop.id) {
+        Ok(pcm) => pcm,
+        Err(error) => {
+            state.audit(
+                "asr_error",
+                Some(device),
+                serde_json::json!({ "phase": "stop", "code": error.code }),
+            );
+            return vec![asr_error_message(&stop.id, &error.code, error.message)];
+        }
+    };
+    let Some(cancel_rx) = state.begin_asr_job(&device.id, generation, &stop.id) else {
+        return vec![asr_error_message(
+            &stop.id,
+            "not_ready",
+            "控制会话已失效，请重新连接后再试",
+        )];
+    };
+    state.audit(
+        "asr_stop",
+        Some(device),
+        serde_json::json!({ "bytes": pcm.len() }),
+    );
+    spawn_asr_job(
+        state.clone(),
+        device.id.clone(),
+        generation,
+        stop.id,
+        pcm,
+        engine,
+        cancel_rx,
+    );
+    Vec::new()
+}
+
+fn handle_asr_cancel(
+    state: &Arc<AppState>,
+    device: &Device,
+    cancel: AsrCancel,
+) -> Vec<ControlMessage> {
+    if !device.has_scope("asr") {
+        return denied(state, device, "asr");
+    }
+    state.cancel_asr(&device.id, Some(&cancel.id), "client");
+    Vec::new()
+}
+
+/// Run one transcription off the control loop. Cancellation, timeouts and
+/// session/scope changes drop the result and kill the helper process.
+fn spawn_asr_job(
+    state: Arc<AppState>,
+    device_id: String,
+    generation: u64,
+    request_id: String,
+    pcm: Vec<u8>,
+    engine: Arc<dyn crate::asr::AsrEngine>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let engine_for_block = engine.clone();
+        let request_for_block = request_id.clone();
+        let join = tokio::task::spawn_blocking(move || {
+            engine_for_block.transcribe(&request_for_block, &pcm)
+        });
+        let outcome = tokio::select! {
+            _ = &mut cancel_rx => {
+                engine.cancel(&request_id);
+                state.finish_asr_job(&device_id, &request_id);
+                return;
+            }
+            result = tokio::time::timeout(crate::asr::ASR_JOB_TIMEOUT, join) => result,
+        };
+        state.finish_asr_job(&device_id, &request_id);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let device = state.devices.find_by_id(&device_id);
+        let allowed = state.session_current(&device_id, generation)
+            && !state.is_revoked(&device_id)
+            && device
+                .as_ref()
+                .is_some_and(|device| device.has_scope("asr"));
+        if !allowed {
+            return;
+        }
+        match outcome {
+            Ok(Ok(Ok(transcript))) => {
+                let text = transcript.text.trim().to_owned();
+                if text.is_empty() {
+                    state.audit(
+                        "asr_error",
+                        device.as_ref(),
+                        serde_json::json!({ "code": "empty_audio", "ms": elapsed_ms }),
+                    );
+                    let _ = state.push_to_device(
+                        &device_id,
+                        asr_error_message(&request_id, "empty_audio", "没有识别到语音，请重试"),
+                    );
+                    return;
+                }
+                let chars = text.chars().count();
+                state.audit(
+                    "asr_result",
+                    device.as_ref(),
+                    serde_json::json!({
+                        "chars": chars,
+                        "language": transcript.language,
+                        "ms": elapsed_ms,
+                    }),
+                );
+                let _ = state.push_to_device(
+                    &device_id,
+                    ControlMessage::AsrResult(AsrResult {
+                        id: request_id,
+                        text,
+                        language: transcript.language,
+                    }),
+                );
+            }
+            Ok(Ok(Err(error))) => {
+                if error.code == "cancelled" {
+                    return;
+                }
+                state.audit(
+                    "asr_error",
+                    device.as_ref(),
+                    serde_json::json!({ "code": error.code, "ms": elapsed_ms }),
+                );
+                let _ = state.push_to_device(
+                    &device_id,
+                    asr_error_message(&request_id, &error.code, error.message),
+                );
+            }
+            Ok(Err(join_error)) => {
+                state.audit(
+                    "asr_error",
+                    device.as_ref(),
+                    serde_json::json!({ "code": "engine_error", "ms": elapsed_ms }),
+                );
+                let _ = state.push_to_device(
+                    &device_id,
+                    asr_error_message(
+                        &request_id,
+                        "engine_error",
+                        format!("语音识别任务异常：{join_error}"),
+                    ),
+                );
+            }
+            Err(_) => {
+                engine.cancel(&request_id);
+                state.audit(
+                    "asr_error",
+                    device.as_ref(),
+                    serde_json::json!({ "code": "engine_timeout", "ms": elapsed_ms }),
+                );
+                let _ = state.push_to_device(
+                    &device_id,
+                    asr_error_message(&request_id, "engine_timeout", "语音识别超时，请重试"),
+                );
+            }
+        }
+    });
 }
 
 fn handle_mouse(state: &AppState, device: &Device, mouse: MouseEvent) -> Vec<ControlMessage> {

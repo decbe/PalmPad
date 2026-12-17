@@ -1,4 +1,4 @@
-//! Device management: online/offline sorted cards, search filter, the seven
+//! Device management: online/offline sorted cards, search filter, the scope
 //! permission pills with instant save, and the revoke confirmation modal.
 
 use gpui::prelude::*;
@@ -12,16 +12,17 @@ use super::shell::ShellView;
 use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
 use crate::ui::theme::Palette;
 
-/// The seven scopes a phone can hold, in display order (server contract).
-const SCOPES: [&str; 7] = [
-    "text", "pointer", "files", "audio", "video", "apps", "commands",
+/// The eight scopes a phone can hold, in display order (server contract).
+const SCOPES: [&str; 8] = [
+    "text", "pointer", "files", "audio", "asr", "video", "apps", "commands",
 ];
 
-const SCOPE_LABELS: [(&str, &str); 7] = [
+const SCOPE_LABELS: [(&str, &str); 8] = [
     ("text", "文本"),
     ("pointer", "指针键盘"),
     ("files", "文件"),
     ("audio", "音频"),
+    ("asr", "语音识别"),
     ("video", "屏幕视频"),
     ("apps", "应用"),
     ("commands", "命令"),
