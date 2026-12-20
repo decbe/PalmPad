@@ -18,6 +18,17 @@ import { hex, toArrayBuffer } from "./bytes";
 
 const PROTOCOL_VERSION = 6;
 
+/** Control-lane liveness cadence (visible foreground). */
+export const PING_INTERVAL_MS = 5_000;
+/** Any inbound lane frame counts as alive; no frame in this window is a half-open socket. */
+export const PONG_TIMEOUT_MS = 8_000;
+/** Resume/visibility idle threshold before forcing a fresh session. */
+export const RESUME_IDLE_MS = 12_000;
+/** Handshake steps (open → hello → XX/IK → config) must settle in this window. */
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 8_000;
+/** First pairing waits for the PC user's SAS approval for up to two minutes. */
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 125_000;
+
 export interface SocketLike {
   binaryType?: string;
   readyState: number;
@@ -119,6 +130,29 @@ export interface AudioTicket {
   expiresMs: number;
 }
 
+/** One-shot ticket for the WebSocket H.264 screen-video fallback. */
+export interface WsVideoTicket {
+  ticket: string;
+  expiresMs: number;
+  codec: string;
+  width: number;
+  height: number;
+  maxWidth: number;
+  maxHeight: number;
+  fps: number;
+  bitrateKbps: number;
+}
+
+/** One-shot ticket for the WebSocket microphone fallback. */
+export interface WsMicTicket {
+  ticket: string;
+  expiresMs: number;
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  frameMs: number;
+}
+
 export interface Modifiers {
   ctrl?: boolean;
   alt?: boolean;
@@ -181,6 +215,10 @@ export interface ConnectOptions {
   socketFactory?: SocketFactory;
   /** Milliseconds to wait for the WebSocket to open; 0 disables the limit. */
   openTimeoutMs?: number;
+  /** Milliseconds for handshake steps up to AuthOk; 0 disables the limit. */
+  handshakeTimeoutMs?: number;
+  /** Milliseconds allowed for the PC user to approve a first pairing after SAS. */
+  approvalTimeoutMs?: number;
 }
 
 export interface SessionInfo {
@@ -211,6 +249,11 @@ export class PalmpadClient {
   private requestSeq = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pingSentAt = 0;
+  private pingAwaiting = false;
+  /** Waiters for probeAlive(): resolved by any inbound lane frame or close. */
+  private probeWaiters: Array<(alive: boolean) => void> = [];
+  /** Rejections waiting on socket open/close while close() aborts a handshake. */
+  private abortListeners = new Set<() => void>();
   /** Last control-lane message, for detecting a half-open socket after resume. */
   private lastReceivedAt = 0;
   private closed = false;
@@ -235,6 +278,23 @@ export class PalmpadClient {
   >();
   private rtcSeq = 0;
   private asrWaiters = new Map<string, PendingAsr>();
+  /** WS media ticket requests, keyed by `request_id`. */
+  private wsVideoRequests = new Map<string, {
+    resolve: (ticket: WsVideoTicket) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private wsMicRequests = new Map<string, {
+    resolve: (ticket: WsMicTicket) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private controlUrl = "";
+  private wsMediaSeq = 0;
+
+  get url(): string {
+    return this.controlUrl;
+  }
 
   get deviceId(): string | undefined {
     return this.session?.deviceId;
@@ -257,36 +317,46 @@ export class PalmpadClient {
     this.failure = null;
     this.frames = [];
     this.waiters = [];
+    this.pingAwaiting = false;
+    this.probeWaiters = [];
+    this.abortListeners.clear();
     this.handlers.onState?.("connecting");
+
+    const handshakeTimeoutMs =
+      options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const approvalTimeoutMs =
+      options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
 
     const factory: SocketFactory =
       options.socketFactory ?? ((url) => new WebSocket(url) as unknown as SocketLike);
 
     const url = new URL(options.url);
     if (options.token) url.searchParams.set("token", options.token);
+    this.controlUrl = url.toString();
 
     const ws = factory(url.toString());
     this.ws = ws;
     ws.binaryType = "arraybuffer";
     ws.onmessage = (event) => {
+      if (this.ws !== ws || this.closed) return;
       void this.onFrame(event.data);
     };
     ws.onerror = () => {
+      if (this.ws !== ws || this.closed) return;
       this.fail(new Error("WebSocket error"));
     };
     ws.onclose = () => {
-      this.fail(new Error("connection closed"));
-      if (!this.closed) {
-        this.closed = true;
-        this.stopPing();
-        const closed = new Error("connection closed");
-        this.rejectPending(closed);
-        this.abortAuxiliary(closed);
-        this.handlers.onState?.("closed");
-      }
+      if (this.ws !== ws || this.closed) return;
+      this.handleTransportClosed(new Error("connection closed"));
     };
 
-    await this.waitOpen(ws, options.openTimeoutMs ?? 3000);
+    await this.withTimeout(
+      this.waitOpen(ws, options.openTimeoutMs ?? 3000),
+      handshakeTimeoutMs,
+      "连接握手超时",
+    );
+    this.ensureOpen();
+    const handshakeDeadline = Date.now() + handshakeTimeoutMs;
 
     this.sendPlain({
       type: "hello",
@@ -294,10 +364,15 @@ export class PalmpadClient {
       device_id: options.deviceId ?? null,
       device_name: options.deviceName ?? "Browser",
       role: "pwa",
-      capabilities: ["text", "pointer", "audio", "video", "rtc", "files", "asr", "mic"],
+      capabilities: ["text", "pointer", "audio", "video", "rtc", "files", "asr", "mic", "ws_media"],
     });
 
-    const serverHello = await this.nextPlain();
+    const serverHello = await this.withDeadline(
+      this.nextPlain(),
+      handshakeDeadline,
+      "连接握手超时",
+    );
+    this.ensureOpen();
     if (serverHello.type !== "hello") {
       throw new Error(`expected hello, got ${String(serverHello.type)}`);
     }
@@ -314,8 +389,9 @@ export class PalmpadClient {
     // authenticated by the saved static key, where the PC shows no code.
     const firstPairing = !(options.deviceId && options.serverPublicKey);
     const noise = firstPairing
-      ? await this.handshakeXx(options)
-      : await this.handshakeIk(options, serverHello);
+      ? await this.handshakeXx(options, handshakeDeadline)
+      : await this.handshakeIk(options, serverHello, handshakeDeadline);
+    this.ensureOpen();
 
     const hash = noise.handshakeHash();
     this.laneHash = hash;
@@ -329,7 +405,16 @@ export class PalmpadClient {
       this.handlers.onState?.("pairing");
     }
 
-    const authOk = await this.nextLane();
+    // The PC may take up to its approval timeout to answer a first pairing;
+    // a paired IK reconnect must answer inside the normal handshake budget.
+    const approvalDeadline = Date.now() + approvalTimeoutMs;
+    const authOk = await this.withDeadline(
+      this.nextLane(),
+      firstPairing ? approvalDeadline : handshakeDeadline,
+      firstPairing ? "配对等待超时，请重试" : "连接握手超时",
+    );
+    this.ensureOpen();
+    const finishDeadline = Date.now() + handshakeTimeoutMs;
     if (authOk.type !== "auth_ok") {
       if (authOk.type === "error") {
         const detail = authOk.message ?? authOk.code ?? "server rejected the connection";
@@ -337,13 +422,18 @@ export class PalmpadClient {
       }
       throw new Error(`expected auth_ok, got ${String(authOk.type)}`);
     }
-    const config = await this.nextLane();
+    const config = await this.withDeadline(
+      this.nextLane(),
+      finishDeadline,
+      "连接握手超时",
+    );
+    this.ensureOpen();
     if (config.type !== "config") {
       throw new Error(`expected config, got ${String(config.type)}`);
     }
     // The first config is normally `auto_send`, but forward every key: the
     // phone's UI must see the host-owned mode before `connect()` resolves.
-    this.handlers.onConfig?.(String(config.key ?? ""), config.value);
+    this.applyConfigMessage(config);
 
     const serverPublicKey =
       noise.remoteStaticKey ?? options.serverPublicKey;
@@ -355,20 +445,44 @@ export class PalmpadClient {
       sas,
     };
 
+    this.ensureOpen();
     this.startPing();
     this.lastReceivedAt = Date.now();
     // Resolve RTC capabilities before announcing `connected`: AudioController
     // must know whether the host offers RTC audio before choosing a transport,
     // otherwise the first audio attach would always pick the legacy WS lane.
     this.sendLane({ type: "config", key: "rtc", value: "status" });
-    const rtcConfig = await this.nextLane();
-    if (rtcConfig.type === "config" && rtcConfig.key === "rtc") {
-      this.handlers.onConfig?.("rtc", rtcConfig.value);
+    // The server pushes `input_warning` and `control` right after `auto_send`,
+    // before answering the RTC query. Consume messages by type/key instead of
+    // assuming the next frame is the RTC reply, and forward every config so
+    // the initial control lease state is not swallowed.
+    for (;;) {
+      const message = await this.withDeadline(
+        this.nextLane(),
+        finishDeadline,
+        "连接握手超时",
+      );
+      this.ensureOpen();
+      if (message.type === "config") {
+        this.applyConfigMessage(message);
+        if (message.key === "rtc") break;
+        continue;
+      }
+      if (message.type === "error") {
+        throw new RequestError(
+          String(message.message ?? "server error"),
+          String(message.code ?? ""),
+        );
+      }
+      throw new Error(`expected config rtc, got ${String(message.type)}`);
     }
     // Ask for the read-only HUD facts (input backend, audio backend, HUD look).
     this.sendLane({ type: "config", key: "telemetry", value: "on" });
     // The app shortcut row is a PC-owned list; only ids and names come back.
     this.sendLane({ type: "config", key: "apps", value: "on" });
+    // The PC-owned shortcut mappings ride the same config mechanism; the
+    // reply (and later edits) arrive through onConfig.
+    this.sendLane({ type: "config", key: "shortcuts", value: "on" });
     // Attachment support/limits are host policy; the reply enables the
     // composer picker and carries max_files/max_bytes.
     this.sendLane({ type: "config", key: "attachments", value: "on" });
@@ -380,6 +494,7 @@ export class PalmpadClient {
     }
     // Recent sent-text history lives on the host; this is the first page.
     this.requestHistory(80);
+    this.ensureOpen();
     this.handlers.onState?.("connected");
     void this.readLoop();
     return this.session;
@@ -443,6 +558,8 @@ export class PalmpadClient {
   /** Move the PC pointer. Deltas are relative and clamped to i16. */
   move(dx: number, dy: number, buttons = 0, mods = 0): void {
     if (!this.tx) return;
+    const ws = this.ws;
+    if (ws && typeof ws.readyState === "number" && ws.readyState !== 1) return;
     this.pointerSeq += 1;
     this.sendLaneBytes(encodePointer(this.pointerSeq, dx, dy, buttons, mods));
   }
@@ -555,17 +672,81 @@ export class PalmpadClient {
   }
 
   /**
-   * Called when the page becomes visible again. Mobile browsers can leave a
-   * WebSocket half-open across a long background period; close it once so the
-   * reconnect path builds a fresh session.
+   * True while the control lane can actually transmit. `ws.close()` on a
+   * half-open mobile socket moves readyState to CLOSING and web browsers
+   * silently discard send() calls in that state while waiting for the close
+   * handshake; treat that as disconnected instead of letting requests wait
+   * for their 5 s timeout.
    */
-  ensureAlive(maxIdleMs = 45_000, now = Date.now()): boolean {
+  private isOpen(): boolean {
+    const ws = this.ws;
+    return (
+      this.tx !== null &&
+      ws !== null &&
+      (typeof ws.readyState !== "number" || ws.readyState === 1)
+    );
+  }
+
+  /**
+   * Called when the page becomes visible again. Mobile browsers can leave a
+   * WebSocket half-open across a long background period. Tear the connection
+   * down synchronously (instead of only calling ws.close() and waiting for a
+   * possibly delayed `onclose`) so the app immediately enters the reconnect
+   * path and pending media ticket requests fail fast.
+   */
+  ensureAlive(maxIdleMs = RESUME_IDLE_MS, now = Date.now()): boolean {
     if (this.closed || !this.ws) return false;
     if (this.idleMs(now) > maxIdleMs) {
-      this.dropSocket();
+      this.handleTransportClosed(new Error("connection closed"));
       return true;
     }
     return false;
+  }
+
+  /**
+   * Synchronously mark the transport dead (heartbeat timeout, network
+   * offline/switch). Unlike `close()`, this runs the normal `closed` callback
+   * so the app keeps its session/retry state.
+   */
+  forceDrop(error: Error = new Error("connection closed")): void {
+    if (this.closed) return;
+    this.handleTransportClosed(error);
+  }
+
+  /**
+   * Send a timestamped ping and resolve true on any inbound control frame
+   * before `timeoutMs`, or false when closed/silent. Used after online or
+   * visibility changes to test a socket that may be half-open without
+   * immediately rebuilding a healthy LAN session.
+   */
+  probeAlive(timeoutMs = 1500): Promise<boolean> {
+    if (this.closed || !this.isOpen()) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (alive: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        const index = this.probeWaiters.indexOf(finish);
+        if (index >= 0) this.probeWaiters.splice(index, 1);
+        resolve(alive && !this.closed);
+      };
+      this.probeWaiters.push(finish);
+      timer = setTimeout(() => finish(false), timeoutMs);
+      try {
+        const now = Date.now();
+        if (this.pingSentAt === 0) this.pingSentAt = now;
+        this.sendLane({ type: "ping", t: now });
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  private resolveProbe(alive: boolean): void {
+    const waiters = this.probeWaiters.splice(0);
+    for (const waiter of waiters) waiter(alive);
   }
 
   /**
@@ -573,7 +754,7 @@ export class PalmpadClient {
    * server streams Opus frames (kind 0x10) of the PC's system audio.
    */
   requestAudio(bitrate = 48_000): Promise<AudioTicket> {
-    if (!this.tx) return Promise.reject(new Error("not connected"));
+    if (!this.isOpen()) return Promise.reject(new Error("not connected"));
     if (this.audioTicket) {
       return Promise.reject(new Error("audio request already pending"));
     }
@@ -583,13 +764,19 @@ export class PalmpadClient {
         reject(new Error("audio request timed out"));
       }, 5_000);
       this.audioTicket = { resolve, reject, timer };
-      this.sendLane({
-        type: "audio_start",
-        sample_rate: 48_000,
-        channels: 1,
-        frame_ms: 20,
-        bitrate,
-      });
+      try {
+        this.sendLane({
+          type: "audio_start",
+          sample_rate: 48_000,
+          channels: 1,
+          frame_ms: 20,
+          bitrate,
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        this.audioTicket = null;
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
@@ -656,25 +843,98 @@ export class PalmpadClient {
    * WebSocket.
    */
   requestRtc(offerSdp: string, options?: RtcOptions): Promise<string> {
-    if (!this.tx) return Promise.reject(new Error("not connected"));
+    if (!this.isOpen()) return Promise.reject(new Error("not connected"));
     const requestId = `rtc-${Date.now().toString(36)}-${++this.rtcSeq}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.rtcRequests.delete(requestId);
         reject(new Error("rtc request timed out"));
-      }, 8_000);
+      }, 3_000);
       this.rtcRequests.set(requestId, { resolve, reject, timer });
-      this.sendLane({
-        type: "rtc_offer",
-        request_id: requestId,
-        sdp: offerSdp,
-        options: options ?? null,
-      });
+      try {
+        this.sendLane({
+          type: "rtc_offer",
+          request_id: requestId,
+          sdp: offerSdp,
+          options: options ?? null,
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        this.rtcRequests.delete(requestId);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
   stopRtc(requestId?: string): void {
     this.sendRemote({ type: "rtc_stop", request_id: requestId ?? null, reason: null });
+  }
+
+  /** Request a one-shot WebSocket screen-video ticket from the host. */
+  requestWsVideo(options?: RtcOptions): Promise<WsVideoTicket> {
+    if (!this.isOpen()) return Promise.reject(new Error("not connected"));
+    const requestId = `wsv-${Date.now().toString(36)}-${++this.wsMediaSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.wsVideoRequests.delete(requestId);
+        reject(new Error("video request timed out"));
+      }, 5_000);
+      this.wsVideoRequests.set(requestId, { resolve, reject, timer });
+      try {
+        this.sendLane({
+          type: "video_start",
+          request_id: requestId,
+          options: options ?? null,
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        this.wsVideoRequests.delete(requestId);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  stopWsVideo(): void {
+    this.sendRemote({ type: "video_stop", request_id: null });
+  }
+
+  /** Ask the host encoder for an IDR on the WebSocket video stream. */
+  requestWsVideoKeyframe(): void {
+    this.sendRemote({ type: "video_keyframe", request_id: null });
+  }
+
+  /** Request a one-shot WebSocket microphone ticket from the host. */
+  requestWsMic(): Promise<WsMicTicket> {
+    if (!this.isOpen()) return Promise.reject(new Error("not connected"));
+    const requestId = `wsm-${Date.now().toString(36)}-${++this.wsMediaSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.wsMicRequests.delete(requestId);
+        reject(new Error("mic request timed out"));
+      }, 5_000);
+      this.wsMicRequests.set(requestId, { resolve, reject, timer });
+      try {
+        this.sendLane({ type: "mic_start", request_id: requestId });
+      } catch (error) {
+        clearTimeout(timer);
+        this.wsMicRequests.delete(requestId);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  stopWsMic(): void {
+    this.sendRemote({ type: "mic_stop", request_id: null });
+  }
+
+  private rejectWsMedia(error: Error): void {
+    for (const requests of [this.wsVideoRequests, this.wsMicRequests]) {
+      for (const pending of requests.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+      }
+      requests.clear();
+    }
   }
 
   private rejectRtcRequests(error: Error): void {
@@ -876,21 +1136,52 @@ export class PalmpadClient {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
     this.lastReceivedAt = 0;
+    this.pingAwaiting = false;
     this.stopPing();
-    const closed = new Error("client closed");
-    this.rejectPending(closed);
-    this.abortAuxiliary(closed);
-    this.ws?.close();
+    const error = new Error("client closed");
+    const ws = this.ws;
     this.ws = null;
     this.tx = null;
     this.rx = null;
     this.laneHash = null;
+    this.fail(error);
+    this.rejectPending(error);
+    this.abortAuxiliary(error);
+    this.frames = [];
+    this.resolveProbe(false);
+    // Unblock a handshake still waiting for open/close before releasing the
+    // socket itself.
+    const aborts = [...this.abortListeners];
+    this.abortListeners.clear();
+    for (const abort of aborts) {
+      try {
+        abort();
+      } catch {
+        // Best-effort.
+      }
+    }
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch {
+        // Already closing.
+      }
+    }
   }
 
   private sendRemote(message: WireMessage): void {
     if (!this.tx) return;
+    // Sends into a closing socket are silently discarded by browsers; skip
+    // them instead of throwing from UI event handlers.
+    const ws = this.ws;
+    if (ws && typeof ws.readyState === "number" && ws.readyState !== 1) return;
     this.sendLane(message);
   }
 
@@ -911,6 +1202,7 @@ export class PalmpadClient {
     }
     for (const channel of this.transfers.values()) channel.fail(error);
     this.rejectRtcRequests(error);
+    this.rejectWsMedia(error);
     if (this.asrWaiters.size > 0) {
       for (const pending of this.asrWaiters.values()) {
         clearTimeout(pending.timer);
@@ -922,10 +1214,18 @@ export class PalmpadClient {
     return consumed;
   }
 
-  private async handshakeXx(options: ConnectOptions): Promise<NoiseInitiator> {
+  private async handshakeXx(
+    options: ConnectOptions,
+    deadline: number,
+  ): Promise<NoiseInitiator> {
     const noise = new NoiseInitiator("xx", options.identity);
     this.sendPlain({ type: "auth", message: noise.xxFirst() });
-    const challenge = await this.nextPlain();
+    const challenge = await this.withDeadline(
+      this.nextPlain(),
+      deadline,
+      "连接握手超时",
+    );
+    this.ensureOpen();
     if (challenge.type !== "auth_challenge") {
       throw new Error(`expected auth_challenge, got ${String(challenge.type)}`);
     }
@@ -946,6 +1246,7 @@ export class PalmpadClient {
   private async handshakeIk(
     options: ConnectOptions,
     serverHello: WireMessage,
+    deadline: number,
   ): Promise<NoiseInitiator> {
     if (serverHello.type !== "hello") throw new Error("unreachable");
     const noise = new NoiseInitiator(
@@ -954,7 +1255,12 @@ export class PalmpadClient {
       options.serverPublicKey!,
     );
     this.sendPlain({ type: "auth", message: noise.ikFirst() });
-    const challenge = await this.nextPlain();
+    const challenge = await this.withDeadline(
+      this.nextPlain(),
+      deadline,
+      "连接握手超时",
+    );
+    this.ensureOpen();
     if (challenge.type !== "auth_challenge") {
       throw new Error(`expected auth_challenge, got ${String(challenge.type)}`);
     }
@@ -964,8 +1270,10 @@ export class PalmpadClient {
 
   private async readLoop(): Promise<void> {
     for (;;) {
+      if (this.closed) return;
       try {
         const message = await this.nextLane();
+        if (this.closed) return;
         this.dispatch(message);
       } catch (error) {
         if (!this.closed) {
@@ -976,8 +1284,25 @@ export class PalmpadClient {
     }
   }
 
+  private applyConfigMessage(message: WireMessage): void {
+    const key = String(message.key ?? "");
+    this.handlers.onConfig?.(key, message.value);
+    if (key === "input_warning" && typeof message.value === "string") {
+      this.handlers.onWarning?.(message.value);
+    }
+    if (key === "app" && message.value && typeof message.value === "object") {
+      const value = message.value as Record<string, unknown>;
+      this.handlers.onAppResult?.({
+        id: String(value.id ?? ""),
+        status: String(value.status ?? ""),
+      });
+    }
+  }
+
   private dispatch(message: WireMessage): void {
     this.lastReceivedAt = Date.now();
+    this.pingAwaiting = false;
+    this.resolveProbe(true);
     switch (message.type) {
       case "rtc_answer": {
         const id = String(message.request_id ?? "");
@@ -1074,6 +1399,75 @@ export class PalmpadClient {
         }
         break;
       }
+      case "video_ticket": {
+        const id = String(message.request_id ?? "");
+        const pending = this.wsVideoRequests.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.wsVideoRequests.delete(id);
+          const ticket: WsVideoTicket = {
+            ticket: String(message.ticket ?? ""),
+            expiresMs: Number(message.expires_ms ?? 0),
+            codec: String(message.codec ?? "avc1.42c028"),
+            width: Number(message.width ?? 0),
+            height: Number(message.height ?? 0),
+            maxWidth: Number(message.max_width ?? 0),
+            maxHeight: Number(message.max_height ?? 0),
+            fps: Number(message.fps ?? 30),
+            bitrateKbps: Number(message.bitrate_kbps ?? 0),
+          };
+          pending.resolve(ticket);
+        }
+        break;
+      }
+      case "video_error": {
+        const id = String(message.request_id ?? "");
+        const pending = this.wsVideoRequests.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.wsVideoRequests.delete(id);
+          pending.reject(
+            new RequestError(
+              String(message.message ?? "video error"),
+              String(message.code ?? "video_error"),
+            ),
+          );
+        }
+        break;
+      }
+      case "mic_ticket": {
+        const id = String(message.request_id ?? "");
+        const pending = this.wsMicRequests.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.wsMicRequests.delete(id);
+          const ticket: WsMicTicket = {
+            ticket: String(message.ticket ?? ""),
+            expiresMs: Number(message.expires_ms ?? 0),
+            codec: String(message.codec ?? "pcm16"),
+            sampleRate: Number(message.sample_rate ?? 48_000),
+            channels: Number(message.channels ?? 1),
+            frameMs: Number(message.frame_ms ?? 20),
+          };
+          pending.resolve(ticket);
+        }
+        break;
+      }
+      case "mic_error": {
+        const id = String(message.request_id ?? "");
+        const pending = this.wsMicRequests.get(id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.wsMicRequests.delete(id);
+          pending.reject(
+            new RequestError(
+              String(message.message ?? "mic error"),
+              String(message.code ?? "mic_error"),
+            ),
+          );
+        }
+        break;
+      }
       case "file_accept":
       case "file_ack":
       case "file_result": {
@@ -1109,21 +1503,9 @@ export class PalmpadClient {
         this.handlers.onHistory?.(parseHistoryList(message.entries));
         break;
       }
-      case "config": {
-        const key = String(message.key ?? "");
-        this.handlers.onConfig?.(key, message.value);
-        if (key === "input_warning" && typeof message.value === "string") {
-          this.handlers.onWarning?.(message.value);
-        }
-        if (key === "app" && message.value && typeof message.value === "object") {
-          const value = message.value as Record<string, unknown>;
-          this.handlers.onAppResult?.({
-            id: String(value.id ?? ""),
-            status: String(value.status ?? ""),
-          });
-        }
+      case "config":
+        this.applyConfigMessage(message);
         break;
-      }
       case "pong":
         if (this.pingSentAt > 0) {
           this.handlers.onLatency?.(Date.now() - this.pingSentAt);
@@ -1134,10 +1516,16 @@ export class PalmpadClient {
         const text = String(message.message ?? message.code ?? "server error");
         const code = String(message.code ?? "");
         if (code === "superseded") this.handlers.onSuperseded?.(text);
-        const error = new RequestError(text, code);
-        const handledInline = this.abortAuxiliary(error);
-        if (code === "lease") this.handlers.onLease?.(text);
-        if (!handledInline) this.handlers.onError?.(text);
+        // A `lease` error means another device (or the desktop) owns control.
+        // It is a control UI hint, not a transport failure: pending ASR/RTC/
+        // upload waiters must stay alive.
+        if (code !== "lease") {
+          const error = new RequestError(text, code);
+          const handledInline = this.abortAuxiliary(error);
+          if (!handledInline) this.handlers.onError?.(text);
+        } else {
+          this.handlers.onLease?.(text);
+        }
         break;
       }
       default:
@@ -1147,17 +1535,34 @@ export class PalmpadClient {
 
   private startPing(): void {
     this.stopPing();
+    this.pingAwaiting = false;
     this.pingTimer = setInterval(() => {
-      if (!this.tx) return;
+      if (!this.tx || this.closed) return;
       // Timers keep running while hidden on some platforms but message
-      // delivery may be frozen; only judge liveness while visible. The
+      // delivery may be frozen; never judge liveness while hidden. The
       // visibility/pageshow handlers call `ensureAlive()` on resume.
       const visible =
         typeof document === "undefined" || document.visibilityState === "visible";
-      if (visible && this.ensureAlive()) return;
-      this.pingSentAt = Date.now();
-      this.sendLane({ type: "ping", t: this.pingSentAt });
-    }, 15_000);
+      const now = Date.now();
+      if (visible) {
+        if (
+          this.pingAwaiting &&
+          this.lastReceivedAt > 0 &&
+          now - this.lastReceivedAt >= PONG_TIMEOUT_MS
+        ) {
+          this.forceDrop(new Error("heartbeat timeout"));
+          return;
+        }
+        if (this.ensureAlive()) return;
+      }
+      this.pingSentAt = now;
+      this.pingAwaiting = true;
+      try {
+        this.sendLane({ type: "ping", t: now });
+      } catch {
+        // A send failure is reported by the socket error/close path.
+      }
+    }, PING_INTERVAL_MS);
   }
 
   private stopPing(): void {
@@ -1175,7 +1580,109 @@ export class PalmpadClient {
 
   private sendLaneBytes(bytes: Uint8Array): void {
     if (!this.tx) throw new Error("lane is not ready");
-    this.ws?.send(toArrayBuffer(this.tx.seal(bytes)));
+    const ws = this.ws;
+    if (!ws || (typeof ws.readyState === "number" && ws.readyState !== 1)) {
+      throw new Error("connection closed");
+    }
+    try {
+      ws.send(toArrayBuffer(this.tx.seal(bytes)));
+    } catch (error) {
+      this.fail(error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
+  }
+
+  /**
+   * Single teardown path for a transport that has gone away (socket close,
+   * forced half-open drop on resume). Runs once and tells the app to
+   * reconnect; later `onclose` events are ignored.
+   */
+  private handleTransportClosed(error: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.lastReceivedAt = 0;
+    this.pingAwaiting = false;
+    this.stopPing();
+    const ws = this.ws;
+    this.ws = null;
+    this.tx = null;
+    this.rx = null;
+    this.laneHash = null;
+    this.fail(error);
+    this.rejectPending(error);
+    this.abortAuxiliary(error);
+    this.frames = [];
+    this.resolveProbe(false);
+    const aborts = [...this.abortListeners];
+    this.abortListeners.clear();
+    for (const abort of aborts) {
+      try {
+        abort();
+      } catch {
+        // Best-effort.
+      }
+    }
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch {
+        // Already closing.
+      }
+    }
+    this.handlers.onState?.("closed");
+  }
+
+  private ensureOpen(): void {
+    if (this.closed) throw new Error("client closed");
+  }
+
+  private withDeadline<T>(promise: Promise<T>, deadline: number, message: string): Promise<T> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      this.close();
+      return Promise.reject(new Error(message));
+    }
+    return this.withTimeout(promise, remaining, message);
+  }
+
+  private withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+    if (ms <= 0) {
+      return promise.then((value) => {
+        this.ensureOpen();
+        return value;
+      });
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.close();
+        reject(new Error(message));
+      }, ms);
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (this.closed) {
+            reject(new Error("client closed"));
+            return;
+          }
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   private async nextPlain(): Promise<WireMessage> {
@@ -1221,11 +1728,10 @@ export class PalmpadClient {
   }
 
   private fail(error: Error): void {
-    if (!this.failure) {
-      this.failure = error;
-      const waiters = this.waiters.splice(0);
-      for (const waiter of waiters) waiter.reject(error);
-    }
+    if (!this.failure) this.failure = error;
+    const waiters = this.waiters.splice(0);
+    for (const waiter of waiters) waiter.reject(error);
+    this.rejectWsMedia(error);
   }
 
   private waitOpen(ws: SocketLike, timeoutMs: number): Promise<void> {
@@ -1245,13 +1751,16 @@ export class PalmpadClient {
               reject(new Error(`连接超时（${timeoutMs}ms）`));
             }, timeoutMs)
           : null;
+      const abort = (): void => finish(false);
       const finish = (opened: boolean): void => {
         if (settled) return;
         settled = true;
+        this.abortListeners.delete(abort);
         if (timer) clearTimeout(timer);
         if (opened) resolve();
-        else reject(new Error("cannot open WebSocket"));
+        else reject(new Error(this.closed ? "client closed" : "cannot open WebSocket"));
       };
+      this.abortListeners.add(abort);
       const previousError = ws.onerror;
       ws.onopen = () => finish(true);
       ws.onerror = (event) => {

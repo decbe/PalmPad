@@ -3,6 +3,7 @@
 //! DTLS-SRTP and real H.264 RTP output from the configured video backend.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,13 +14,17 @@ use palmpad_core::{
 };
 use palmpad_crypto::{Direction, Handshake, LaneCipher, StaticKeypair};
 use palmpad_input::UnsupportedBackend;
-use palmpad_media::video::{SyntheticVideoBackend, VideoBackend, VideoConfig};
+use palmpad_media::video::{
+    synthetic_frame, EncodedVideoFrame, SyntheticVideoBackend, VideoBackend, VideoConfig,
+    VideoCursor, VideoStatus,
+};
 use palmpad_server::pairing::AutoApprover;
 use palmpad_server::{app, AppState, MemoryDeviceStore, RecordingTextSink};
 use str0m::change::SdpAnswer;
 use str0m::media::{Direction as MediaDirection, MediaKind, Mid};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -28,10 +33,10 @@ type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct TestServer {
     control_url: String,
     state: Arc<AppState>,
-    video: Arc<SyntheticVideoBackend>,
+    video: Arc<dyn VideoBackend>,
 }
 
-async fn start() -> TestServer {
+async fn start_with_video(video: Arc<dyn VideoBackend>) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = AppState::new(
@@ -42,14 +47,7 @@ async fn start() -> TestServer {
         Arc::new(RecordingTextSink::new()),
         Arc::new(AutoApprover),
     );
-    let video = Arc::new(SyntheticVideoBackend::new(VideoConfig {
-        max_width: 320,
-        max_height: 240,
-        max_fps: 20,
-        bitrate_kbps: 500,
-    }));
-    let backend: Arc<dyn VideoBackend> = video.clone();
-    state.configure_video(backend);
+    state.configure_video(video.clone());
     let server_state = state.clone();
     tokio::spawn(async move {
         axum::serve(listener, app(server_state)).await.unwrap();
@@ -59,6 +57,16 @@ async fn start() -> TestServer {
         state,
         video,
     }
+}
+
+async fn start() -> TestServer {
+    let video = Arc::new(SyntheticVideoBackend::new(VideoConfig {
+        max_width: 320,
+        max_height: 240,
+        max_fps: 20,
+        bitrate_kbps: 500,
+    }));
+    start_with_video(video).await
 }
 
 async fn send_plain(ws: &mut Ws, message: &ControlMessage) {
@@ -155,9 +163,12 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> Paired {
         ControlMessage::AuthOk(ok) => ok.device_id,
         other => panic!("expected auth ok, got {other:?}"),
     };
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     Paired {
         ws,
@@ -325,6 +336,121 @@ fn host_loopback_candidate(sdp: &str) -> SocketAddr {
         }
     }
     panic!("no 127.0.0.1 host candidate in answer:\n{sdp}");
+}
+
+/// A backend that answers the first keyframe request synchronously with an
+/// IDR, like the portal backend's cached-frame wakeup. If that connect-time
+/// IDR is consumed as the watch baseline, no later frame rescues the session.
+struct OneShotIdrBackend {
+    frames_tx: watch::Sender<Option<Arc<EncodedVideoFrame>>>,
+    cursor_tx: watch::Sender<Option<VideoCursor>>,
+    published: AtomicBool,
+    requests: AtomicU64,
+}
+
+impl OneShotIdrBackend {
+    fn new() -> Self {
+        let (frames_tx, _rx) = watch::channel(None);
+        let (cursor_tx, _cursor_rx) = watch::channel(Some(VideoCursor {
+            x: 0.0,
+            y: 0.0,
+            visible: false,
+        }));
+        Self {
+            frames_tx,
+            cursor_tx,
+            published: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+}
+
+impl VideoBackend for OneShotIdrBackend {
+    fn status(&self) -> VideoStatus {
+        VideoStatus {
+            available: true,
+            enabled: true,
+            capturing: true,
+            width: 320,
+            height: 240,
+            max_width: 320,
+            max_height: 240,
+            fps: 20,
+            bitrate_kbps: 500,
+            detail: None,
+        }
+    }
+
+    fn set_enabled(&self, _enabled: bool) {}
+
+    fn frames(&self) -> watch::Receiver<Option<Arc<EncodedVideoFrame>>> {
+        self.frames_tx.subscribe()
+    }
+
+    fn cursor(&self) -> Option<watch::Receiver<Option<VideoCursor>>> {
+        Some(self.cursor_tx.subscribe())
+    }
+
+    fn request_keyframe(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if self.published.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let frame = synthetic_frame(0, true, 320, 240);
+        self.frames_tx.send_replace(Some(Arc::new(frame)));
+    }
+
+    fn set_bitrate(&self, _bitrate_kbps: u32) {}
+}
+
+#[tokio::test]
+async fn rtc_connect_idr_is_not_swallowed_by_the_watch_baseline() {
+    let backend = Arc::new(OneShotIdrBackend::new());
+    let server = start_with_video(backend.clone()).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut phone = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&phone.device_id, &["text".into(), "video".into()])
+        .unwrap();
+
+    let (mut browser, offer_sdp) = BrowserOffer::new().await;
+    send_lane(
+        &mut phone.ws,
+        &mut phone.tx,
+        &ControlMessage::RtcOffer(RtcOffer {
+            request_id: Some("baseline-idr".into()),
+            sdp: offer_sdp,
+            options: Some(RtcOptions {
+                max_fps: Some(20),
+                max_width: None,
+                max_height: None,
+                max_bitrate_kbps: Some(500),
+            }),
+        }),
+    )
+    .await;
+    let answer = match recv_lane(&mut phone.ws, &mut phone.rx).await {
+        ControlMessage::RtcAnswer(answer) => answer,
+        other => panic!("expected rtc_answer, got {other:?}"),
+    };
+    browser.accept_answer(&answer.sdp);
+    let host_addr = host_loopback_candidate(&answer.sdp);
+    let got = browser
+        .wait_for_video(host_addr, Duration::from_secs(10))
+        .await;
+    assert!(
+        got,
+        "the connect-time IDR must be requested after consuming the watch baseline"
+    );
+    assert!(
+        backend.requests() >= 1,
+        "host must request a connect-time IDR"
+    );
 }
 
 #[tokio::test]

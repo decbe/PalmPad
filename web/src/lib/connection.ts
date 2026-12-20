@@ -161,28 +161,114 @@ export function candidateFromKnown(server: KnownServer): Candidate {
   };
 }
 
+export class AttemptAbortedError extends Error {
+  constructor(message = "connection aborted") {
+    super(message);
+    this.name = "AttemptAbortedError";
+  }
+}
+
 /**
  * Try addresses in order; the caller supplies a per-attempt timeout.
  *
  * `stopOn` lets the caller stop walking a multi-address candidate: a wrong
  * identity means "try the next address", while a rejected pairing means every
- * other address would just ask the PC again.
+ * other address would just ask the PC again. `superseded` is checked before
+ * each address and after each connect: an aborted/newer attempt must neither
+ * start another address nor return a stale result.
  */
 export async function tryAddresses<T>(
   addresses: Address[],
   connect: (address: Address) => Promise<T>,
-  options: { stopOn?: (error: unknown) => boolean } = {},
+  options: {
+    stopOn?: (error: unknown) => boolean;
+    superseded?: () => boolean;
+  } = {},
 ): Promise<T> {
   let lastError: unknown;
   for (const address of addresses) {
+    if (options.superseded?.()) {
+      throw lastError instanceof Error ? lastError : new AttemptAbortedError();
+    }
     try {
-      return await connect(address);
+      const result = await connect(address);
+      if (options.superseded?.()) throw new AttemptAbortedError();
+      return result;
     } catch (error) {
       lastError = error;
-      if (options.stopOn?.(error)) throw error;
+      if (options.superseded?.() || options.stopOn?.(error)) throw error;
     }
   }
   throw lastError instanceof Error ? lastError : new Error("没有可连接地址");
+}
+
+export interface AttemptAddressOptions<C, R> {
+  /** Attempt token captured when this connect began. */
+  attempt: number;
+  /** Live attempt token; a different value means this attempt was aborted. */
+  currentAttempt: () => number;
+  createClient: () => C;
+  /** Install shared state (host/TLS) for the address about to be tried. */
+  prepare?: (address: Address, client: C) => void;
+  /** Store the new client in the shared slot. */
+  installClient: (client: C | null) => void;
+  connect: (address: Address, client: C) => Promise<R>;
+  /** Close a client created by this attempt (never another attempt's). */
+  close: (client: C) => void;
+  /** Additional reason (besides supersession) to stop walking addresses. */
+  stopOn?: (error: unknown) => boolean;
+}
+
+/**
+ * Walk one connect attempt across addresses while guarding against abort or a
+ * newer attempt taking over. A stale attempt throws before touching any
+ * shared state (preparing, installing or closing a client), stops the address
+ * walk as soon as it is superseded, and never returns a stale result.
+ */
+export async function attemptAddresses<C, R>(
+  addresses: Address[],
+  options: AttemptAddressOptions<C, R>,
+): Promise<R> {
+  const superseded = () => options.attempt !== options.currentAttempt();
+  const closeQuietly = (client: C) => {
+    try {
+      options.close(client);
+    } catch {
+      // Transport already closed.
+    }
+  };
+  if (superseded()) throw new AttemptAbortedError();
+  let owned: C | null = null;
+  const result = await tryAddresses(
+    addresses,
+    async (address) => {
+      if (superseded()) throw new AttemptAbortedError();
+      if (owned) {
+        closeQuietly(owned);
+        owned = null;
+      }
+      const current = options.createClient();
+      owned = current;
+      try {
+        options.prepare?.(address, current);
+        if (superseded()) throw new AttemptAbortedError();
+        options.installClient(current);
+        const connected = await options.connect(address, current);
+        if (superseded()) throw new AttemptAbortedError();
+        return connected;
+      } catch (failure) {
+        closeQuietly(current);
+        if (owned === current) owned = null;
+        throw failure;
+      }
+    },
+    {
+      superseded,
+      stopOn: (error) => superseded() || Boolean(options.stopOn?.(error)),
+    },
+  );
+  if (superseded()) throw new AttemptAbortedError();
+  return result;
 }
 
 /** `ms <= 0` means "no timeout" (first pairing waits for PC approval). */

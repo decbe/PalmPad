@@ -77,7 +77,10 @@ build does not need the download.
   phone); `PALMPAD_VIDEO=synthetic` encodes moving colour bars with the same
   OpenH264 configuration for demos and CI without a portal prompt.
 - On a headless or unsupported host the Screen Sharing card reports "本机不可用"
-  and audio still works over WebRTC (or falls back to `/ws/media`).
+  and audio still works over WebRTC (or falls back to `/ws/media`). If the
+  browser has no WebRTC or the RTC negotiation/ICE fails, video and the phone
+  microphone also fall back to the same `/ws/media` lane; the phone detects this
+  from the host's `ws_media` capability.
 
 ## Build
 

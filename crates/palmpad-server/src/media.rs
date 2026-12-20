@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "audio")]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -22,9 +23,7 @@ use palmpad_crypto::{Direction, LaneCipher};
 #[cfg(feature = "audio")]
 use palmpad_protocol::MediaFrame;
 
-#[cfg(feature = "audio")]
-use crate::state::MediaLease;
-use crate::state::{AppState, MediaTicketKind, RedeemedMedia};
+use crate::state::{AppState, MediaLease, MediaTicketKind, RedeemedMedia};
 
 pub async fn ws_media(
     ws: WebSocketUpgrade,
@@ -45,7 +44,7 @@ pub async fn handle_media(mut socket: WebSocket, state: Arc<AppState>, ticket: O
         reject(&mut socket, "invalid, expired or reused media ticket").await;
         return;
     };
-    let (tx, _rx) = match LaneCipher::for_peer(
+    let (tx, rx) = match LaneCipher::for_peer(
         &redeemed.handshake_hash,
         b"media",
         Direction::ResponderToInitiator,
@@ -60,7 +59,15 @@ pub async fn handle_media(mut socket: WebSocket, state: Arc<AppState>, ticket: O
 
     match redeemed.kind.clone() {
         MediaTicketKind::Audio { bitrate } => {
+            let _ = rx;
             stream_audio(socket, state, redeemed, tx, bitrate).await;
+        }
+        MediaTicketKind::Video { .. } => {
+            let _ = rx;
+            stream_video(socket, state, redeemed, tx).await;
+        }
+        MediaTicketKind::Mic { .. } => {
+            stream_mic(socket, state, redeemed, tx, rx).await;
         }
     }
 }
@@ -78,7 +85,12 @@ async fn stream_audio(
     bitrate: u32,
 ) {
     let session_generation = redeemed.session_generation;
-    let audio_epoch = redeemed.audio_epoch;
+    #[cfg(feature = "audio")]
+    let kind = redeemed.kind.clone();
+    #[cfg(feature = "audio")]
+    let epoch = redeemed.epoch;
+    #[cfg(not(feature = "audio"))]
+    let _ = (redeemed.kind, redeemed.epoch);
     let device = redeemed.device;
     let format = redeemed.format;
     let Some(factory) = state.audio_factory() else {
@@ -93,7 +105,6 @@ async fn stream_audio(
             bitrate,
             format,
             session_generation,
-            audio_epoch,
             &mut tx,
             &mut socket,
         );
@@ -161,7 +172,7 @@ async fn stream_audio(
                 reason = "revoked";
                 break;
             }
-            match state.media_lease(&device.id, session_generation, audio_epoch) {
+            match state.media_lease_kind(&device.id, session_generation, &kind, epoch) {
                 MediaLease::Current => {}
                 MediaLease::ControlClosed => {
                     reason = "control_closed";
@@ -226,7 +237,7 @@ async fn stream_audio(
                 reason = "revoked";
                 break;
             }
-            match state.media_lease(&device.id, session_generation, audio_epoch) {
+            match state.media_lease_kind(&device.id, session_generation, &kind, epoch) {
                 MediaLease::Current => {}
                 MediaLease::ControlClosed => {
                     reason = "control_closed";
@@ -282,6 +293,407 @@ async fn stream_audio(
         );
         let _ = socket.send(Message::Close(None)).await;
     }
+}
+
+/// Stream H.264 Annex-B frames from the configured video backend.
+///
+/// The watch channel may coalesce frames, so a gap in the backend's monotonic
+/// `seq` means the decoder's reference chain is broken: drop frames until an
+/// IDR arrives and re-request one. No `pts_ms` is consulted here — the media
+/// frame carries this stream's own monotonic clock.
+async fn stream_video(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    redeemed: RedeemedMedia,
+    mut tx: LaneCipher,
+) {
+    let device = redeemed.device;
+    let kind = redeemed.kind.clone();
+    let generation = redeemed.session_generation;
+    let epoch = redeemed.epoch;
+    let MediaTicketKind::Video {
+        max_fps: _,
+        max_width: _,
+        max_height: _,
+        bitrate_kbps,
+    } = kind
+    else {
+        unreachable!()
+    };
+    let Some(backend) = state.video_backend() else {
+        reject(&mut socket, "video capture is not configured").await;
+        return;
+    };
+    let frames_rx = backend.frames();
+    let cursor_rx = backend.cursor();
+    let (cancel, metrics) = state.begin_ws_media(&device.id, kind.clone(), generation, epoch);
+    metrics.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    state.audit(
+        "ws_video_start",
+        Some(&device),
+        serde_json::json!({ "bitrate_kbps": bitrate_kbps }),
+    );
+    backend.set_bitrate(bitrate_kbps);
+    // Watch the pre-connect frame as a baseline: only frames produced after
+    // the socket opened are sent, and the first one must be an IDR.
+    let mut frames_rx = frames_rx;
+    let _ = frames_rx.borrow_and_update();
+    backend.request_keyframe();
+
+    if let Some(rx) = cursor_rx.as_ref() {
+        let value = match rx.borrow().as_ref() {
+            Some(cursor) => serde_json::json!({
+                "available": true,
+                "x": cursor.x,
+                "y": cursor.y,
+                "visible": cursor.visible,
+            }),
+            None => serde_json::json!({
+                "available": true, "x": 0.0, "y": 0.0, "visible": false,
+            }),
+        };
+        state.push_to_device(
+            &device.id,
+            palmpad_core::ControlMessage::Config(palmpad_core::Config {
+                key: "cursor".into(),
+                value,
+            }),
+        );
+    } else {
+        state.push_to_device(
+            &device.id,
+            palmpad_core::ControlMessage::Config(palmpad_core::Config {
+                key: "cursor".into(),
+                value: serde_json::json!({ "available": false }),
+            }),
+        );
+    }
+
+    let started = std::time::Instant::now();
+    state.broadcast_rtc_config();
+    let mut seq: u32 = 0;
+    let mut sent: u64 = 0;
+    let mut bytes_sent: u64 = 0;
+    let mut last_backend_seq: Option<u64> = None;
+    let mut need_keyframe = true;
+    let mut last_cursor: Option<(f32, f32, bool)> = None;
+    let mut last_cursor_at = std::time::Instant::now();
+    let mut reason: String = "client_closed".into();
+    let mut cancel = cancel;
+    let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_keyframe_request = std::time::Instant::now() - Duration::from_millis(1_000);
+
+    // Cheap per-frame lease check: revoked, stale session or a removed scope
+    // must stop the stream even between the 250 ms check ticks.
+    let video_lease_ok = || {
+        !state.is_revoked(&device.id)
+            && matches!(
+                state.media_lease_kind(&device.id, generation, &kind, epoch),
+                MediaLease::Current
+            )
+            && state
+                .devices
+                .find_by_id(&device.id)
+                .is_some_and(|d| d.has_scope("video"))
+    };
+
+    // Cursor moves at pointer speed; piggyback on the frame path (~33 ms at
+    // 30 fps) and also run from the check tick so a paused capture still
+    // follows the pointer.
+    let push_cursor = |last_cursor: &mut Option<(f32, f32, bool)>, last_at: &mut std::time::Instant| {
+        let Some(rx) = cursor_rx.as_ref() else { return };
+        let Some(cursor) = *rx.borrow() else { return };
+        let now = std::time::Instant::now();
+        let triple = (cursor.x, cursor.y, cursor.visible);
+        if now.duration_since(*last_at) < Duration::from_millis(33) || *last_cursor == Some(triple) {
+            return;
+        }
+        state.push_to_device(
+            &device.id,
+            palmpad_core::ControlMessage::Config(palmpad_core::Config {
+                key: "cursor".into(),
+                value: serde_json::json!({
+                    "available": true,
+                    "x": cursor.x,
+                    "y": cursor.y,
+                    "visible": cursor.visible,
+                }),
+            }),
+        );
+        *last_cursor = Some(triple);
+        *last_at = now;
+    };
+
+    'stream: loop {
+        tokio::select! {
+            Some(why) = cancel.recv() => {
+                reason = why;
+                break 'stream;
+            }
+            changed = frames_rx.changed() => {
+                if changed.is_err() {
+                    reason = "sharing_stopped".into();
+                    break 'stream;
+                }
+                if !video_lease_ok() {
+                    reason = "permission".into();
+                    break 'stream;
+                }
+                let Some(frame) = frames_rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                if let Some(previous) = last_backend_seq {
+                    if frame.seq != previous.wrapping_add(1) && !frame.keyframe {
+                        // Reference chain broken by a coalesced frame or a
+                        // backend restart; wait for the next IDR. An IDR itself
+                        // is always safe to send even after a gap.
+                        need_keyframe = true;
+                        last_backend_seq = Some(frame.seq);
+                        if last_keyframe_request.elapsed() >= Duration::from_millis(500) {
+                            backend.request_keyframe();
+                            last_keyframe_request = std::time::Instant::now();
+                        }
+                        continue;
+                    }
+                }
+                last_backend_seq = Some(frame.seq);
+                if need_keyframe && !frame.keyframe {
+                    if last_keyframe_request.elapsed() >= Duration::from_millis(500) {
+                        backend.request_keyframe();
+                        last_keyframe_request = std::time::Instant::now();
+                    }
+                    continue;
+                }
+                need_keyframe = false;
+                let payload = palmpad_protocol::MediaFrame::video(
+                    1,
+                    seq,
+                    started.elapsed().as_millis() as u64,
+                    frame.keyframe,
+                    frame.width,
+                    frame.height,
+                    frame.data.clone(),
+                );
+                let sealed = match tx.seal(&payload.encode()) {
+                    Ok(sealed) => sealed,
+                    Err(error) => {
+                        tracing::warn!(%error, "video media frame seal failed");
+                        reason = "encode_error".into();
+                        break 'stream;
+                    }
+                };
+                if socket.send(Message::Binary(sealed.into())).await.is_err() {
+                    break 'stream;
+                }
+                seq = seq.wrapping_add(1);
+                sent += 1;
+                bytes_sent += frame.data.len() as u64;
+                metrics.frames_sent.store(sent, std::sync::atomic::Ordering::Relaxed);
+                metrics.bytes_sent.store(bytes_sent, std::sync::atomic::Ordering::Relaxed);
+                if frame.keyframe {
+                    metrics.keyframes_sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                push_cursor(&mut last_cursor, &mut last_cursor_at);
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break 'stream,
+                    Some(Ok(Message::Binary(bytes))) => {
+                        // A phone may request an IDR on this socket too.
+                        let decoded = palmpad_protocol::MediaFrame::decode(&bytes).ok();
+                        if decoded.is_some() {
+                            backend.request_keyframe();
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            _ = check.tick() => {
+                if state.is_revoked(&device.id) {
+                    reason = "revoked".into();
+                    break 'stream;
+                }
+                match state.media_lease_kind(&device.id, generation, &kind, epoch) {
+                    MediaLease::Current => {}
+                    MediaLease::ControlClosed => {
+                        reason = "control_closed".into();
+                        break 'stream;
+                    }
+                    MediaLease::Superseded => {
+                        reason = "superseded".into();
+                        break 'stream;
+                    }
+                }
+                if !state.video_status().enabled {
+                    reason = "sharing_stopped".into();
+                    break 'stream;
+                }
+                push_cursor(&mut last_cursor, &mut last_cursor_at);
+            }
+        }
+    }
+    metrics.connected.store(false, std::sync::atomic::Ordering::Relaxed);
+    state.finish_ws_media(&device.id, &kind, generation, epoch);
+    state.broadcast_rtc_config();
+    state.audit(
+        "ws_video_stop",
+        Some(&device),
+        serde_json::json!({ "frames": sent, "reason": &reason }),
+    );
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+/// Receive 48 kHz mono s16le PCM frames from the phone and write them into the
+/// host's virtual microphone. Without the `audio` feature the lane explains
+/// that the build cannot accept a microphone.
+async fn stream_mic(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    redeemed: RedeemedMedia,
+    #[cfg_attr(not(feature = "audio"), allow(unused_mut))] mut _tx: LaneCipher,
+    #[cfg_attr(not(feature = "audio"), allow(unused_mut, unused_variables))] mut rx: LaneCipher,
+) {
+    let device = redeemed.device;
+    let kind = redeemed.kind.clone();
+    let generation = redeemed.session_generation;
+    let epoch = redeemed.epoch;
+    #[cfg(not(feature = "audio"))]
+    {
+        reject(&mut socket, "this build has no PCM decoder (rebuild with --features audio)").await;
+        let _ = (device, kind, generation, epoch, &mut rx, &state);
+        return;
+    }
+    #[cfg(not(feature = "audio"))]
+    #[allow(unreachable_code, unused_variables)]
+    let mut sink: Option<Box<dyn palmpad_media::AudioSink>> = None;
+    #[cfg(feature = "audio")]
+    let mic = state.virtual_mic().filter(|mic| mic.available());
+    #[cfg(feature = "audio")]
+    let Some(mic) = mic else {
+        reject(&mut socket, "virtual microphone is not available").await;
+        return;
+    };
+    let (cancel, metrics) = state.begin_ws_media(&device.id, kind.clone(), generation, epoch);
+    metrics.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    state.audit("ws_mic_start", Some(&device), serde_json::json!({}));
+    state.broadcast_rtc_config();
+
+    #[cfg(feature = "audio")]
+    let mut sink: Option<Box<dyn palmpad_media::AudioSink>> = {
+        let mic = mic.clone();
+        match tokio::task::spawn_blocking(move || mic.open(palmpad_media::AudioFormat::VOICE)).await {
+            Ok(Ok(sink)) => Some(sink),
+            Ok(Err(error)) => {
+                reject(&mut socket, &format!("virtual microphone open failed: {error}")).await;
+                state.finish_ws_media(&device.id, &kind, generation, epoch);
+                state.broadcast_rtc_config();
+                return;
+            }
+            Err(error) => {
+                reject(&mut socket, &format!("virtual microphone task failed: {error}")).await;
+                state.finish_ws_media(&device.id, &kind, generation, epoch);
+                state.broadcast_rtc_config();
+                return;
+            }
+        }
+    };
+
+    let mut cancel = cancel;
+    let mut packets: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut reason: String = "client_closed".into();
+    let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    'stream: loop {
+        tokio::select! {
+            Some(why) = cancel.recv() => {
+                reason = why;
+                break 'stream;
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break 'stream,
+                    Some(Ok(Message::Binary(data))) => {
+                        if state.is_revoked(&device.id)
+                            || !matches!(
+                                state.media_lease_kind(&device.id, generation, &kind, epoch),
+                                MediaLease::Current
+                            )
+                            || !state.devices.find_by_id(&device.id).is_some_and(|d| d.has_scope("mic"))
+                        {
+                            reason = "permission".into();
+                            break 'stream;
+                        }
+                        let opened = match rx.open(&data) {
+                            Ok(opened) => opened,
+                            Err(_) => continue,
+                        };
+                        let Ok(frame) = palmpad_protocol::MediaFrame::decode(&opened) else {
+                            continue;
+                        };
+                        if frame.kind != palmpad_protocol::KIND_MIC_PCM16
+                            || !palmpad_protocol::MediaFrame::mic_payload_valid(&frame.payload)
+                        {
+                            continue;
+                        }
+                        #[cfg(feature = "audio")]
+                        if let Some(sink) = sink.as_mut() {
+                            let (pairs, _): (&[[u8; 2]], &[u8]) = frame.payload.as_chunks::<2>();
+                            let samples: Vec<i16> = pairs
+                                .iter()
+                                .map(|pair| i16::from_le_bytes(*pair))
+                                .collect();
+                            if let Err(error) = sink.write(&samples) {
+                                tracing::warn!(%error, "virtual mic write failed");
+                                reason = "mic_error".into();
+                                break 'stream;
+                            }
+                        }
+                        packets += 1;
+                        bytes += frame.payload.len() as u64;
+                        metrics.mic_packets_received.store(packets, std::sync::atomic::Ordering::Relaxed);
+                        metrics.mic_bytes_received.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            _ = check.tick() => {
+                if state.is_revoked(&device.id) {
+                    reason = "revoked".into();
+                    break 'stream;
+                }
+                match state.media_lease_kind(&device.id, generation, &kind, epoch) {
+                    MediaLease::Current => {}
+                    MediaLease::ControlClosed => {
+                        reason = "control_closed".into();
+                        break 'stream;
+                    }
+                    MediaLease::Superseded => {
+                        reason = "superseded".into();
+                        break 'stream;
+                    }
+                }
+                if !state.mic_available() {
+                    reason = "mic_unavailable".into();
+                    break 'stream;
+                }
+            }
+        }
+    }
+    if let Some(sink) = sink.as_mut() {
+        sink.stop();
+    }
+    metrics.connected.store(false, std::sync::atomic::Ordering::Relaxed);
+    state.finish_ws_media(&device.id, &kind, generation, epoch);
+    state.broadcast_rtc_config();
+    state.audit(
+        "ws_mic_stop",
+        Some(&device),
+        serde_json::json!({ "packets": packets, "reason": &reason }),
+    );
+    let _ = socket.send(Message::Close(None)).await;
 }
 
 async fn reject(socket: &mut WebSocket, reason: &str) {

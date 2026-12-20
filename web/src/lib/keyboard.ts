@@ -17,7 +17,7 @@ export const MOD_KEYS: { key: ModifierName; label: string }[] = [
 ];
 
 /** Row 1 after the modifiers: the three keys that need no chord. */
-export const EDGE_KEYS: string[] = ["esc", "tab", "space"];
+export const EDGE_KEYS: string[] = ["escape", "tab", "space"];
 
 /** Row 2: editing and direction. */
 export const ACTION_KEYS: string[] = [
@@ -29,12 +29,15 @@ export const ACTION_KEYS: string[] = [
   "right",
 ];
 
-/** Every name the Rust `Key` enum can carry today. */
+/**
+ * Every name the Rust `Key` enum can carry today: the serde snake_case names,
+ * not the platform `wire_name()` spellings (`escape`, `digit0`, `page_up`).
+ */
 export const PROTOCOL_KEYS = new Set<string>([
   ..."abcdefghijklmnopqrstuvwxyz",
-  ..."0123456789",
+  ...Array.from({ length: 10 }, (_, digit) => `digit${digit}`),
   "enter",
-  "esc",
+  "escape",
   "tab",
   "space",
   "backspace",
@@ -45,27 +48,31 @@ export const PROTOCOL_KEYS = new Set<string>([
   "right",
   "home",
   "end",
-  "pageup",
-  "pagedown",
+  "page_up",
+  "page_down",
   "insert",
-  "f1",
-  "f2",
-  "f3",
-  "f4",
-  "f5",
-  "f6",
-  "f7",
-  "f8",
-  "f9",
-  "f10",
-  "f11",
-  "f12",
+  ...Array.from({ length: 12 }, (_, index) => `f${index + 1}`),
+  "volume_up",
+  "volume_down",
+  "volume_mute",
+  "print_screen",
+  "comma",
+  "period",
+  "slash",
+  "semicolon",
+  "quote",
+  "left_bracket",
+  "right_bracket",
+  "backslash",
+  "minus",
+  "equal",
+  "backtick",
 ]);
 
 const LABELS: Record<string, string> = {
   backspace: "⌫",
   enter: "Enter",
-  esc: "Esc",
+  escape: "Esc",
   tab: "Tab",
   space: "空格",
   left: "←",
@@ -74,10 +81,25 @@ const LABELS: Record<string, string> = {
   right: "→",
   insert: "Ins",
   home: "Home",
-  pageup: "PgUp",
+  page_up: "PgUp",
   delete: "Del",
   end: "End",
-  pagedown: "PgDn",
+  page_down: "PgDn",
+  volume_up: "音量+",
+  volume_down: "音量−",
+  volume_mute: "静音",
+  print_screen: "PrtSc",
+  comma: ",",
+  period: ".",
+  slash: "/",
+  semicolon: ";",
+  quote: "'",
+  left_bracket: "[",
+  right_bracket: "]",
+  backslash: "\\",
+  minus: "-",
+  equal: "=",
+  backtick: "`",
 };
 
 const SHIFTED_DIGITS: Record<string, string> = {

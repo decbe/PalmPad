@@ -5,8 +5,10 @@ clipboard-control and panel messages, and added app switching. v4 drops the
 audio source choice: `audio_start` always streams the PC's system audio, never
 its microphone. v6 adds the WebRTC media plane (`rtc_*` signaling, `video`
 scope, H.264 screen video, PC system audio and reverse phone-microphone Opus
-audio over the same peer connection) while keeping the v4 WebSocket audio lane
-as the fallback. The `asr_*` messages (local PC speech-to-text, §4 Voice input)
+audio over the same peer connection) while keeping the WebSocket media lane as
+a fallback for **all three** media directions: H.264 screen video (kind 0x11),
+Opus system audio (kind 0x10) and 48 kHz mono PCM phone-microphone (kind 0x12).
+The `asr_*` messages (local PC speech-to-text, §4 Voice input)
 and the phone-microphone offer/`mic` scope are additive on v6 and do not bump
 the version. The Rust server, the PWA and the native host share this document.
 
@@ -37,7 +39,7 @@ mobile host, and the PWA. The TypeScript types are generated from the Rust
 | Lane | URL | Framing | Delivery |
 |---|---|---|---|
 | control | `ws://host:port/ws/control` (or `wss`) | MessagePack maps + fast binary frames | reliable, ordered |
-| media (legacy audio fallback) | `ws://host:port/ws/media?ticket=...` | media header + payload | audio may drop late frames |
+| media (WS fallback for video/audio/mic) | `ws://host:port/ws/media?ticket=...` | media header + payload | audio/video may drop late frames; mic is client→host |
 | rtc | UDP (ephemeral host port, browser→host) | DTLS-SRTP / RTP / RTCP | unreliable datagrams; loss/Drop tolerated |
 
 File messages (`file_*`) travel on the control lane. A separate bulk lane is
@@ -66,8 +68,38 @@ not routed; the `bulk` key label is reserved for a future split.
 - A first pairing (`XX`) may walk every address of one discovery candidate; the
   phone checks the responder's static key after XX message 2 and abandons an
   address that now belongs to another PC (before sending its own static key).
-  A hand-typed address has no announced key, so it stays a single attempt.
+  A hand-typed address has no announced key, so it stays a single attempt. If
+  an attempt is aborted or superseded mid-walk, it never starts another address
+  and never closes or overwrites the client of a newer attempt.
+- The control lane is probed in the foreground every 5 s; 8 s without any
+  inbound control frame on a visible page (including the pong to a ping) drops
+  the half-open socket synchronously. While waiting for first-pairing approval
+  (`pairing`), foreground resume never probes the control lane: the server is
+  blocked in the desktop approval prompt and does not answer frames until
+  `auth_ok`, so only a real WebSocket close, network loss/switch, or the
+  approval timeout (the client waits about 125 s; foreground resume gives up at
+  130 s) may interrupt that wait. Browser `online`/`offline`,
+  `navigator.connection.change` (debounced; `effectiveType` jitter only probes
+  a live session instead of rebuilding, while a real transport switch aborts a
+  pending attempt or wakes a down session), visibility and `pageshow` triggers
+  share the reconnect gate; duplicate `visibilitychange`/`pageshow` bursts are
+  coalesced, offline pauses retries instead of burning backoff, and returning
+  online/visible wakes immediately. A live session that fails the liveness
+  probe, or whose media is already on fallback/failed, rebuilds the control
+  session so the new session tries RTC media again before falling back to
+  WebSocket media.
+- A first pairing interrupted during the handshake or while waiting for PC
+  approval retries the same QR token inside its TTL (bounded quick retries).
+  The server only burns the token after `auth_ok` is sent; a retry reuses the
+  existing non-revoked device record for the same static key. Expired/rotated
+  tokens are reported as `invalid_token` and the phone clears the stale token
+  and asks for a fresh QR.
 - The media lane reconnects with a fresh ticket; it cannot reuse the old one.
+  WS media transport drops retry with backoff while the control session stays
+  up; audio stream loss/stall also self-heals without a reconnect. Video open
+  intent is restored across control reconnects only when the host reports
+  video available or supports WS media; phone-mic intent is not restored (it
+  stays off until the user turns it on).
 - Text drafts are kept on the phone; stale text is never auto-sent after a
   reconnect. The user confirms.
 
@@ -82,8 +114,11 @@ QR: palmpad://pair?v=1&host=192.168.1.20&port=12000&pk=<b64>&fp=<hex>&token=<one
 - `pk` is the PC's static X25519 public key; `fp` is a hash fingerprint.
 - `token` is a one-time pairing token with a 2-minute TTL. It is optional: a
   page opened by scanning carries it automatically, while a native app that
-  only knows the PC address may omit it. When supplied, it must be valid and is
-  burned; first pairing is still gated by the SAS approval on the PC.
+  only knows the PC address may omit it. When supplied, it is checked at
+  connection start and burned only after `auth_ok` is successfully sent; a
+  transport drop, rejected approval or failed `auth_ok` send inside the TTL
+  leaves it usable for a retry. First pairing is still gated by the SAS
+  approval on the PC.
 - When the LAN HTTPS listener is enabled, the URI may also carry optional
   `tls=1&tls_port=12443` parameters and the server publishes
   `https://host:tls_port/#token=<token>` alongside the HTTP `web_url`. The
@@ -171,11 +206,28 @@ phone-side copy, so an offline phone shows no entries.
 
 Fast pointer frames (kind `0x01`) are preferred for `move` at 60–120 Hz.
 
-Only one device holds the control lease. The first pointer/key event acquires
-it; a second device receives `error {code: "lease"}`. Sending
-`config {key: "control", value: "take"}` transfers the lease (ack
-`value: "taken"`), and `value: "release"` drops it. Ending the session releases
-it automatically.
+Every paired device with the `pointer` scope may send pointer and key input
+concurrently; there is no exclusive per-device control lease. The control
+owner is one of **the latest active device**, **the desktop**, or **idle**, and
+is tracked for display/audit only. A newly connected phone can operate
+immediately without a takeover step. Sending `config {key: "control", value:
+"take"}` clears a desktop reclaim (and remains audited), and `value: "release"`
+drops the owner label back to idle. Ending the latest active session releases
+the label automatically; other devices keep controlling.
+
+The host may also reclaim control for the desktop (tray action / topbar
+"收回控制权"). This releases any pressed pointer/key state and pushes a
+structured `config {key: "control", value: {owner: "desktop", label: "桌面端",
+can_take: true}}` to every live phone. While `owner: "desktop"` the phone
+drops pointer/key/text-preview/app-activate input **silently** (no per-frame
+`lease` error) but keeps the session, video, audio, files and ASR working; the
+phone shows a non-blocking "桌面端正在控制，可点此取回控制权" hint. Any phone
+takes control back with the same `control=take` message, after which the host
+pushes `owner: "device"` and **all** phones resume input. Other owner values
+are `owner: "device"` (with `id` and `label`, the latest sender) and
+`owner: "idle"`. Legacy clients that only understand the string values
+`"taken"`/`"released"` remain supported; they simply don't see the
+desktop-owner distinction.
 
 After `auth_ok` the PC sends `config {key: "auto_send"}`. On Linux it may also
 send `config {key: "input_warning", value: "..."}` when the active injection
@@ -207,6 +259,42 @@ hidden. The initial message carries `available: false` when the capture backend
 cannot expose cursor metadata; the phone then disables the pointer-following
 magnifier mode. Cursor positions are sent at most once per video frame and only
 when they change.
+
+### Shortcuts
+
+The PC console keeps a list of custom shortcut buttons (`id`, optional `label`,
+`key`, `mods`) in `settings.json` and shares it with connected phones. The phone
+asks after `auth_ok` with `config {key: "shortcuts", value: "on"}` and the PC
+answers `config {key: "shortcuts", value: {shortcuts: [...]}}`; the desktop
+console broadcasts the same key after every add/edit/delete. No extra scope is
+required to read the list (it carries only labels and keys); actually sending a
+key still requires the `pointer` scope and the control lease.
+
+```jsonc
+{
+  "shortcuts": [
+    {
+      "id": "shortcut-1",          // non-empty, unique within the list
+      "label": "Orca 语音",         // optional, trimmed, ≤ 12 Unicode chars
+      "key": "e",                  // serde name of palmpad_core::Key
+      "mods": { "ctrl": true, "alt": false, "shift": false, "meta": false }
+    }
+  ]
+}
+```
+
+The list holds at most 12 entries and an empty list is sent as
+`{"shortcuts": []}` so the phone clears its copy. `key` must be the Rust `Key`
+enum's serde name (`a`–`z`, `digit0`–`digit9`, `enter`, `escape`, `tab`, `space`,
+`backspace`, `delete`, `up`/`down`/`left`/`right`, `home`, `end`, `page_up`,
+`page_down`, `insert`, `f1`–`f12`, `volume_up`/`volume_down`/`volume_mute`,
+`print_screen`, `comma`, `period`, `slash`, `semicolon`, `quote`,
+`left_bracket`, `right_bracket`, `backslash`, `minus`, `equal`, `backtick`) — not
+the platform `wire_name()` spellings (`esc`, `0`, `pageup`). A key whose name
+does not deserialize would make the whole `key` control message undecodable.
+The phone keeps the PC list in memory only and asks again after reconnecting.
+This is an additive `config` key (like `pointer`/`hud`/`apps`): no new control
+message type is added and the protocol version stays at 6.
 
 ### Apps
 
@@ -382,7 +470,17 @@ If audio cannot start, `audio_start` answers with one of:
 The RTC media plane carries screen video and PC system audio in one
 `RTCPeerConnection`, and can additionally carry the phone's microphone in the
 reverse direction (browser `audio sendonly` → PC virtual microphone). The
-legacy `/ws/media` audio lane stays as a fallback for PC system audio.
+`/ws/media` lane is the fallback for **all three**: `video_start`/`video_ticket`
+(H.264), `audio_start`/`audio_ticket` (Opus), and `mic_start`/`mic_ticket`
+(PCM). WebRTC remains the preferred path; only transport/negotiation failures
+(`unsupported`, `ice_failed`, `rtc_unavailable`, …) switch a capability to its
+WebSocket lane. Business errors (permissions, user stop, revoked, …) keep their
+existing handling and never trigger a fallback.
+
+Support is advertised in both directions: the phone includes `ws_media` in
+`hello.capabilities` when it can open the media lane, and the PC includes
+`"ws_media": true` in the `config` message with key `rtc` so the phone knows
+the host supports the fallback before attempting any `*_start` request.
 
 | type | direction | fields |
 |---|---|---|
@@ -390,6 +488,42 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
 | `rtc_answer` | PC → phone | `request_id?`, `sdp` |
 | `rtc_error` | PC → phone | `request_id?`, `code`, `message` |
 | `rtc_stop` | both | `request_id?`, `reason?` |
+
+#### WebSocket video fallback control messages
+
+| type | direction | fields |
+|---|---|---|
+| `video_start` | phone → PC | `request_id?`, `options? {max_fps?, max_width?, max_height?, max_bitrate_kbps?}` |
+| `video_ticket` | PC → phone | `request_id?`, `ticket`, `expires_ms`, `codec`, `width`, `height`, `max_width`, `max_height`, `fps`, `bitrate_kbps` |
+| `video_error` | PC → phone | `request_id?`, `code`, `message` (required) |
+| `video_keyframe` | phone → PC | `request_id?` (requests a fresh IDR on the active WS video stream) |
+| `video_stop` | phone → PC | `request_id?` |
+
+`video_start` is rejected with `video_error` when the device lacks the
+`video` scope (`permission`), the session is not current (`not_ready`), or the
+host has no screen-capture/H.264 backend (`rtc_unavailable`). A ticket is
+single-use, expires after 60 s and is bound to the current session generation
+and a per-kind epoch; `video_stop` cancels the video stream only, leaving any
+audio or microphone stream untouched. `video_ticket` reports the host's
+capture cap (`width`/`height`/`fps`) and the actual SPS-derived `codec`
+(`avc1.xxxxxx`), so the phone can configure WebCodecs or MSE without guessing.
+
+#### WebSocket microphone fallback control messages
+
+| type | direction | fields |
+|---|---|---|
+| `mic_start` | phone → PC | `request_id?` |
+| `mic_ticket` | PC → phone | `request_id?`, `ticket`, `expires_ms`, `codec`, `sample_rate`, `channels`, `frame_ms` |
+| `mic_error` | PC → phone | `request_id?`, `code`, `message` (required) |
+| `mic_stop` | phone → PC | `request_id?` |
+
+`mic_start` is rejected with `mic_error` when the device lacks the `mic`
+scope (`permission`) or the session is not current (`not_ready`). Its ticket
+is likewise single-use, 60 s TTL, session-bound and independent of the audio
+and video tickets. The PC writes accepted PCM frames into the host virtual
+microphone only while the device is current, the `mic` scope is present and
+the ticket epoch is live; revocation or scope removal stops the stream
+immediately.
 
 - **Offer validation.** The SDP is capped at 32 KiB (a 32 KiB limit protects
   the control lane from junk). Only `video` and `audio` m-lines are accepted.
@@ -473,8 +607,12 @@ legacy `/ws/media` audio lane stays as a fallback for PC system audio.
   `rtc.audio` is true; if negotiation, ICE, timeout, or the host rejects it,
   the controller falls back automatically to the legacy `audio_start` ticket +
   `/ws/media` lane for that control session and does not retry RTC audio on the
-  same connection. Video always uses RTC; a failed video toggle leaves touch,
-  text and audio working. The phone microphone is an explicit top-bar toggle
+  same connection. Video and the phone microphone use the same pattern: an
+  RTC transport failure (or a browser without WebRTC) switches that capability
+  to its WebSocket ticket + `/ws/media` lane for the current control session and
+  does not retry RTC on the same connection. A new control session starts with
+  RTC again. Business failures never trigger a fallback; a failed video toggle
+  leaves touch, text and audio working. The phone microphone is an explicit top-bar toggle
   shown only when `rtc.mic` is true; it is off by default, is not persisted and
   is not re-enabled automatically after reload or reconnect. Turning it on
   requires a secure context (`https://…:12443`) and `navigator.mediaDevices.getUserMedia`
@@ -537,7 +675,7 @@ Total: 10 bytes. At 120 Hz that is ~1.2 KB/s before AEAD.
 
 ```
 offset  size  field
-0       1     kind (0x10 Opus)
+0       1     kind (0x10 Opus, 0x11 H.264 video, 0x12 PCM microphone)
 1       1     stream id
 2       4     seq (u32 BE)
 6       8     pts_ms (u64 BE)
@@ -546,6 +684,20 @@ offset  size  field
 ```
 
 Total header: 15 bytes.
+
+Payload layouts:
+
+- `0x10` (Opus, PC → phone): the Opus packet bytes as produced by the host
+  encoder; `stream` is the audio stream id, `flags` is reserved (0).
+- `0x11` (H.264, PC → phone): `width: u32 BE || height: u32 BE ||
+  Annex-B access unit`. The first 8 bytes of the payload are the coded
+  dimensions; the rest is one or more NAL units separated by 3- or 4-byte
+  Annex-B start codes (SPS, PPS and IDR for a keyframe). `flags` bit 0 (`0x01`)
+  marks an IDR access unit; the receiver must drop non-keyframes until it has
+  seen one and may request a fresh keyframe on the control lane.
+- `0x12` (PCM, phone → PC): 48 kHz mono signed 16-bit little-endian samples,
+  20 ms per frame (960 samples / 1920 bytes). Payloads must be non-empty,
+  even-length and at most 4096 bytes; `flags` is reserved (0).
 
 ---
 
@@ -635,12 +787,13 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `device_revoked` | the PC removed this phone | stop retrying; re-pair |
 | `device_mismatch` | IK proved a static key that differs from the stored device | stop retrying; re-pair |
 | `pairing_rejected` | the user declined the SAS prompt on the PC | do not auto-retry (it would prompt again) |
-| `invalid_token` | QR token expired or already burned | refresh the QR; do not reuse the token |
+| `invalid_token` | QR token expired, rotated or burned after a successful AuthOk | phone clears the stale token; refresh the QR and scan again |
 | `identity_mismatch` | (client-side) XX found a different static key than the announcement | try the next address of the same candidate |
 | `decrypt` | AEAD failure | drop frame; repeated failures close the lane |
 | `replay` | sequence regression | drop frame, log |
 | `malformed` | unknown type / bad fields | drop, log |
 | `permission` | device lacks the scope | show a clear prompt on the phone |
+| `lease` | legacy: another device owned the exclusive control lease (no longer emitted for a second device; the desktop owner drops input silently instead) | show the non-blocking "接管控制权" hint; `config control=take` to take over; do not treat as a disconnect |
 | `unsupported` | platform/engine unavailable | fall back to the documented alternative |
 | `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
 | `mic_unavailable` | host virtual-microphone backend is unavailable (non-Linux, missing `pw-loopback`/`pw-cat`, or `audio` feature off) | show the reason; keep audio/video/ASR working; do not retry in a loop |

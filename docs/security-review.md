@@ -184,8 +184,9 @@ flag or path.
   text `:320`/`:330`, pointer `:305`, files offer/chunk/complete/fetch/cancel
   (`:473`–`:635`), clipboard read/write `:740`/`:763`, preview/audio/ASR at
   ticket issue, panels and commands as above.
-- **Control lease**: pointer, keys, clicks and macros take the exclusive lease;
-  a second device gets `code: "lease"` and must take over explicitly.
+- **Control ownership**: pointer, keys, clicks and macros check the `pointer`
+  scope and the desktop-reclaim gate; multiple paired devices may control
+  concurrently (no exclusive per-device lease).
 - **Uploads**: name sanitization strips directory components, control characters
   and leading dots (`transfer.rs:302`); 8 GiB file and 4 MiB chunk caps; writes
   go to `.incoming/*.part`, `sync_all()` before hashing, BLAKE3 verified, then

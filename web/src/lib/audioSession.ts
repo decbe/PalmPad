@@ -96,6 +96,8 @@ export interface AudioControllerOptions {
 const GESTURE_EVENTS = ["pointerdown", "touchstart", "keydown"] as const;
 const RESUME_TIMEOUT_MS = 500;
 const STALL_MS = 3_000;
+/** Backoff for transport-level stream loss; capped at 10 s, never silent-prompted. */
+const AUDIO_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 10_000] as const;
 
 export class AudioController {
   private client: AudioClient | null = null;
@@ -118,6 +120,8 @@ export class AudioController {
   private rtcAudioEl: HTMLAudioElement | null = null;
   private pendingRtcStream: MediaStream | null = null;
   private transport: AudioTransport | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryAttempts = 0;
   private readonly options: AudioControllerOptions;
 
   constructor(options: AudioControllerOptions = {}) {
@@ -160,6 +164,7 @@ export class AudioController {
   /** Called on every control connection. Always stops the previous stream. */
   attach(client: AudioClient, mediaUrl: string): void {
     if (this.disposed) return;
+    this.resetRetry();
     this.epoch += 1;
     this.stopStream();
     this.client = client;
@@ -178,6 +183,7 @@ export class AudioController {
 
   /** Called when the control socket closes; keeps the context and intent. */
   detach(): void {
+    this.resetRetry();
     this.epoch += 1;
     this.client = null;
     this.stopStream();
@@ -194,6 +200,7 @@ export class AudioController {
       return;
     }
     this.intent = true;
+    this.resetRetry();
     saveAudioIntent(this.serverKey, true, this.options.storage);
     this.blocked = false;
     this.removeGestureListener();
@@ -223,6 +230,7 @@ export class AudioController {
   disable(): void {
     this.intent = false;
     saveAudioIntent(this.serverKey, false, this.options.storage);
+    this.resetRetry();
     this.epoch += 1;
     this.stopStream();
     this.blocked = false;
@@ -247,6 +255,7 @@ export class AudioController {
   /** Visible again: restart a dead/stale stream without any prompt. */
   onVisible(): void {
     if (this.disposed || !this.intent) return;
+    this.clearRetry();
     if (this.rtcActive) {
       if (this.options.rtc?.connected()) return;
       this.stopStream();
@@ -267,6 +276,7 @@ export class AudioController {
       this.setStatus("waiting");
       return;
     }
+    this.retryAttempts = 0;
     void this.begin();
   }
 
@@ -278,6 +288,7 @@ export class AudioController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.resetRetry();
     this.epoch += 1;
     this.stopStream();
     this.removeGestureListener();
@@ -365,6 +376,7 @@ export class AudioController {
           await rtc.start();
           if (!this.isCurrent(epoch, client)) return;
           this.rtcActive = true;
+          this.retryAttempts = 0;
           this.setTransport("rtc");
           this.setStatus(rtc.connected() ? "playing" : "starting");
           if (this.pendingRtcStream) this.playRtcStream(this.pendingRtcStream);
@@ -401,6 +413,7 @@ export class AudioController {
         handshakeHash: hash,
         audioContext: context,
         ownsContext: false,
+        isVisible: () => this.isVisible(),
         onState: (state) => {
           if (created && this.stream === created) this.onStreamState(state);
         },
@@ -417,6 +430,7 @@ export class AudioController {
         stream.stop();
         return;
       }
+      this.retryAttempts = 0;
       this.setTransport("ws");
       this.setStatus("playing");
     } catch (error) {
@@ -475,6 +489,7 @@ export class AudioController {
       // Control lane may already be gone.
     }
     if (this.disposed) return;
+    this.clearRetry();
     if (this.intent && this.client) {
       this.options.onError?.(message, true);
       void this.begin();
@@ -487,11 +502,13 @@ export class AudioController {
     if (error instanceof AudioBlockedError) {
       // start() may already have opened the media socket; close it before
       // waiting for a user gesture.
+      this.clearRetry();
       this.stopStream();
       this.markBlocked();
       return;
     }
     if (error instanceof AudioUnsupportedError) {
+      this.clearRetry();
       this.stopStream();
       this.setStatus("error");
       this.options.onError?.(error.message, true);
@@ -499,6 +516,7 @@ export class AudioController {
     }
     if (error instanceof RequestError) {
       if (error.code === "permission" || error.code === "audio_unavailable") {
+        this.resetRetry();
         this.intent = false;
         saveAudioIntent(this.serverKey, false, this.options.storage);
         this.stopStream();
@@ -507,13 +525,15 @@ export class AudioController {
         return;
       }
     }
-    // Transient: keep the intent, wait for the next attach/visible/toggle.
+    // Transient transport/ticket failure: keep the intent and retry with a
+    // bounded backoff while the control session is still alive.
     this.stopStream();
     this.setStatus(this.intent ? "waiting" : "off");
     this.options.onError?.(
       error instanceof Error ? error.message : String(error),
       true,
     );
+    this.scheduleRetry();
   }
 
   private onStreamState(state: "connecting" | "playing" | "paused" | "closed"): void {
@@ -521,13 +541,17 @@ export class AudioController {
     if (state === "closed") {
       this.stream = null;
       this.setStatus(this.intent ? "interrupted" : "off");
+      if (this.intent && this.client && !this.blocked) this.scheduleRetry();
       return;
     }
     if (state === "connecting") {
       if (this.status !== "playing") this.setStatus("starting");
       return;
     }
-    if (state === "playing") this.setStatus("playing");
+    if (state === "playing") {
+      this.retryAttempts = 0;
+      this.setStatus("playing");
+    }
   }
 
   private onStreamError(message: string, automatic: boolean): void {
@@ -535,6 +559,46 @@ export class AudioController {
     this.stopStream();
     this.setStatus("error");
     this.options.onError?.(message, automatic);
+    if (automatic && this.intent && this.client && !this.blocked) this.scheduleRetry();
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private resetRetry(): void {
+    this.clearRetry();
+    this.retryAttempts = 0;
+  }
+
+  /** Schedule one transport retry, guarded by client/epoch/visibility/intent. */
+  private scheduleRetry(): void {
+    if (this.disposed || !this.intent || !this.client || this.blocked) return;
+    if (!this.isVisible() || this.retryTimer) return;
+    const client = this.client;
+    const epoch = this.epoch;
+    const delay =
+      AUDIO_RETRY_DELAYS_MS[Math.min(this.retryAttempts, AUDIO_RETRY_DELAYS_MS.length - 1)];
+    this.retryAttempts += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (
+        this.disposed ||
+        !this.intent ||
+        !this.client ||
+        this.client !== client ||
+        this.epoch !== epoch
+      ) {
+        return;
+      }
+      if (this.blocked || !this.isVisible()) return;
+      if (this.stream || this.rtcActive || this.rtcPending || this.starting) return;
+      this.setStatus("waiting");
+      void this.begin();
+    }, delay);
   }
 
   private stopStream(): void {
@@ -688,6 +752,7 @@ export class AudioController {
 
   /** Unlock silently on the next user interaction; no prompt is shown. */
   private markBlocked(): void {
+    this.clearRetry();
     this.blocked = true;
     if (this.context && (this.context.state as string) !== "running") {
       const context = this.context;

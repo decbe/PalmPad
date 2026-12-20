@@ -57,6 +57,13 @@ pub fn selected_apps(cx: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Number of PC-owned shortcut mappings shared with connected phones.
+pub fn shortcut_count(cx: &App) -> usize {
+    cx.try_global::<DesktopApp>()
+        .map(|desktop| desktop.shell.app_state.settings().shortcuts.len())
+        .unwrap_or(0)
+}
+
 pub fn control_owner_label(cx: &App) -> Option<String> {
     let desktop = cx.try_global::<DesktopApp>()?;
     let owner = desktop.shell.app_state.control_owner()?;
@@ -679,6 +686,36 @@ fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
         })
         .ok();
     cx.global_mut::<DesktopApp>().main_window = Some(main_handle);
+    reapply_console_geometry(main_handle, cx);
+}
+
+/// Re-apply the saved rectangle once the window exists. GPUI passes the
+/// rectangle to the platform as an initial placement, but a window manager
+/// may ignore an un-hinted position (Mutter does on X11/XWayland), so the
+/// console moves itself like the HUD does: immediately and once more after
+/// the compositor has finished framing the new toplevel.
+fn reapply_console_geometry(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    if !window_ctl::can_place_windows() {
+        return;
+    }
+    let Some(rect) = saved_console_rect(cx) else {
+        return;
+    };
+    window_ctl::apply_console_rect(handle, cx, rect);
+    cx.spawn(async move |cx| {
+        for delay in [160u64, 700] {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay))
+                .await;
+            cx.update(|cx| {
+                // A display change in between re-clamps the rectangle.
+                if let Some(rect) = saved_console_rect(cx) {
+                    window_ctl::apply_console_rect(handle, cx, rect);
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Open and wire a fresh console window when a wake-up request arrives but
@@ -706,8 +743,13 @@ fn open_main_window(
     cx: &mut App,
     bind: String,
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<gpui_kit::component::Root>>> {
+    let (window_bounds, display_id) = console_window_bounds(cx);
     let options = WindowOptions {
-        window_bounds: Some(console_window_bounds(cx)),
+        window_bounds: Some(window_bounds),
+        // Windows picks the monitor (and its DPI) for the initial placement
+        // from this; GPUI otherwise falls back to the primary monitor and
+        // drops a saved rectangle from a secondary one.
+        display_id,
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("PalmPad".into()),
             appears_transparent: false,
@@ -774,42 +816,105 @@ fn saved_console_rect(cx: &App) -> Option<palmpad_server::WindowRect> {
     }
     settings
         .bounds
-        .map(|wanted| clamp_to_current_display(cx, wanted))
+        .map(|wanted| clamp_to_current_display(cx, wanted).0)
+}
+
+/// Whether a rectangle's centre falls inside a display `(x, y, width,
+/// height)` in logical pixels. The centre is what decides which monitor a
+/// saved window belongs to: a window straddling two monitors still belongs to
+/// the one it is mostly on.
+fn rect_centre_in_display(rect: palmpad_server::WindowRect, display: (f32, f32, f32, f32)) -> bool {
+    let (x, y, width, height) = display;
+    let centre_x = rect.x + rect.width / 2.;
+    let centre_y = rect.y + rect.height / 2.;
+    centre_x >= x && centre_x < x + width && centre_y >= y && centre_y < y + height
+}
+
+/// The display a saved rectangle belongs to: the one whose visible area
+/// contains its centre, else the primary display. GPUI reports one display
+/// per X screen on Linux (the whole virtual desktop, so this is a no-op
+/// there) and one per monitor on Windows, where a rectangle saved on a
+/// secondary monitor must not be clamped to the primary one.
+fn display_for_rect(
+    cx: &App,
+    wanted: palmpad_server::WindowRect,
+) -> Option<std::rc::Rc<dyn gpui::PlatformDisplay>> {
+    let displays = cx.displays();
+    displays
+        .iter()
+        .find(|display| rect_centre_in_display(wanted, display_rect(display.as_ref())))
+        .cloned()
+        .or_else(|| cx.primary_display())
+        .or_else(|| displays.first().cloned())
 }
 
 fn clamp_to_current_display(
     cx: &App,
     wanted: palmpad_server::WindowRect,
-) -> palmpad_server::WindowRect {
-    let display = cx
-        .primary_display()
-        .or_else(|| cx.displays().into_iter().next());
-    match display {
-        Some(display) => window_ctl::clamp_console_rect(
-            wanted,
-            display_rect(display.as_ref()),
-            (CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT),
+) -> (palmpad_server::WindowRect, Option<gpui::DisplayId>) {
+    match display_for_rect(cx, wanted) {
+        Some(display) => (
+            window_ctl::clamp_console_rect(
+                wanted,
+                display_rect(display.as_ref()),
+                (CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT),
+            ),
+            Some(display.id()),
         ),
-        None => wanted,
+        None => (wanted, None),
     }
 }
 
-fn console_window_bounds(cx: &App) -> WindowBounds {
+fn console_window_bounds(cx: &App) -> (WindowBounds, Option<gpui::DisplayId>) {
     let settings = cx
         .try_global::<DesktopApp>()
         .map(|desktop| desktop.console_persisted.clone())
         .unwrap_or_default();
     // For a maximized window `bounds` is the restore size; clamp it too so a
     // rectangle from an unplugged monitor still restores sensibly.
-    let rect = clamp_to_current_display(cx, settings.bounds.unwrap_or(CONSOLE_DEFAULT));
+    let (rect, display_id) =
+        clamp_to_current_display(cx, settings.bounds.unwrap_or(CONSOLE_DEFAULT));
     let bounds = gpui::Bounds {
         origin: gpui::point(gpui::px(rect.x), gpui::px(rect.y)),
         size: gpui::size(gpui::px(rect.width), gpui::px(rect.height)),
     };
-    if settings.maximized {
+    let bounds = if settings.maximized {
         WindowBounds::Maximized(bounds)
     } else {
         WindowBounds::Windowed(bounds)
+    };
+    (bounds, display_id)
+}
+
+/// What may be written to settings from a live sample. Bare Wayland does not
+/// let the application position its window, so the origin GPUI reports there
+/// is a cached request, not where the compositor put the window; persisting it
+/// would overwrite a good X11 position. Size still round-trips, so only the
+/// origin is kept from the stored rectangle.
+fn persistable_rect(
+    sampled: palmpad_server::WindowRect,
+    persisted: &palmpad_server::ConsoleWindowSettings,
+) -> palmpad_server::WindowRect {
+    persistable_rect_for(sampled, persisted, window_ctl::can_place_windows())
+}
+
+/// Pure form of [`persistable_rect`], parameterised on whether the platform
+/// lets the application place toplevels.
+fn persistable_rect_for(
+    sampled: palmpad_server::WindowRect,
+    persisted: &palmpad_server::ConsoleWindowSettings,
+    can_place: bool,
+) -> palmpad_server::WindowRect {
+    if can_place {
+        return sampled;
+    }
+    match persisted.bounds {
+        Some(stored) => palmpad_server::WindowRect {
+            x: stored.x,
+            y: stored.y,
+            ..sampled
+        },
+        None => sampled,
     }
 }
 
@@ -826,6 +931,7 @@ fn record_console_bounds(cx: &mut App, bounds: WindowBounds, force: bool) {
         let desktop = cx.global_mut::<DesktopApp>();
         (desktop.console_observed, desktop.console_persisted.clone())
     };
+    let rect = persistable_rect(rect, &persisted);
     if maximized {
         // Store the last windowed size as the restore size; the maximized
         // bounds may be the full screen.
@@ -940,5 +1046,90 @@ fn purge_revoked_if_due(cx: &mut App) {
         if let Some(view) = shell_view(cx) {
             view.update(cx, |shell, cx| shell.refresh_devices(cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{persistable_rect_for, rect_centre_in_display};
+    use palmpad_server::{ConsoleWindowSettings, WindowRect};
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> WindowRect {
+        WindowRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_centre_on_a_left_monitor_matches_that_monitor() {
+        // Second monitor to the left (negative origin) holds the window.
+        let display = (-1920., 0., 1920., 1080.);
+        assert!(rect_centre_in_display(
+            rect(-1800., 100., 900., 700.),
+            display
+        ));
+    }
+
+    #[test]
+    fn a_centre_on_a_right_monitor_matches_that_monitor() {
+        let left = (0., 0., 1920., 1080.);
+        let right = (1920., 0., 1920., 1080.);
+        assert!(rect_centre_in_display(rect(2100., 100., 900., 700.), right));
+        assert!(!rect_centre_in_display(rect(2100., 100., 900., 700.), left));
+    }
+
+    #[test]
+    fn a_centre_outside_every_display_falls_through() {
+        // A window whose centre no connected display holds (an unplugged
+        // monitor) matches neither; the caller then falls back to the
+        // primary one.
+        let primary = (0., 0., 1920., 1080.);
+        assert!(!rect_centre_in_display(
+            rect(2100., 400., 900., 700.),
+            primary
+        ));
+    }
+
+    #[test]
+    fn a_rectangle_spanning_only_the_primary_still_matches() {
+        let primary = (0., 0., 1920., 1080.);
+        assert!(rect_centre_in_display(rect(120., 80., 980., 700.), primary));
+    }
+
+    #[test]
+    fn a_sampled_origin_is_kept_only_when_the_platform_can_place_windows() {
+        let stored = WindowRect {
+            x: 622.,
+            y: 260.,
+            width: 980.,
+            height: 700.,
+        };
+        let persisted = ConsoleWindowSettings {
+            bounds: Some(stored),
+            maximized: false,
+        };
+        let sampled = WindowRect {
+            x: 0.,
+            y: 0.,
+            width: 900.,
+            height: 600.,
+        };
+
+        let placeable = persistable_rect_for(sampled, &persisted, true);
+        assert_eq!(placeable, sampled);
+
+        let unplaceable = persistable_rect_for(sampled, &persisted, false);
+        assert_eq!((unplaceable.x, unplaceable.y), (stored.x, stored.y));
+        assert_eq!((unplaceable.width, unplaceable.height), (900., 600.));
+    }
+
+    #[test]
+    fn an_unplaceable_platform_without_a_saved_rectangle_keeps_the_sample() {
+        let persisted = ConsoleWindowSettings::default();
+        let sampled = rect(0., 0., 980., 700.);
+        assert_eq!(persistable_rect_for(sampled, &persisted, false), sampled);
     }
 }

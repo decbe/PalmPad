@@ -78,6 +78,8 @@ export function describeRtcMicError(code: string, message?: string | null): stri
         return MIC_PERMISSION_NEUTRAL_MESSAGE;
       }
       return MIC_PROMPT_MESSAGE;
+    case "not_ready":
+      return "控制会话尚未就绪，请重新连接手机后重试";
     case "mic_unavailable":
       return MIC_UNAVAILABLE_MESSAGE;
     case "revoked":

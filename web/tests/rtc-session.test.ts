@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  CONNECT_TIMEOUT_MS,
   RtcController,
   applyCodecPreferences,
   sortViewerCodecs,
@@ -313,9 +314,33 @@ describe("RtcController", () => {
       );
       const starting = controller.start(signaling(), { video: true, audio: false });
       await starting;
-      await vi.advanceTimersByTimeAsync(8_000);
+      await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT_MS - 1);
+      expect(failures).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
       expect(failures).toEqual(["timeout"]);
       expect(controller.currentPhase).toBe("failed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the connect timeout when ICE reaches connected", async () => {
+    vi.useFakeTimers();
+    try {
+      const peer = new FakePeer();
+      const failures: string[] = [];
+      const controller = new RtcController(
+        { onFailure: (code) => failures.push(code) },
+        { createPeer: () => peer },
+      );
+      await controller.start(signaling(), { video: true, audio: false });
+      peer.emitTrack("video");
+      peer.setIce("connected");
+      expect(controller.currentPhase).toBe("playing");
+      await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT_MS + 500);
+      expect(failures).toEqual([]);
+      expect(controller.currentPhase).toBe("playing");
+      controller.stop();
     } finally {
       vi.useRealTimers();
     }

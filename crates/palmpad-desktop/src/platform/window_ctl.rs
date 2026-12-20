@@ -47,6 +47,14 @@ pub fn window_alive(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
     true
 }
 
+/// Whether the platform lets an application place its own toplevels. Bare
+/// Wayland does not: the compositor owns window positions, so a rectangle
+/// sampled there describes a position the window never had and must not be
+/// persisted over one saved under X11.
+pub fn can_place_windows() -> bool {
+    current_backend() != crate::platform::Backend::Wayland
+}
+
 /// A logical console rectangle clamped so it stays reachable on the display
 /// it is about to open on. `display` is `(x, y, width, height)` in logical
 /// pixels (GPUI's display bounds). A saved rectangle from an unplugged monitor

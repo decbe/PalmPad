@@ -123,6 +123,149 @@ impl HudSettings {
     }
 }
 
+/// How many custom phone shortcut buttons the PC shares with connected phones.
+pub const SHORTCUT_MAX: usize = 12;
+/// Maximum label length, counted in Unicode characters.
+pub const SHORTCUT_LABEL_MAX: usize = 12;
+
+/// Modifier chord for one custom shortcut; all false means a bare key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShortcutMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+/// One custom shortcut button configured on the PC and shared with the phone.
+/// `key` is a `palmpad_core::Key` serde name (e.g. `escape`, `digit0`,
+/// `page_up`), never the platform `wire_name()` spelling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutBinding {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub mods: ShortcutMods,
+}
+
+/// Parse `Settings.shortcuts` one entry at a time from any JSON value so a
+/// hand-edited bad entry cannot make the whole settings file fall back to
+/// defaults. Unknown keys are kept until [`sanitize_shortcuts`] drops them.
+fn deserialize_shortcuts<'de, D>(deserializer: D) -> Result<Vec<ShortcutBinding>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            let key = object.get("key")?.as_str()?.to_owned();
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let label = object
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mods = match object.get("mods").and_then(Value::as_object) {
+                Some(mods) => ShortcutMods {
+                    ctrl: mods.get("ctrl").and_then(Value::as_bool).unwrap_or(false),
+                    alt: mods.get("alt").and_then(Value::as_bool).unwrap_or(false),
+                    shift: mods.get("shift").and_then(Value::as_bool).unwrap_or(false),
+                    meta: mods.get("meta").and_then(Value::as_bool).unwrap_or(false),
+                },
+                None => ShortcutMods::default(),
+            };
+            Some(ShortcutBinding {
+                id,
+                label,
+                key,
+                mods,
+            })
+        })
+        .collect())
+}
+
+/// Drop unknown keys/duplicates, normalise labels and ids and cap the list.
+pub fn sanitize_shortcuts(shortcuts: &[ShortcutBinding]) -> Vec<ShortcutBinding> {
+    let valid: Vec<(&ShortcutBinding, String)> = shortcuts
+        .iter()
+        .filter_map(|binding| {
+            let key = binding.key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            // Validate against the real Rust enum so the list can never drift
+            // from what `ControlMessage::Key` decodes.
+            serde_json::from_value::<palmpad_core::Key>(Value::String(key.to_owned())).ok()?;
+            Some((binding, key.to_owned()))
+        })
+        .take(SHORTCUT_MAX)
+        .collect();
+    // Reserve every explicit id first so regenerated ids never steal one that
+    // appears later in the list.
+    let mut reserved: std::collections::HashSet<String> = valid
+        .iter()
+        .filter_map(|(binding, _)| {
+            let id = binding.id.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        })
+        .collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sequence = 0usize;
+    let mut out = Vec::with_capacity(valid.len());
+    for (binding, key) in valid {
+        let mut id = binding.id.trim().to_owned();
+        if id.is_empty() || !used.insert(id.clone()) {
+            loop {
+                sequence += 1;
+                let candidate = format!("shortcut-{sequence}");
+                if !used.contains(&candidate) && !reserved.contains(&candidate) {
+                    reserved.insert(candidate.clone());
+                    used.insert(candidate.clone());
+                    id = candidate;
+                    break;
+                }
+            }
+        }
+        out.push(ShortcutBinding {
+            id,
+            label: binding.label.as_deref().and_then(sanitize_shortcut_label),
+            key,
+            mods: binding.mods,
+        });
+    }
+    out
+}
+
+fn sanitize_shortcut_label(label: &str) -> Option<String> {
+    let cleaned: String = label.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(SHORTCUT_LABEL_MAX).collect();
+    let trimmed = truncated.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Shared `config {key: "shortcuts"}` payload for the server reply and desktop
+/// broadcast, so both sides always carry the same shape.
+pub fn shortcuts_json(shortcuts: &[ShortcutBinding]) -> Value {
+    serde_json::json!({ "shortcuts": shortcuts })
+}
+
 /// Where the desktop input HUD window sits, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudPosition {
@@ -349,6 +492,9 @@ pub struct Settings {
     pub pointer: PointerSettings,
     /// Selected app ids (desktop-file ids). Display names live on the PC.
     pub apps: Vec<String>,
+    /// Custom shortcut buttons shared with connected phones.
+    #[serde(default, deserialize_with = "deserialize_shortcuts")]
+    pub shortcuts: Vec<ShortcutBinding>,
     /// Desktop console window geometry.
     pub console_window: ConsoleWindowSettings,
     /// Device-record retention.
@@ -374,6 +520,7 @@ impl Default for Settings {
             magnifier: MagnifierSettings::default(),
             pointer: PointerSettings::default(),
             apps: Vec::new(),
+            shortcuts: Vec::new(),
             console_window: ConsoleWindowSettings::default(),
             devices: DeviceSettings::default(),
             extra: Map::new(),
@@ -463,6 +610,7 @@ impl Settings {
         self.hud = self.hud.sanitized();
         self.pointer = self.pointer.sanitized();
         self.apps = crate::apps::sanitize_selected(&self.apps);
+        self.shortcuts = sanitize_shortcuts(&self.shortcuts);
         self.console_window = self.console_window.sanitized();
         self.devices = self.devices.sanitized();
         self
@@ -769,5 +917,295 @@ mod tests {
         assert_eq!(SendMode::parse("auto"), SendMode::Auto);
         assert_eq!(SendMode::parse("manual"), SendMode::Manual);
         assert_eq!(SendMode::parse("nonsense"), SendMode::Auto);
+    }
+
+    fn shortcut(id: &str, key: &str) -> ShortcutBinding {
+        ShortcutBinding {
+            id: id.into(),
+            label: None,
+            key: key.into(),
+            mods: ShortcutMods::default(),
+        }
+    }
+
+    const ALL_VALID_KEYS: &[&str] = &[
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "w",
+        "x",
+        "y",
+        "z",
+        "digit0",
+        "digit1",
+        "digit2",
+        "digit3",
+        "digit4",
+        "digit5",
+        "digit6",
+        "digit7",
+        "digit8",
+        "digit9",
+        "enter",
+        "escape",
+        "tab",
+        "space",
+        "backspace",
+        "delete",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "page_up",
+        "page_down",
+        "insert",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+        "volume_up",
+        "volume_down",
+        "volume_mute",
+        "print_screen",
+        "comma",
+        "period",
+        "slash",
+        "semicolon",
+        "quote",
+        "left_bracket",
+        "right_bracket",
+        "backslash",
+        "minus",
+        "equal",
+        "backtick",
+    ];
+
+    #[test]
+    fn shortcuts_default_to_empty() {
+        assert!(Settings::default().shortcuts.is_empty());
+        let path = temp_path("shortcuts-default");
+        std::fs::write(&path, "{}").unwrap();
+        assert!(Settings::load(&path).shortcuts.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shortcuts_round_trip_and_omit_empty_label() {
+        let path = temp_path("shortcuts-roundtrip");
+        let settings = Settings {
+            shortcuts: vec![
+                ShortcutBinding {
+                    id: "orca".into(),
+                    label: Some("Orca 语音".into()),
+                    key: "e".into(),
+                    mods: ShortcutMods {
+                        ctrl: true,
+                        alt: false,
+                        shift: false,
+                        meta: false,
+                    },
+                },
+                shortcut("plain", "f11"),
+            ],
+            ..Default::default()
+        };
+        settings.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"Orca 语音\""));
+        // Unlabelled entries omit the field entirely.
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let items = json["shortcuts"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[1].get("label").is_none());
+        assert_eq!(Settings::load(&path).shortcuts, settings.shortcuts);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_shortcut_keys_are_dropped() {
+        let cleaned = sanitize_shortcuts(&[
+            shortcut("a", "esc"),
+            shortcut("b", "0"),
+            shortcut("c", "pageup"),
+            shortcut("d", "pagedown"),
+            shortcut("e", "nope"),
+            shortcut("f", "e"),
+        ]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].key, "e");
+    }
+
+    #[test]
+    fn every_legal_serde_key_passes_validation() {
+        assert_eq!(ALL_VALID_KEYS.len(), 78);
+        for key in ALL_VALID_KEYS {
+            assert!(
+                serde_json::from_value::<palmpad_core::Key>(Value::String((*key).to_owned()))
+                    .is_ok(),
+                "{key} should decode as palmpad_core::Key"
+            );
+            let cleaned = sanitize_shortcuts(&[shortcut("id", key)]);
+            assert_eq!(cleaned.len(), 1, "{key} should survive sanitize");
+            assert_eq!(cleaned[0].key, *key);
+        }
+        for old in ["esc", "0", "9", "pageup", "pagedown", "Escape", ""] {
+            assert!(
+                serde_json::from_value::<palmpad_core::Key>(Value::String(old.into())).is_err()
+            );
+            assert!(sanitize_shortcuts(&[shortcut("id", old)]).is_empty());
+        }
+    }
+
+    #[test]
+    fn shortcut_ids_are_trimmed_and_regenerated_uniquely() {
+        let cleaned = sanitize_shortcuts(&[
+            shortcut("  ", "e"),
+            shortcut("dup", "r"),
+            shortcut("dup", "t"),
+            shortcut("shortcut-1", "a"),
+        ]);
+        let ids: Vec<&str> = cleaned.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["shortcut-2", "dup", "shortcut-3", "shortcut-1"]);
+        let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 4);
+    }
+
+    #[test]
+    fn shortcut_labels_are_cleaned_trimmed_and_truncated() {
+        let cleaned = sanitize_shortcuts(&[
+            ShortcutBinding {
+                label: Some("  Orca 语音  ".into()),
+                ..shortcut("a", "e")
+            },
+            ShortcutBinding {
+                label: Some("\u{0}a\u{7f}b".into()),
+                ..shortcut("b", "e")
+            },
+            ShortcutBinding {
+                label: Some("   ".into()),
+                ..shortcut("c", "e")
+            },
+            ShortcutBinding {
+                label: Some("12345678901234567890".into()),
+                ..shortcut("d", "e")
+            },
+            ShortcutBinding {
+                label: Some("  超长标签名字测试一二三四五六  ".into()),
+                ..shortcut("e", "e")
+            },
+        ]);
+        assert_eq!(cleaned[0].label.as_deref(), Some("Orca 语音"));
+        assert_eq!(cleaned[1].label.as_deref(), Some("ab"));
+        assert_eq!(cleaned[2].label, None);
+        assert_eq!(cleaned[3].label.as_deref(), Some("123456789012"));
+        assert_eq!(
+            cleaned[4]
+                .label
+                .as_deref()
+                .map(|label| label.chars().count()),
+            Some(SHORTCUT_LABEL_MAX)
+        );
+    }
+
+    #[test]
+    fn shortcuts_are_capped_at_twelve() {
+        let raw: Vec<ShortcutBinding> = (0..20)
+            .map(|index| shortcut(&format!("id-{index}"), "e"))
+            .collect();
+        let cleaned = sanitize_shortcuts(&raw);
+        assert_eq!(cleaned.len(), SHORTCUT_MAX);
+        assert_eq!(cleaned[11].id, "id-11");
+    }
+
+    #[test]
+    fn a_bad_shortcut_entry_does_not_reset_other_settings() {
+        let path = temp_path("shortcuts-tolerant");
+        std::fs::write(
+            &path,
+            r#"{"insert_mode":"type","send_mode":"manual","max_records":8,
+                "shortcuts":[42,"nope",{"id":"bad","key":"esc"},
+                {"id":"ok","label":"  Orca 语音  ","key":"e","mods":{"ctrl":true,"alt":1,"meta":true}},
+                {"id":"wrong","key":7}]}"#,
+        )
+        .unwrap();
+        let settings = Settings::load(&path);
+        assert_eq!(settings.insert_mode, InsertMode::Type);
+        assert_eq!(settings.send_mode, SendMode::Manual);
+        assert_eq!(settings.max_records, 8);
+        assert_eq!(settings.shortcuts.len(), 1);
+        let item = &settings.shortcuts[0];
+        assert_eq!(item.id, "ok");
+        assert_eq!(item.label.as_deref(), Some("Orca 语音"));
+        assert_eq!(item.key, "e");
+        assert_eq!(
+            item.mods,
+            ShortcutMods {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: true
+            }
+        );
+        std::fs::write(&path, r#"{"insert_mode":"type","shortcuts":"nope"}"#).unwrap();
+        let settings = Settings::load(&path);
+        assert_eq!(settings.insert_mode, InsertMode::Type);
+        assert!(settings.shortcuts.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shortcuts_json_matches_the_phone_contract() {
+        let labeled = ShortcutBinding {
+            id: "orca".into(),
+            label: Some("Orca 语音".into()),
+            key: "e".into(),
+            mods: ShortcutMods {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        };
+        let value = shortcuts_json(&[labeled, shortcut("f11", "f11")]);
+        let items = value["shortcuts"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "orca");
+        assert_eq!(items[0]["label"], "Orca 语音");
+        assert_eq!(items[0]["key"], "e");
+        assert_eq!(items[0]["mods"]["ctrl"], true);
+        assert_eq!(items[0]["mods"]["alt"], false);
+        assert_eq!(items[0]["mods"]["shift"], false);
+        assert_eq!(items[0]["mods"]["meta"], false);
+        assert!(items[1].get("label").is_none());
+        assert_eq!(shortcuts_json(&[])["shortcuts"], serde_json::json!([]));
     }
 }

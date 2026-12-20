@@ -152,6 +152,7 @@ function harness(options: {
   resumeRejects?: boolean;
   contextStates?: string[];
   startBlocked?: boolean;
+  isVisible?: () => boolean;
 } = {}): Harness {
   const storage = new MemoryStorage();
   const client = new FakeClient();
@@ -170,7 +171,7 @@ function harness(options: {
   };
   const controller = new AudioController({
     storage,
-    isVisible: () => true,
+    isVisible: options.isVisible ?? (() => true),
     now: () => 10_000,
     gestureTarget: gestures,
     isAudioControlEvent: (event) => Boolean((event as { audioButton?: boolean }).audioButton),
@@ -384,5 +385,121 @@ describe("AudioController", () => {
     expect(h.streams[0].stopped).toBe(true);
     expect(h.gestures.count()).toBe(0);
     expect(h.controller.state).toBe("off");
+  });
+});
+
+describe("AudioController transport self-heal", () => {
+  it("retries a transport-closed stream with backoff and resumes playback", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      enableIntent(h);
+      h.controller.attach(h.client, "ws://media");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.controller.state).toBe("playing");
+
+      h.streams[0].lose();
+      expect(h.controller.state).toBe("interrupted");
+      await vi.advanceTimersByTimeAsync(499);
+      expect(h.client.requests).toBe(1);
+      await vi.advanceTimersByTimeAsync(2);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(h.client.requests).toBe(2);
+      expect(h.streams).toHaveLength(2);
+      expect(h.controller.state).toBe("playing");
+      h.controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries after a runtime stream error without surfacing a banner", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      enableIntent(h);
+      h.controller.attach(h.client, "ws://media");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.controller.state).toBe("playing");
+
+      h.streams[0].options.onError?.("音频流已中断");
+      expect(h.controller.state).toBe("error");
+      expect(h.errors.every((entry) => entry.automatic)).toBe(true);
+      await vi.advanceTimersByTimeAsync(501);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(h.client.requests).toBe(2);
+      expect(h.streams).toHaveLength(2);
+      expect(h.controller.state).toBe("playing");
+      h.controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a pending retry when the user turns audio off or disposes", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      enableIntent(h);
+      h.controller.attach(h.client, "ws://media");
+      await vi.advanceTimersByTimeAsync(0);
+      h.streams[0].lose();
+      h.controller.toggleFromGesture();
+      await vi.advanceTimersByTimeAsync(700);
+      expect(h.client.requests).toBe(1);
+      expect(h.controller.state).toBe("off");
+      expect(loadAudioIntent(toBase64Url(h.client.serverPublicKey!), h.storage)).toBe(false);
+
+      // Re-enable and verify dispose also cancels a scheduled retry.
+      h.controller.toggleFromGesture();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.controller.state).toBe("playing");
+      h.streams.at(-1)!.lose();
+      h.controller.dispose();
+      await vi.advanceTimersByTimeAsync(700);
+      expect(h.client.requests).toBe(2);
+      expect(h.controller.state).toBe("off");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry while the page is hidden", async () => {
+    vi.useFakeTimers();
+    try {
+      let visible = true;
+      const h = harness({ isVisible: () => visible });
+      enableIntent(h);
+      h.controller.attach(h.client, "ws://media");
+      await vi.advanceTimersByTimeAsync(0);
+      h.streams[0].lose();
+      visible = false;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.client.requests).toBe(1);
+      expect(h.controller.state).toBe("interrupted");
+      h.controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry business permission failures", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      enableIntent(h);
+      h.client.next = () => Promise.reject(new RequestError("no audio scope", "permission"));
+      h.controller.attach(h.client, "ws://media");
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.client.requests).toBe(1);
+      expect(h.controller.state).toBe("off");
+      expect(loadAudioIntent(toBase64Url(h.client.serverPublicKey!), h.storage)).toBe(false);
+      h.controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

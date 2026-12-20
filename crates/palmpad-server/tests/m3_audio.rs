@@ -139,9 +139,12 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> (Ws, LaneCipher, Lan
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx, hash)
 }
@@ -242,9 +245,12 @@ async fn reconnect_ik(
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx, hash)
 }
@@ -558,9 +564,12 @@ async fn audio_requires_the_scope() {
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
 
     send_lane(

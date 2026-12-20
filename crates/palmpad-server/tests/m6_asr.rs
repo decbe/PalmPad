@@ -228,9 +228,12 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> (Ws, LaneCipher, Lan
         ControlMessage::AuthOk(ok) => ok.device_id,
         other => panic!("expected auth ok, got {other:?}"),
     };
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx, device_id)
 }

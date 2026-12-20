@@ -201,6 +201,79 @@ mod tests {
     }
 
     #[test]
+    fn ws_video_messages_round_trip() {
+        use crate::{
+            ControlMessage, RtcOptions, VideoError, VideoKeyframe, VideoStart, VideoStop,
+            VideoTicket,
+        };
+        let messages = [
+            ControlMessage::VideoStart(VideoStart {
+                request_id: Some("v-1".into()),
+                options: Some(RtcOptions {
+                    max_fps: Some(30),
+                    max_width: Some(1920),
+                    max_height: Some(1080),
+                    max_bitrate_kbps: Some(8000),
+                }),
+            }),
+            ControlMessage::VideoTicket(VideoTicket {
+                request_id: Some("v-1".into()),
+                ticket: "t-1".into(),
+                expires_ms: 1_700_000_000_000,
+                codec: "avc1.42c028".into(),
+                width: 1920,
+                height: 1080,
+                max_width: 1920,
+                max_height: 1080,
+                fps: 30,
+                bitrate_kbps: 8000,
+            }),
+            ControlMessage::VideoStop(VideoStop { request_id: None }),
+            ControlMessage::VideoKeyframe(VideoKeyframe {
+                request_id: Some("k-1".into()),
+            }),
+            ControlMessage::VideoError(VideoError {
+                request_id: None,
+                code: "capture_denied".into(),
+                message: "无屏幕捕获权限".into(),
+            }),
+        ];
+        for message in messages {
+            let bytes = encode_control(&message).expect("encode");
+            assert_eq!(decode_control(&bytes).expect("decode"), message);
+        }
+    }
+
+    #[test]
+    fn ws_mic_messages_round_trip() {
+        use crate::{ControlMessage, MicError, MicStart, MicStop, MicTicket};
+        let messages = [
+            ControlMessage::MicStart(MicStart {
+                request_id: Some("m-1".into()),
+            }),
+            ControlMessage::MicTicket(MicTicket {
+                request_id: Some("m-1".into()),
+                ticket: "t-2".into(),
+                expires_ms: 1_700_000_000_000,
+                codec: "pcm16".into(),
+                sample_rate: 48_000,
+                channels: 1,
+                frame_ms: 20,
+            }),
+            ControlMessage::MicStop(MicStop { request_id: None }),
+            ControlMessage::MicError(MicError {
+                request_id: None,
+                code: "mic_unavailable".into(),
+                message: "虚拟麦克风不可用".into(),
+            }),
+        ];
+        for message in messages {
+            let bytes = encode_control(&message).expect("encode");
+            assert_eq!(decode_control(&bytes).expect("decode"), message);
+        }
+    }
+
+    #[test]
     fn unknown_type_is_rejected() {
         // A map with a discriminator but no matching variant.
         let mut bytes = Vec::new();

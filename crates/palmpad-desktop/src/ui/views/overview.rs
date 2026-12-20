@@ -61,7 +61,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
     };
 
     let (ttl_ratio, ttl_text, expired) = match shell.ttl {
-        0 => (0., "已过期".to_string(), true),
+        0 => (0., "已过期，请刷新二维码".to_string(), true),
         seconds => (f64::from(seconds) / 120., format!("{seconds}s"), false),
     };
 
@@ -392,10 +392,7 @@ fn overview_side(
     let (input_name, control) = {
         let desktop = cx.global::<crate::app::DesktopApp>();
         let state = &desktop.shell.app_state;
-        let control = state
-            .control_owner()
-            .and_then(|id| state.devices.find_by_id(&id).map(|device| device.name))
-            .unwrap_or_else(|| "空闲".to_string());
+        let control = state.control_owner_display();
         (state.input_name().to_string(), control)
     };
 

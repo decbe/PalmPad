@@ -16,22 +16,24 @@ use crate::ui::theme::{palette, Palette};
 /// How long the "已复制 ✓" feedback stays before reverting.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
 
-/// The five navigation tabs, in sidebar order.
+/// The six navigation tabs, in sidebar order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Overview,
     Devices,
     Settings,
     Apps,
+    Shortcuts,
     Audit,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Devices,
         Tab::Settings,
         Tab::Apps,
+        Tab::Shortcuts,
         Tab::Audit,
     ];
 
@@ -41,6 +43,7 @@ impl Tab {
             Tab::Devices => "设备管理",
             Tab::Settings => "触控与显示",
             Tab::Apps => "应用快捷方式",
+            Tab::Shortcuts => "快捷键映射",
             Tab::Audit => "诊断与审计",
         }
     }
@@ -50,7 +53,8 @@ impl Tab {
             Tab::Overview => "扫码配对手机，查看运行状态",
             Tab::Devices => "权限、在线状态与控制权",
             Tab::Settings => "上屏方式、触控手感与两块 HUD",
-            Tab::Apps => "固定到手机快捷栏的应用（0/12）",
+            Tab::Apps => "固定到手机快捷栏的应用",
+            Tab::Shortcuts => "电脑下发给手机的快捷键按钮",
             Tab::Audit => "运行环境、发送历史与审计日志",
         }
     }
@@ -61,6 +65,7 @@ impl Tab {
             Tab::Devices => "⌥",
             Tab::Settings => "⚙",
             Tab::Apps => "⊞",
+            Tab::Shortcuts => "⌨",
             Tab::Audit => "☰",
         }
     }
@@ -178,6 +183,8 @@ pub struct ShellView {
     pub apps_search: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub apps_view: crate::ui::views::apps::AppsView,
     pub apps_error: Option<String>,
+    /// Shortcuts page inline add/edit form; `None` means the list is showing.
+    pub shortcut_editor: Option<crate::ui::views::shortcuts::ShortcutEditorState>,
 }
 
 /// What the apps page works on between rescans.
@@ -231,6 +238,23 @@ pub fn store_magnifier_size(
             }),
         }));
     Ok(())
+}
+
+/// Persist the PC shortcut list and push it to every live phone.
+pub fn store_shortcuts(
+    shell: &crate::runtime::Shell,
+    next: Vec<palmpad_server::ShortcutBinding>,
+) -> Result<Vec<palmpad_server::ShortcutBinding>, String> {
+    let mut settings = shell.settings();
+    settings.shortcuts = next;
+    let settings = shell.store_settings(settings)?;
+    shell
+        .app_state
+        .broadcast(palmpad_core::ControlMessage::Config(palmpad_core::Config {
+            key: "shortcuts".into(),
+            value: palmpad_server::settings::shortcuts_json(&settings.shortcuts),
+        }));
+    Ok(settings.shortcuts)
 }
 
 impl ShellView {
@@ -307,6 +331,7 @@ impl ShellView {
             apps_search: None,
             apps_view: crate::ui::views::apps::AppsView::All,
             apps_error: None,
+            shortcut_editor: None,
         }
     }
 
@@ -607,6 +632,28 @@ impl ShellView {
         cx.notify();
     }
 
+    /// Force keyboard/pointer control back to the desktop. The phone stays
+    /// connected; its input is silently ignored until it takes control back.
+    pub fn reclaim_control(&mut self, cx: &mut Context<Self>) {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        desktop.shell.app_state.reclaim_control_for_desktop();
+        self.refresh_control(cx);
+    }
+
+    /// Release the desktop's lease so a phone may take control again.
+    pub fn release_desktop_control(&mut self, cx: &mut Context<Self>) {
+        use palmpad_server::state::ControlOwner;
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        let state = &desktop.shell.app_state;
+        if state.control_state() == ControlOwner::Desktop {
+            // No device id owns it; release via a synthetic reset is exposed
+            // through the state directly.
+            state.set_control_free();
+            state.broadcast_control_config();
+        }
+        self.refresh_control(cx);
+    }
+
     /// Low-frequency counters (pointer frames, presence) for the overview.
     pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
         // The approver auto-denies after 120 s; drop the dialog to match.
@@ -661,6 +708,7 @@ impl Render for ShellView {
             Tab::Devices => crate::ui::views::devices::render(self, window, cx, &p, &layout),
             Tab::Settings => crate::ui::views::settings::render(self, window, cx, &p, &layout),
             Tab::Apps => crate::ui::views::apps::render(self, window, cx, &p, &layout),
+            Tab::Shortcuts => crate::ui::views::shortcuts::render(self, window, cx, &p, &layout),
             Tab::Audit => crate::ui::views::audit::render(self, window, cx, &p, &layout),
         };
         let revoke_overlay = crate::ui::views::devices::revoke_overlay(self, cx, &p);
@@ -782,18 +830,28 @@ impl ShellView {
                                 .child(format!("{}", self.online_count)),
                         )
                     })
-                    .when(
-                        tab == Tab::Apps && !crate::app::selected_apps(cx).is_empty(),
-                        |item| {
+                    .when(tab == Tab::Apps, |item| {
+                        let count = crate::app::selected_apps(cx).len();
+                        item.when(count > 0, |item| {
                             item.child(
                                 div()
                                     .ml_auto()
                                     .text_color(p.muted)
                                     .text_size(px(11.))
-                                    .child(format!("{}/12", crate::app::selected_apps(cx).len())),
+                                    .child(format!("{count}/12")),
                             )
-                        },
-                    ),
+                        })
+                    })
+                    .when(tab == Tab::Shortcuts, |item| {
+                        let count = crate::app::shortcut_count(cx);
+                        item.child(
+                            div()
+                                .ml_auto()
+                                .text_color(p.muted)
+                                .text_size(px(11.))
+                                .child(format!("{count}/12")),
+                        )
+                    }),
             );
         }
 
@@ -941,6 +999,20 @@ impl ShellView {
         bar.into_any_element()
     }
 
+    fn tab_subtitle(&self, cx: &gpui::App) -> String {
+        match self.tab {
+            Tab::Apps => format!(
+                "固定到手机快捷栏的应用（{}/12）",
+                crate::app::selected_apps(cx).len()
+            ),
+            Tab::Shortcuts => format!(
+                "电脑下发给手机的快捷键按钮（{}/12）",
+                crate::app::shortcut_count(cx)
+            ),
+            other => other.subtitle().to_owned(),
+        }
+    }
+
     fn render_topbar(
         &self,
         p: &Palette,
@@ -973,7 +1045,7 @@ impl ShellView {
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child(self.tab.subtitle()),
+                            .child(self.tab_subtitle(cx)),
                     ),
             )
             .child(
@@ -992,10 +1064,47 @@ impl ShellView {
                             .bg(p.fill)
                             .text_size(px(11.))
                             .text_color(p.ink_2)
-                            .child(
-                                crate::app::control_owner_label(cx)
-                                    .unwrap_or_else(|| "控制权：空闲".into()),
-                            ),
+                            .child(format!(
+                                "控制权：{}",
+                                cx.global::<crate::app::DesktopApp>()
+                                    .shell
+                                    .app_state
+                                    .control_owner_display()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("reclaim-control")
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(10.))
+                            .bg(p.accent)
+                            .text_color(p.accent_ink)
+                            .text_size(px(12.))
+                            .hover(|s| s.bg(p.accent_hover))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| shell.reclaim_control(cx)),
+                            )
+                            .child("收回控制权"),
+                    )
+                    .child(
+                        div()
+                            .id("release-control")
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(10.))
+                            .bg(p.fill)
+                            .text_color(p.ink_2)
+                            .text_size(px(12.))
+                            .hover(|s| s.bg(p.surface_3))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| shell.release_desktop_control(cx)),
+                            )
+                            .child("释放桌面控制"),
                     )
                     .child(
                         div()

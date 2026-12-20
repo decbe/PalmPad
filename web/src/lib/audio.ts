@@ -35,6 +35,8 @@ export interface AudioStreamOptions {
    * must not close it. Defaults to true for standalone users.
    */
   ownsContext?: boolean;
+  /** Visibility probe used to pause the stall watchdog while hidden. */
+  isVisible?: () => boolean;
 }
 
 /** The browser refused to start/resume playback without a user gesture. */
@@ -59,6 +61,9 @@ const MAX_QUEUED_FRAMES = 12;
 const PREBUFFER_FRAMES = 3;
 /** Fade in over this many seconds after an underrun or at start. */
 const FADE_IN_SECONDS = 0.02;
+/** A live 20 ms lane should deliver frames continuously; this long silent is dead. */
+const STREAM_STALL_MS = 4_000;
+const WATCHDOG_INTERVAL_MS = 1_000;
 
 export class AudioStream {
   private ws: SocketLike | null = null;
@@ -86,6 +91,7 @@ export class AudioStream {
   private released = false;
   private ownsContext: boolean;
   private lastFrameAtValue = 0;
+  private hiddenAt = 0;
 
   constructor(options: AudioStreamOptions) {
     this.options = options;
@@ -162,7 +168,46 @@ export class AudioStream {
     }
     this.options.onState?.("playing");
     // Report the frame counter once a second; per-frame UI updates are noise.
-    this.ticker = setInterval(() => this.options.onLevel?.(this.level), 1_000);
+    this.ticker = setInterval(() => {
+      this.watchStall();
+      this.options.onLevel?.(this.level);
+    }, WATCHDOG_INTERVAL_MS);
+  }
+
+  private isVisible(): boolean {
+    if (this.options.isVisible) return this.options.isVisible();
+    return typeof document === "undefined" || document.visibilityState === "visible";
+  }
+
+  /**
+   * Detect a half-open media socket on a live stream. Hidden time is excluded
+   * from the stall budget so a backgrounded tab is not killed; once visible
+   * again, a stream that stopped before/while hidden gets its normal 4 s.
+   */
+  private watchStall(): void {
+    if (this.closed) return;
+    const now = performance.now();
+    if (!this.isVisible()) {
+      if (this.hiddenAt === 0) this.hiddenAt = now;
+      return;
+    }
+    if (this.hiddenAt > 0) {
+      const hiddenFor = now - this.hiddenAt;
+      this.hiddenAt = 0;
+      if (hiddenFor > 0 && this.lastFrameAtValue > 0) {
+        this.lastFrameAtValue += hiddenFor;
+        if (this.firstFrameAt > 0) this.firstFrameAt += hiddenFor;
+      }
+    }
+    if (!this.startedPlaying && this.firstFrameAt === 0) return;
+    if (this.lastFrameAtValue <= 0) return;
+    if (now - this.lastFrameAtValue < STREAM_STALL_MS) return;
+    const message = "音频流已中断：长时间未收到音频帧";
+    this.options.onError?.(message);
+    if (this.closed) return;
+    this.closed = true;
+    this.release();
+    this.options.onState?.("closed");
   }
 
   setPaused(paused: boolean): void {

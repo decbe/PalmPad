@@ -16,7 +16,9 @@ use palmpad_input::{
     AppControl, AppEntry, AppError, FocusFingerprint, InputBackend, InputError, TextMode,
 };
 use palmpad_server::pairing::{AutoApprover, PairingApprover};
-use palmpad_server::{app, AppState, MemoryDeviceStore, RecordingTextSink};
+use palmpad_server::{
+    app, AppState, MemoryDeviceStore, RecordingTextSink, ShortcutBinding, ShortcutMods,
+};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -217,6 +219,10 @@ async fn open_session(ws: &mut Ws, _tx: &mut LaneCipher, rx: &mut LaneCipher) ->
     match recv_lane(ws, rx).await {
         ControlMessage::Config(config) => assert_eq!(config.key, "auto_send"),
         other => panic!("expected config, got {other:?}"),
+    }
+    match recv_lane(ws, rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
     }
     device_id
 }
@@ -472,28 +478,25 @@ async fn wheel_carries_both_axes() {
 }
 
 #[tokio::test]
-async fn control_lease_is_exclusive_and_takeover_is_audited() {
+async fn multiple_devices_control_concurrently_and_takeover_is_audited() {
     let server = start().await;
     let keys_a = StaticKeypair::generate().unwrap();
     let keys_b = StaticKeypair::generate().unwrap();
 
-    let (mut ws_a, mut tx_a, mut rx_a, _) = pair(&server, &keys_a).await;
+    let (mut ws_a, mut tx_a, _rx_a, _) = pair(&server, &keys_a).await;
     // The first token is burned; rotate to pair a second device.
     let (mut ws_b, mut tx_b, mut rx_b, _) = pair(&server, &keys_b).await;
 
-    // First device acquires the lease implicitly with its first key.
+    // Both paired devices can inject input without a takeover.
     send_lane(&mut ws_a, &mut tx_a, &key("a")).await;
     wait_keys(&server, &["a"]).await;
-
-    // The second device is refused while A owns control.
     send_lane(&mut ws_b, &mut tx_b, &key("b")).await;
-    match recv_lane(&mut ws_b, &mut rx_b).await {
-        ControlMessage::Error(error) => assert_eq!(error.code, "lease"),
-        other => panic!("expected lease error, got {other:?}"),
-    }
-    assert_eq!(server.input.keys.lock().unwrap().clone(), vec!["a"]);
+    wait_keys(&server, &["a", "b"]).await;
+    send_lane(&mut ws_a, &mut tx_a, &key("c")).await;
+    wait_keys(&server, &["a", "b", "c"]).await;
 
-    // Explicit takeover, then B's key works and A is refused.
+    // Explicit takeover is still acknowledged and audited, but does not
+    // exclude the other device afterwards.
     send_lane(
         &mut ws_b,
         &mut tx_b,
@@ -511,15 +514,10 @@ async fn control_lease_is_exclusive_and_takeover_is_audited() {
         other => panic!("expected takeover ack, got {other:?}"),
     }
     send_lane(&mut ws_b, &mut tx_b, &key("b")).await;
-    wait_keys(&server, &["a", "b"]).await;
-    send_lane(&mut ws_a, &mut tx_a, &key("c")).await;
-    match recv_lane(&mut ws_a, &mut rx_a).await {
-        ControlMessage::Error(error) => assert_eq!(error.code, "lease"),
-        other => panic!("expected lease error, got {other:?}"),
-    }
-    assert_eq!(server.input.keys.lock().unwrap().clone(), vec!["a", "b"]);
+    wait_keys(&server, &["a", "b", "c", "b"]).await;
 
-    // Dropping B's socket releases the lease through the session guard.
+    // Dropping the latest sender's socket releases the owner label through
+    // the session guard; the remaining device keeps controlling.
     drop(ws_b);
     let mut released = false;
     for _ in 0..100 {
@@ -531,10 +529,10 @@ async fn control_lease_is_exclusive_and_takeover_is_audited() {
     }
     assert!(
         released,
-        "lease must be released when the owner disconnects"
+        "owner label must be released when the latest sender disconnects"
     );
-    send_lane(&mut ws_a, &mut tx_a, &key("c")).await;
-    wait_keys(&server, &["a", "b", "c"]).await;
+    send_lane(&mut ws_a, &mut tx_a, &key("a")).await;
+    wait_keys(&server, &["a", "b", "c", "b", "a"]).await;
 
     let log = std::fs::read_to_string(&server.audit).unwrap();
     let events: Vec<serde_json::Value> = log
@@ -547,7 +545,7 @@ async fn control_lease_is_exclusive_and_takeover_is_audited() {
         .collect();
     assert!(names.contains(&"pair"));
     assert!(names.contains(&"control_taken"));
-    assert!(names.contains(&"denied"));
+    assert!(!names.contains(&"denied"));
     assert!(names.contains(&"session_error") || names.contains(&"pair"));
     assert_eq!(
         events
@@ -556,6 +554,51 @@ async fn control_lease_is_exclusive_and_takeover_is_audited() {
             .count(),
         2
     );
+
+    let _ = std::fs::remove_dir_all(&server.downloads);
+    let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());
+}
+
+/// A phone that pairs while the desktop holds the control lease must learn that
+/// on connect: otherwise its input is silently dropped with no hint on screen.
+#[tokio::test]
+async fn a_new_session_while_desktop_controls_receives_owner_desktop_first() {
+    let server = start().await;
+    let keys = StaticKeypair::generate().unwrap();
+
+    // Reclaim control before the phone pairs, as the desktop UI does.
+    server.state.reclaim_control_for_desktop();
+    assert_eq!(
+        server.state.control_config_json()["owner"],
+        serde_json::json!("desktop")
+    );
+
+    // Pair manually so we inspect the very first control config the session
+    // receives (the shared `pair` helper already consumes it).
+    let pairing = server.state.rotate_pairing_token();
+    let (mut ws, _) = connect_async(format!("{}?token={}", server.url, pairing.token))
+        .await
+        .unwrap();
+    hello(&mut ws, None).await;
+    let (mut tx, mut rx) = xx_pair(&mut ws, &keys).await;
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::AuthOk(_) => {}
+        other => panic!("expected auth ok, got {other:?}"),
+    }
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "auto_send"),
+        other => panic!("expected config, got {other:?}"),
+    }
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => {
+            assert_eq!(config.key, "control");
+            assert_eq!(config.value["owner"], serde_json::json!("desktop"));
+            assert_eq!(config.value["label"], serde_json::json!("桌面端"));
+        }
+        other => panic!("expected initial control config, got {other:?}"),
+    }
+    // 让 tx 被使用，避免未使用告警
+    let _ = &mut tx;
 
     let _ = std::fs::remove_dir_all(&server.downloads);
     let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());
@@ -1204,6 +1247,80 @@ async fn commit_inserts_the_typed_text_and_uploaded_absolute_paths() {
     .await;
     assert_eq!(denied.status, TextStatus::Failed, "{denied:?}");
     assert!(denied.detail.unwrap().contains("文件权限"));
+
+    let _ = std::fs::remove_dir_all(&server.downloads);
+    let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());
+}
+
+#[tokio::test]
+async fn shortcut_config_returns_the_pc_list_without_extra_scopes() {
+    let server = start().await;
+    let keys = StaticKeypair::generate().unwrap();
+    let (mut ws, mut tx, mut rx, device_id) = pair(&server, &keys).await;
+
+    // Reading the shortcut list carries only labels/keys and needs no scope.
+    server.state.set_scopes(&device_id, &[]).unwrap();
+    let ask = |key: &str| {
+        ControlMessage::Config(Config {
+            key: key.into(),
+            value: serde_json::json!("on"),
+        })
+    };
+    send_lane(&mut ws, &mut tx, &ask("shortcuts")).await;
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => {
+            assert_eq!(config.key, "shortcuts");
+            assert_eq!(config.value, serde_json::json!({ "shortcuts": [] }));
+        }
+        other => panic!("expected shortcuts config, got {other:?}"),
+    }
+
+    let mut settings = server.state.settings();
+    settings.shortcuts = vec![ShortcutBinding {
+        id: "orca".into(),
+        label: Some("Orca 语音".into()),
+        key: "e".into(),
+        mods: ShortcutMods {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+        },
+    }];
+    server.state.configure_settings(settings);
+    send_lane(&mut ws, &mut tx, &ask("shortcuts")).await;
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => {
+            assert_eq!(config.key, "shortcuts");
+            let item = &config.value["shortcuts"][0];
+            assert_eq!(item["id"], "orca");
+            assert_eq!(item["label"], "Orca 语音");
+            assert_eq!(item["key"], "e");
+            assert_eq!(
+                item["mods"],
+                serde_json::json!({
+                    "ctrl": true,
+                    "alt": false,
+                    "shift": false,
+                    "meta": false,
+                })
+            );
+        }
+        other => panic!("expected shortcuts config, got {other:?}"),
+    }
+
+    // Clearing the PC list still sends the explicit empty array.
+    let mut settings = server.state.settings();
+    settings.shortcuts.clear();
+    server.state.configure_settings(settings);
+    send_lane(&mut ws, &mut tx, &ask("shortcuts")).await;
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => {
+            assert_eq!(config.key, "shortcuts");
+            assert_eq!(config.value, serde_json::json!({ "shortcuts": [] }));
+        }
+        other => panic!("expected shortcuts config, got {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&server.downloads);
     let _ = std::fs::remove_dir_all(server.audit.parent().unwrap());

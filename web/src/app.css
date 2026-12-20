@@ -1046,8 +1046,12 @@ button {
 }
 .composer-panel.keyboard .drawer-body {
   flex: 1 1 auto;
-  justify-content: center;
+  justify-content: flex-start;
 }
+/* Auto margins center the rows when they fit and collapse to zero when the
+   custom row makes the drawer scroll, so the first row never clips away. */
+.composer-panel.keyboard .drawer-body > .kb-row:first-child { margin-top: auto; }
+.composer-panel.keyboard .drawer-body > .kb-row:last-child { margin-bottom: auto; }
 .composer-panel.keyboard .kb-key { height: 40px; }
 @keyframes keyboard-rise {
   from { opacity: 0; }
@@ -1228,6 +1232,282 @@ button {
   font-weight: 500;
 }
 .kb-key.combo b { font-size: 12px; font-weight: 600; }
+
+/* 自定义快捷键按钮栏：横向滚动，编辑入口吸在右侧 */
+.kb-row.custom {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.kb-row.custom::-webkit-scrollbar { display: none; }
+.kb-row.custom .kb-key {
+  flex: 0 0 auto;
+  max-width: 150px;
+  min-width: 76px;
+  padding: 0 10px;
+}
+.kb-row.custom .custom-key b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+.kb-row.custom .custom-key span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.kb-row.custom .custom-edit {
+  position: sticky;
+  right: 0;
+  margin-left: auto;
+  min-width: 64px;
+  background: var(--surface-3);
+  box-shadow: -8px 0 10px -6px var(--surface);
+}
+.kb-row.custom .custom-edit span { font-size: 12px; color: var(--muted); line-height: 1; }
+.kb-row.custom .custom-edit b { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.kb-row.custom.empty .custom-edit {
+  flex: 1 1 auto;
+  flex-direction: row;
+  gap: 4px;
+  max-width: none;
+  background: var(--fill);
+  box-shadow: none;
+}
+
+/* 自定义快捷键区：电脑只读列表 + 本机可编辑列表 */
+.kb-custom-area {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+.kb-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.kb-custom-head small {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.kb-row.custom .custom-edit:disabled { opacity: 0.5; }
+
+/* ---------- 自定义快捷键编辑页 ---------- */
+
+.shortcuts-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  animation: sheet-rise 0.2s var(--ease);
+}
+.shortcuts-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: calc(env(safe-area-inset-top, 0px) + 8px) 16px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.shortcuts-head-text { flex: 1 1 auto; min-width: 0; }
+.shortcuts-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.shortcuts-sub {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.shortcut-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 18px;
+}
+.shortcuts-empty {
+  margin: auto 12px;
+  padding: 32px 8px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.shortcut-row { display: flex; align-items: stretch; gap: 8px; }
+.shortcut-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--ink);
+  text-align: left;
+}
+.shortcut-open:active { background: var(--surface-3); }
+.shortcut-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+.shortcut-combo {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.shortcut-delete {
+  flex: 0 0 auto;
+  width: 44px;
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+.shortcut-delete:active { background: var(--surface-3); color: var(--danger); }
+.shortcut-add {
+  margin-top: 4px;
+  height: 46px;
+  border-radius: 14px;
+  border: 1px dashed var(--line-2);
+  background: none;
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.shortcut-add:active { background: var(--fill); }
+.shortcut-add:disabled { opacity: 0.45; }
+.shortcuts-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.shortcuts-foot .ghost-btn,
+.shortcuts-foot .primary {
+  min-width: 84px;
+  height: 42px;
+  padding: 0 18px;
+}
+.shortcuts-foot .danger { color: var(--danger); margin-right: auto; }
+.shortcut-form {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.shortcut-form-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px 16px 20px;
+}
+.shortcut-preview {
+  padding: 16px 12px;
+  border-radius: 16px;
+  background: var(--fill);
+  text-align: center;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+}
+.shortcut-preview.empty { color: var(--muted); font-size: 13px; font-weight: 500; }
+.shortcut-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.shortcut-field > span,
+.shortcut-field > legend {
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.shortcut-input,
+.shortcut-select {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--ink);
+  font-size: 14px;
+}
+.shortcut-input:focus,
+.shortcut-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.mod-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.mod-toggle {
+  height: 44px;
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  transition: transform 0.1s, background-color 0.12s, color 0.12s;
+}
+.mod-toggle:active { transform: scale(0.97); }
+.mod-toggle.on {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
 
 /* ---------- 配对 / 连接页 ---------- */
 
@@ -2019,6 +2299,8 @@ button {
 }
 .video-frame {
   position: relative;
+  isolation: isolate;
+  contain: paint;
   width: min(100%, 720px);
   margin: 0 auto;
   max-height: 55vh;
@@ -2030,8 +2312,10 @@ button {
   position: absolute;
   inset: 0;
   background: #000;
+  transform: translateZ(0);
 }
-.video-stage video {
+.video-stage video,
+.video-stage canvas {
   width: 100%;
   height: 100%;
   display: block;
@@ -2083,17 +2367,15 @@ button {
   cursor: nwse-resize;
   -webkit-tap-highlight-color: transparent;
 }
-.video-loupe-grip span {
-  width: 16px;
-  height: 16px;
-  border-right: 2px solid rgba(255, 255, 255, 0.85);
-  border-bottom: 2px solid rgba(255, 255, 255, 0.85);
-  border-radius: 0 0 4px 0;
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
+.video-loupe-grip svg {
+  display: block;
+  color: rgba(255, 255, 255, 0.9);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+  pointer-events: none;
 }
-.video-loupe-grip.resizing span,
-.video-loupe-grip:active span {
-  border-color: #fff;
+.video-loupe-grip.resizing svg,
+.video-loupe-grip:active svg {
+  color: #fff;
 }
 .video-status {
   position: absolute;

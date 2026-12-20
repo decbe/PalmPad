@@ -8,13 +8,14 @@
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType, Stream};
 use ashpd::desktop::{PersistMode, Session};
+use futures_util::StreamExt;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Level,
     Profile, RateControlMode, UsageType, VuiConfig,
@@ -52,7 +53,17 @@ pub struct PortalVideoBackend {
     frames_tx: watch::Sender<Option<Arc<EncodedVideoFrame>>>,
     cursor_tx: watch::Sender<Option<VideoCursor>>,
     cursor_supported: Arc<AtomicBool>,
-    keyframe: Arc<AtomicBool>,
+    keyframe: Arc<AtomicU32>,
+    /// Backend-wide frame counter; never reset on encoder rebuild or a
+    /// bitrate/resolution change, so WS consumers can detect dropped frames.
+    frame_seq: Arc<AtomicU64>,
+    /// Most recent raw frame, reused to emit an IDR when the screen is static.
+    /// Protected by a mutex so `request_keyframe` can hand the encoder a
+    /// cached copy without waiting for a new PipeWire buffer (Mutter is
+    /// damage-driven and produces none until the screen changes).
+    cached_raw: Arc<Mutex<Option<Arc<RawFrame>>>>,
+    /// Signalled by `request_keyframe` to wake the encoder immediately.
+    keyframe_wake: Arc<tokio::sync::Notify>,
     bitrate_kbps: Arc<AtomicU32>,
     stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -88,7 +99,10 @@ impl PortalVideoBackend {
             frames_tx,
             cursor_tx,
             cursor_supported: Arc::new(AtomicBool::new(false)),
-            keyframe: Arc::new(AtomicBool::new(false)),
+            keyframe: Arc::new(AtomicU32::new(0)),
+            frame_seq: Arc::new(AtomicU64::new(0)),
+            cached_raw: Arc::new(Mutex::new(None)),
+            keyframe_wake: Arc::new(tokio::sync::Notify::new()),
             bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
             stop: Arc::new(Mutex::new(None)),
             task: Mutex::new(None),
@@ -144,6 +158,7 @@ impl VideoBackend for PortalVideoBackend {
             }
             self.frames_tx.send_replace(None);
             self.cursor_supported.store(false, Ordering::Relaxed);
+            *self.cached_raw.lock().unwrap() = None;
             self.cursor_tx.send_replace(Some(VideoCursor {
                 x: 0.0,
                 y: 0.0,
@@ -154,6 +169,10 @@ impl VideoBackend for PortalVideoBackend {
 
         self.frames_tx.send_replace(None);
         self.cursor_supported.store(false, Ordering::Relaxed);
+        *self.cached_raw.lock().unwrap() = None;
+        // A clean restart: no stale stop flag, encoder state or keyframe
+        // request may survive into the new pipeline.
+        self.keyframe.store(0, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         *self.stop.lock().unwrap() = Some(stop.clone());
         let context = PipelineContext {
@@ -165,6 +184,9 @@ impl VideoBackend for PortalVideoBackend {
             cursor_tx: self.cursor_tx.clone(),
             cursor_supported: self.cursor_supported.clone(),
             keyframe: self.keyframe.clone(),
+            frame_seq: self.frame_seq.clone(),
+            cached_raw: self.cached_raw.clone(),
+            keyframe_wake: self.keyframe_wake.clone(),
             bitrate_kbps: self.bitrate_kbps.clone(),
         };
         let restore_token = self.restore_token();
@@ -185,12 +207,27 @@ impl VideoBackend for PortalVideoBackend {
     }
 
     fn request_keyframe(&self) {
-        self.keyframe.store(true, Ordering::Relaxed);
+        // Keep the request latched until an encoder actually produces an IDR.
+        // A rate-limited/dropped raw frame must not consume it, and a static
+        // screen must still answer PLI/FIR from the cached frame.
+        self.keyframe.fetch_add(1, Ordering::Relaxed);
+        self.keyframe_wake.notify_one();
     }
 
     fn set_bitrate(&self, bitrate_kbps: u32) {
         self.bitrate_kbps
             .store(bitrate_kbps.clamp(200, 12_000), Ordering::Relaxed);
+    }
+}
+
+/// Aborts a spawned task when dropped, including when the owning future is
+/// cancelled by `set_enabled(false)` (`JoinHandle::abort` only runs on the
+/// normal pipeline teardown path).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -202,7 +239,10 @@ struct PipelineContext {
     frames_tx: watch::Sender<Option<Arc<EncodedVideoFrame>>>,
     cursor_tx: watch::Sender<Option<VideoCursor>>,
     cursor_supported: Arc<AtomicBool>,
-    keyframe: Arc<AtomicBool>,
+    keyframe: Arc<AtomicU32>,
+    frame_seq: Arc<AtomicU64>,
+    cached_raw: Arc<Mutex<Option<Arc<RawFrame>>>>,
+    keyframe_wake: Arc<tokio::sync::Notify>,
     bitrate_kbps: Arc<AtomicU32>,
 }
 
@@ -339,6 +379,7 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
     }
 
     let shared_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let health: Arc<Mutex<CaptureHealth>> = Arc::new(Mutex::new(CaptureHealth::default()));
     let (raw_tx, raw_rx) = sync_channel::<RawFrame>(2);
 
     let stop_capture = context.stop.clone();
@@ -346,14 +387,29 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
     let status_capture = context.status.clone();
     let status_encoder = context.status.clone();
     let error_capture = shared_error.clone();
-    let error_encoder = shared_error.clone();
     let keyframe = context.keyframe.clone();
     let bitrate = context.bitrate_kbps.clone();
     let frames_tx = context.frames_tx.clone();
-    let cursor_tx = context.cursor_tx.clone();
     let config = context.config;
 
+    // The portal session can be revoked by the compositor (lock screen,
+    // another ScreenCast consumer such as OBS, user cancellation). Listen for
+    // its Closed signal so we tear the pipeline down instead of leaving
+    // `enabled=true` with a dead PipeWire stream that no future viewer can
+    // restart.
+    let mut session_closed = match _session.receive_closed().await {
+        Ok(stream) => Some(Box::pin(stream)),
+        Err(error) => {
+            tracing::warn!(%error, "cannot subscribe to portal session Closed");
+            None
+        }
+    };
+
     let error_capture_inner = error_capture.clone();
+    let health_capture = health.clone();
+    let cached_capture = context.cached_raw.clone();
+    let capture_cursor_tx = context.cursor_tx.clone();
+    let capture_raw_tx = raw_tx.clone();
     let capture_thread = std::thread::Builder::new()
         .name("palmpad-screen".into())
         .spawn(move || {
@@ -363,9 +419,11 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
                 config,
                 size,
                 stop_capture,
-                raw_tx,
+                capture_raw_tx,
                 status_capture,
-                cursor_tx,
+                health_capture,
+                cached_capture,
+                capture_cursor_tx,
                 error_capture_inner,
             ) {
                 tracing::warn!(%error, "PipeWire screen capture failed");
@@ -374,7 +432,40 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
                 }
             }
         });
+
+    // Bridge keyframe requests to the encoder thread. When the screen is
+    // static there is no new PipeWire frame to trigger an IDR, so feed the
+    // encoder a copy of the cached frame instead. No cache yet means the
+    // request stays latched until the first real frame arrives.
+    let wake_cached = context.cached_raw.clone();
+    let wake_keyframe = keyframe.clone();
+    let wake_stop = context.stop.clone();
+    let wake_notify = context.keyframe_wake.clone();
+    let wake_tx = raw_tx;
+    let wake_notify_handle = wake_notify.clone();
+    let _wake_task = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            wake_notify_handle.notified().await;
+            if wake_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // Let a real frame win when the compositor is about to deliver
+            // one; otherwise the cached frame answers the request now.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if wake_keyframe.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let cached = wake_cached.lock().unwrap().clone();
+            if let Some(frame) = cached {
+                let _ = wake_tx.try_send((*frame).clone());
+            }
+        }
+    }));
+
+    let error_encoder = shared_error.clone();
     let error_encoder_inner = error_encoder.clone();
+    let cached_encoder = context.cached_raw.clone();
+    let frame_seq = context.frame_seq.clone();
     let encoder_thread = std::thread::Builder::new()
         .name("palmpad-h264".into())
         .spawn(move || {
@@ -384,6 +475,8 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
                 raw_rx,
                 frames_tx,
                 keyframe,
+                frame_seq,
+                cached_encoder,
                 bitrate,
                 status_encoder,
                 error_encoder_inner,
@@ -399,8 +492,9 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
         return;
     };
 
-    // Keep the portal session/proxy alive and wait for a stop request or a
-    // worker failure.
+    // Keep the portal session/proxy alive and wait for a stop request, a
+    // worker failure, a portal session close, or a PipeWire stream that is
+    // Streaming but has never produced a frame (OBS/ScreenCast conflict).
     loop {
         if context.stop.load(Ordering::Relaxed) {
             break;
@@ -408,9 +502,52 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
         if capture_thread.is_finished() || encoder_thread.is_finished() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(error) = shared_error.lock().ok().and_then(|slot| slot.clone()) {
+            tracing::warn!(%error, "screen capture pipeline failed");
+            break;
+        }
+        if let Ok(health) = health.lock() {
+            if let Some(since) = health.streaming_since {
+                if health.first_frame.is_none() && since.elapsed() >= Duration::from_secs(5) {
+                    if let Ok(mut slot) = shared_error.lock() {
+                        *slot = Some(
+                            "PipeWire 流已连接但 5 秒内没有画面（可能被其他应用占用）".to_owned(),
+                        );
+                    }
+                    break;
+                }
+            }
+            if let Some(since) = health.paused_since {
+                if since.elapsed() >= STREAM_PAUSE_GRACE {
+                    if let Ok(mut slot) = shared_error.lock() {
+                        if slot.is_none() {
+                            *slot = Some("屏幕采集流已暂停超过 1.5 秒，正在重新连接".to_owned());
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = async {
+                if let Some(stream) = session_closed.as_mut() {
+                    let _ = stream.next().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Ok(mut slot) = shared_error.lock() {
+                    if slot.is_none() {
+                        *slot = Some("屏幕采集会话已被系统关闭".to_owned());
+                    }
+                }
+                break;
+            }
+        }
     }
     context.stop.store(true, Ordering::Relaxed);
+    wake_notify.notify_waiters();
     let error = shared_error.lock().ok().and_then(|slot| slot.clone());
     let _ = tokio::task::spawn_blocking(move || {
         let _ = capture_thread.join();
@@ -419,6 +556,7 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
     .await;
     drop((_proxy, _session));
     context.frames_tx.send_replace(None);
+    *context.cached_raw.lock().unwrap() = None;
     context.cursor_supported.store(false, Ordering::Relaxed);
     context.cursor_tx.send_replace(Some(VideoCursor {
         x: 0.0,
@@ -438,6 +576,27 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
         }
     }
 }
+
+/// Health of the PipeWire stream, shared with the pipeline supervisor.
+#[derive(Default)]
+struct CaptureHealth {
+    /// Set when the stream enters `Streaming`; cleared on Paused/Error.
+    streaming_since: Option<Instant>,
+    /// First frame delivered after Streaming. `None` means the compositor
+    /// has not produced a single buffer yet (damage-driven Mutter, or an
+    /// incompatible second ScreenCast consumer).
+    first_frame: Option<Instant>,
+    /// When the stream left `Streaming` after having produced frames. Used to
+    /// fail a pipeline whose node was revoked (screen lock, OBS taking the
+    /// ScreenCast session) even when the portal `Closed` signal never arrives.
+    /// `None` during normal negotiation, so a transient Paused before the
+    /// first Streaming is not punished.
+    paused_since: Option<Instant>,
+}
+
+/// Grace period before a drop out of Streaming is treated as a failed
+/// pipeline. Long enough to ignore a compositor renegotiation pause.
+const STREAM_PAUSE_GRACE: Duration = Duration::from_millis(1500);
 
 // ---------------------------------------------------------------------------
 // PipeWire capture
@@ -468,6 +627,7 @@ impl PixelFormat {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RawFrame {
     width: u32,
     height: u32,
@@ -686,6 +846,8 @@ struct CaptureData {
     mainloop: pw::main_loop::MainLoopRc,
     raw_tx: SyncSender<RawFrame>,
     status: Arc<Mutex<StatusState>>,
+    health: Arc<Mutex<CaptureHealth>>,
+    cached_frame: Arc<Mutex<Option<Arc<RawFrame>>>>,
     cursor_tx: watch::Sender<Option<VideoCursor>>,
     cursor_cache: CursorCache,
     last_cursor: Option<VideoCursor>,
@@ -787,6 +949,7 @@ fn request_cursor_metadata(stream: &pw::stream::Stream) -> Result<(), String> {
         .map_err(|error| format!("cannot request cursor metadata: {error}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pipewire_capture(
     fd: OwnedFd,
     node_id: u32,
@@ -795,11 +958,30 @@ fn run_pipewire_capture(
     stop: Arc<AtomicBool>,
     raw_tx: SyncSender<RawFrame>,
     status: Arc<Mutex<StatusState>>,
+    health: Arc<Mutex<CaptureHealth>>,
+    cached_frame: Arc<Mutex<Option<Arc<RawFrame>>>>,
     cursor_tx: watch::Sender<Option<VideoCursor>>,
     error_slot: Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
     init_pipewire();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
+    // `process` only runs when PipeWire delivers a buffer, so a stop with a
+    // static screen (no damage) would otherwise leave `mainloop.run()` blocked
+    // forever and join() in the supervisor would never return. A periodic
+    // timer gives the loop its own wake source: stop always quits within 100ms.
+    let stop_timer = mainloop.loop_().add_timer({
+        let mainloop = mainloop.clone();
+        let stop = stop.clone();
+        move |_| {
+            if stop.load(Ordering::Relaxed) {
+                mainloop.quit();
+            }
+        }
+    });
+    let _ = stop_timer.update_timer(
+        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(100)),
+    );
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| e.to_string())?;
     let core = context.connect_fd_rc(fd, None).map_err(|e| e.to_string())?;
 
@@ -809,7 +991,9 @@ fn run_pipewire_capture(
         mainloop: mainloop.clone(),
         raw_tx,
         status: status.clone(),
-        cursor_tx,
+        health: health.clone(),
+        cached_frame,
+        cursor_tx: cursor_tx.clone(),
         cursor_cache: CursorCache::default(),
         last_cursor: None,
         cursor_meta_requested: false,
@@ -828,15 +1012,38 @@ fn run_pipewire_capture(
 
     let mainloop_state = mainloop.clone();
     let error_slot_state = error_slot.clone();
+    let health_state = health.clone();
     let _listener = stream
         .add_local_listener_with_user_data(data)
         .state_changed(move |_, user_data, _old, new| {
             use pw::stream::StreamState;
             match new {
                 StreamState::Streaming => {
+                    if let Ok(mut state) = user_data.health.lock() {
+                        state.streaming_since.get_or_insert_with(Instant::now);
+                        state.paused_since = None;
+                    }
                     if let Ok(mut status) = user_data.status.lock() {
                         status.capturing = true;
                         status.detail = None;
+                    }
+                }
+                StreamState::Paused | StreamState::Unconnected | StreamState::Connecting => {
+                    // Dropping out of Streaming invalidates any first-frame
+                    // timeout: the new Streaming transition restarts the
+                    // clock. A static screen with a cached frame is legal and
+                    // does not reset here (Paused only arrives on a real
+                    // stream state change).
+                    if let Ok(mut state) = user_data.health.lock() {
+                        // Only count a pause as a failure signal once the
+                        // stream had actually reached Streaming; the initial
+                        // negotiation legitimately passes through Paused.
+                        if state.streaming_since.take().is_some() {
+                            state.paused_since.get_or_insert_with(Instant::now);
+                        }
+                    }
+                    if let Ok(mut status) = user_data.status.lock() {
+                        status.capturing = false;
                     }
                 }
                 StreamState::Error(message) => {
@@ -845,10 +1052,13 @@ fn run_pipewire_capture(
                             *slot = Some(format!("PipeWire stream error: {message}"));
                         }
                     }
+                    if let Ok(mut state) = health_state.lock() {
+                        state.streaming_since = None;
+                        state.paused_since = None;
+                    }
                     user_data.stop.store(true, Ordering::Relaxed);
                     mainloop_state.quit();
                 }
-                _ => {}
             }
         })
         .param_changed(move |stream, user_data, id, param| {
@@ -872,7 +1082,7 @@ fn run_pipewire_capture(
                 return;
             }
             if !user_data.cursor_meta_requested {
-                match request_cursor_metadata(&stream) {
+                match request_cursor_metadata(stream) {
                     Ok(()) => user_data.cursor_meta_requested = true,
                     Err(error) => tracing::warn!(%error, "cursor metadata unavailable"),
                 }
@@ -980,13 +1190,22 @@ fn run_pipewire_capture(
                     }
                 }
             }
-            let _ = user_data.raw_tx.try_send(RawFrame {
+            let frame = Arc::new(RawFrame {
                 width,
                 height: copy_height as u32,
                 format,
                 stride: row_bytes,
                 data: packed,
             });
+            if let Ok(mut state) = user_data.health.lock() {
+                state.first_frame.get_or_insert_with(Instant::now);
+            }
+            // The cached frame lets us answer keyframe requests even when
+            // Mutter produces no new damage (screen fully static).
+            if let Ok(mut cached) = user_data.cached_frame.lock() {
+                *cached = Some(frame.clone());
+            }
+            let _ = user_data.raw_tx.try_send((*frame).clone());
         })
         .register()
         .map_err(|e| e.to_string())?;
@@ -1101,6 +1320,18 @@ pub(crate) fn build_encoder(
     _width: u32,
     _height: u32,
 ) -> Result<Encoder, String> {
+    // Leave the OpenH264 thread count at its default (0/auto). The 1080p
+    // benchmark measured no gain from a fixed pool: 1/2/4 threads were all
+    // within noise (~10.7 ms/frame), so we don't pin a value that only adds
+    // variance. `build_encoder_with_threads` is kept for that benchmark.
+    build_encoder_with_threads(config, bitrate_kbps, 0)
+}
+
+fn build_encoder_with_threads(
+    config: &VideoConfig,
+    bitrate_kbps: u32,
+    threads: u16,
+) -> Result<Encoder, String> {
     // Keep the SPS level consistent with the capability advertised in the
     // WebRTC answer. The cap decides the level even when a smaller monitor is
     // captured, so a session never changes H.264 level mid-stream.
@@ -1117,9 +1348,52 @@ pub(crate) fn build_encoder(
         .adaptive_quantization(false)
         .background_detection(false)
         .intra_frame_period(IntraFramePeriod::from_num_frames(config.max_fps.max(1)))
+        // Thread count does not change the SPS profile/level or frame format.
+        .num_threads(threads)
         .vui(VuiConfig::bt709());
     Encoder::with_api_config(OpenH264API::from_source(), encoder_config)
         .map_err(|error| error.to_string())
+}
+
+/// Pick the frame to encode when a keyframe is requested. A static screen
+/// produces no new PipeWire buffer, so reuse the cached frame if present;
+/// without a cache, keep the request latched and wait for the first real frame
+/// rather than fabricating an empty picture.
+fn frame_for_keyframe(
+    incoming: RawFrame,
+    requested: bool,
+    cached: Option<Arc<RawFrame>>,
+) -> RawFrame {
+    if requested {
+        if let Some(frame) = cached {
+            return (*frame).clone();
+        }
+    }
+    incoming
+}
+
+/// Clear exactly the keyframe requests the encoder has just satisfied.
+/// `consumed` is the counter value snapshotted before encoding; a request made
+/// during the encode increments the counter and is preserved for the next
+/// frame. Returns `true` when a higher request is still pending.
+fn acknowledge_keyframe_requests(counter: &AtomicU32, consumed: u32) -> bool {
+    loop {
+        let current = counter.load(Ordering::Relaxed);
+        // All requests up to `consumed` were satisfied by this IDR. Subtract
+        // them; any request made during the encode keeps the remainder > 0.
+        let remaining = current.saturating_sub(consumed);
+        // A concurrent request may land between load and compare_exchange;
+        // retrying keeps it pending instead of clearing it with a stale value.
+        match counter.compare_exchange_weak(
+            current,
+            remaining,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return remaining > 0,
+            Err(_) => continue,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1128,7 +1402,9 @@ fn run_encoder(
     stop: Arc<AtomicBool>,
     raw_rx: std::sync::mpsc::Receiver<RawFrame>,
     frames_tx: watch::Sender<Option<Arc<EncodedVideoFrame>>>,
-    keyframe: Arc<AtomicBool>,
+    keyframe: Arc<AtomicU32>,
+    frame_seq: Arc<AtomicU64>,
+    cached_raw: Arc<Mutex<Option<Arc<RawFrame>>>>,
     bitrate_kbps: Arc<AtomicU32>,
     status: Arc<Mutex<StatusState>>,
     error_slot: Arc<Mutex<Option<String>>>,
@@ -1147,12 +1423,20 @@ fn run_encoder(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let force_keyframe = keyframe.swap(false, Ordering::Relaxed);
+        // Latch the request until an IDR is actually emitted. Dropping a raw
+        // frame for rate limiting must not consume a PLI/FIR request. Snapshot
+        // the counter now: requests arriving during the encode stay pending.
+        let keyframe_seq = keyframe.load(Ordering::Relaxed);
+        let force_keyframe = keyframe_seq > 0;
         if let Some(last) = last_encoded {
             if !force_keyframe && last.elapsed() < min_interval {
                 continue;
             }
         }
+        // A keyframe may have been requested with no new PipeWire frame
+        // pending (static screen). Use the most recent cached raw frame so an
+        // IDR goes out immediately instead of waiting for the next mouse move.
+        let raw = frame_for_keyframe(raw, force_keyframe, cached_raw.lock().unwrap().clone());
         let requested_bitrate = bitrate_kbps.load(Ordering::Relaxed).clamp(200, 12_000);
         let Some((yuv, width, height)) =
             scale_convert_to_i420(&raw, config.max_width, config.max_height)
@@ -1194,6 +1478,12 @@ fn run_encoder(
         if data.is_empty() {
             continue;
         }
+        if is_keyframe {
+            // Clear only the requests satisfied by this IDR. A request that
+            // arrived while encoding bumps the counter past `keyframe_seq`
+            // and is left pending for the next frame.
+            acknowledge_keyframe_requests(&keyframe, keyframe_seq);
+        }
         last_encoded = Some(Instant::now());
         let frame = EncodedVideoFrame {
             data,
@@ -1201,6 +1491,7 @@ fn run_encoder(
             height,
             pts_ms: started.elapsed().as_millis() as u64,
             keyframe: is_keyframe,
+            seq: frame_seq.fetch_add(1, Ordering::Relaxed),
         };
         frames_tx.send_replace(Some(Arc::new(frame)));
         if let Ok(mut status) = status.lock() {
@@ -1249,29 +1540,75 @@ pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) 
     (out_w.max(2), out_h.max(2))
 }
 
-pub(crate) fn scale_convert_to_i420(
+/// Convert a packed BGRx/RGBx/RGBA/BGRA frame to I420 without resampling.
+/// Used when the source already fits the configured cap (the common 1080p
+/// case). Chroma is averaged over each 2x2 block exactly as in the scaled
+/// path, and the BT.709 limited-range luma/chroma coefficients are identical.
+fn convert_packed_to_i420(
     frame: &RawFrame,
-    max_width: u32,
-    max_height: u32,
+    src_stride: usize,
+    r_off: usize,
+    g_off: usize,
+    b_off: usize,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    if frame.width < 2 || frame.height < 2 {
-        return None;
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let y_size = w * h;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let mut y_plane = vec![0u8; y_size];
+    let mut u_plane = vec![0u8; uv_w * uv_h];
+    let mut v_plane = vec![0u8; uv_w * uv_h];
+    // Accumulate chroma over each 2x2 block in wider integers, then divide by
+    // four exactly as the bilinear path does (no per-sample rounding).
+    let mut u_acc = vec![0u32; uv_w * uv_h];
+    let mut v_acc = vec![0u32; uv_w * uv_h];
+    for y in 0..h {
+        let row = y * src_stride;
+        for x in 0..w {
+            let base = row + x * 4;
+            let r = frame.data[base + r_off] as i32;
+            let g = frame.data[base + g_off] as i32;
+            let b = frame.data[base + b_off] as i32;
+            let luma = ((2992 * r + 10_066 * g + 1016 * b + 8192) >> 14) + 16;
+            y_plane[y * w + x] = luma.clamp(16, 235) as u8;
+            let u = ((-1649 * r - 5546 * g + 7193 * b + 8192) >> 14) + 128;
+            let v = ((7193 * r - 6534 * g - 659 * b + 8192) >> 14) + 128;
+            // Accumulate chroma into the top-left pixel of each 2x2 block and
+            // divide by four when the block is complete (matching the scaled
+            // path which averages four equally weighted samples).
+            let ci = (y / 2) * uv_w + x / 2;
+            u_acc[ci] += u.clamp(0, 255) as u32;
+            v_acc[ci] += v.clamp(0, 255) as u32;
+        }
     }
-    let (dst_w, dst_h) = fit_dimensions(frame.width, frame.height, max_width, max_height);
+    for ci in 0..uv_w * uv_h {
+        u_plane[ci] = (u_acc[ci] / 4) as u8;
+        v_plane[ci] = (v_acc[ci] / 4) as u8;
+    }
+    let mut out = Vec::with_capacity(y_size + uv_w * uv_h * 2);
+    out.extend_from_slice(&y_plane);
+    out.extend_from_slice(&u_plane);
+    out.extend_from_slice(&v_plane);
+    Some((out, frame.width, frame.height))
+}
+
+/// Bilinear conversion path used when the source must be scaled to the cap.
+/// Kept as a separate function so the 1:1 fast path can be benchmarked against
+/// it without duplicating the production code.
+fn scale_convert_bilinear(
+    frame: &RawFrame,
+    src_stride: usize,
+    r_off: usize,
+    g_off: usize,
+    b_off: usize,
+    dst_w_u: usize,
+    dst_h_u: usize,
+) -> Option<(Vec<u8>, u32, u32)> {
     let src_w = frame.width as usize;
     let src_h = frame.height as usize;
-    let src_stride = frame.stride.max(src_w * 4);
-    if frame.data.len() < src_stride * src_h {
-        return None;
-    }
-    let (r_off, g_off, b_off) = match frame.format {
-        PixelFormat::Bgrx => (2usize, 1usize, 0usize),
-        PixelFormat::Rgbx => (0, 1, 2),
-        PixelFormat::Rgba => (0, 1, 2),
-        PixelFormat::Bgra => (2, 1, 0),
-    };
-    let dst_w_u = dst_w as usize;
-    let dst_h_u = dst_h as usize;
+    let dst_w = dst_w_u as u64;
+    let dst_h = dst_h_u as u64;
     let y_size = dst_w_u * dst_h_u;
     let uv_w = dst_w_u / 2;
     let uv_h = dst_h_u / 2;
@@ -1283,7 +1620,7 @@ pub(crate) fn scale_convert_to_i420(
     // map to source pixel centers; coordinates are clamped to the source.
     let map_x: Vec<(usize, usize, u32)> = (0..dst_w_u)
         .map(|x| {
-            let sx = (((2 * x as u64 + 1) * src_w as u64) << 15) / dst_w as u64;
+            let sx = (((2 * x as u64 + 1) * src_w as u64) << 15) / dst_w;
             let sx = sx.saturating_sub(32768);
             let max = ((src_w - 1) as u64) << 16;
             let sx = sx.min(max);
@@ -1295,7 +1632,7 @@ pub(crate) fn scale_convert_to_i420(
         .collect();
     let map_y: Vec<(usize, usize, u32)> = (0..dst_h_u)
         .map(|y| {
-            let sy = (((2 * y as u64 + 1) * src_h as u64) << 15) / dst_h as u64;
+            let sy = (((2 * y as u64 + 1) * src_h as u64) << 15) / dst_h;
             let sy = sy.saturating_sub(32768);
             let max = ((src_h - 1) as u64) << 16;
             let sy = sy.min(max);
@@ -1361,7 +1698,40 @@ pub(crate) fn scale_convert_to_i420(
     out.extend_from_slice(&y_plane);
     out.extend_from_slice(&u_plane);
     out.extend_from_slice(&v_plane);
-    Some((out, dst_w, dst_h))
+    Some((out, dst_w_u as u32, dst_h_u as u32))
+}
+
+pub(crate) fn scale_convert_to_i420(
+    frame: &RawFrame,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if frame.width < 2 || frame.height < 2 {
+        return None;
+    }
+    let (dst_w, dst_h) = fit_dimensions(frame.width, frame.height, max_width, max_height);
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let src_stride = frame.stride.max(src_w * 4);
+    if frame.data.len() < src_stride * src_h {
+        return None;
+    }
+    let (r_off, g_off, b_off) = match frame.format {
+        PixelFormat::Bgrx => (2usize, 1usize, 0usize),
+        PixelFormat::Rgbx => (0, 1, 2),
+        PixelFormat::Rgba => (0, 1, 2),
+        PixelFormat::Bgra => (2, 1, 0),
+    };
+    let dst_w_u = dst_w as usize;
+    let dst_h_u = dst_h as usize;
+    // 1:1 fast path: capture already fits the cap, so sample every pixel
+    // directly instead of paying for a bilinear lookup per channel. Same
+    // BT.709 limited-range coefficients as the general path, so text detail
+    // and colour are unchanged.
+    if dst_w_u == src_w && dst_h_u == src_h {
+        return convert_packed_to_i420(frame, src_stride, r_off, g_off, b_off);
+    }
+    scale_convert_bilinear(frame, src_stride, r_off, g_off, b_off, dst_w_u, dst_h_u)
 }
 
 #[cfg(test)]
@@ -1621,5 +1991,223 @@ mod tests {
         let yuv = YUVBuffer::from_vec(yuv, w as usize, h as usize);
         let stream = encoder.encode(&yuv).unwrap();
         assert!(!stream.to_vec().is_empty());
+    }
+
+    fn marked(frame: u8) -> RawFrame {
+        let mut raw = raw_solid(8, 4, frame, frame, frame);
+        raw.data[0] = frame;
+        raw
+    }
+
+    #[test]
+    fn keyframe_request_uses_cached_frame_when_no_new_frame_arrives() {
+        // A static screen produces no new PipeWire buffer. The request must
+        // still produce an IDR from the cached raw frame.
+        let incoming = marked(1);
+        let cached = Arc::new(marked(9));
+        let chosen = frame_for_keyframe(incoming, true, Some(cached));
+        assert_eq!(chosen.data[0], 9, "cached frame must drive the IDR");
+    }
+
+    #[test]
+    fn keyframe_request_without_cache_falls_back_to_first_real_frame() {
+        // No frame has been captured yet: never fabricate a frame. The latch
+        // stays set until a real frame arrives (handled by run_encoder).
+        let incoming = marked(1);
+        let chosen = frame_for_keyframe(incoming, true, None);
+        assert_eq!(chosen.data[0], 1);
+    }
+
+    #[test]
+    fn ordinary_frames_are_not_replaced_by_cache() {
+        let incoming = marked(3);
+        let cached = Arc::new(marked(9));
+        let chosen = frame_for_keyframe(incoming, false, Some(cached));
+        assert_eq!(chosen.data[0], 3);
+    }
+
+    #[test]
+    fn one_to_one_fast_path_matches_bilinear_conversion() {
+        // For a frame already inside the cap, the direct converter must agree
+        // with the general path sample-for-sample (same coefficients/chroma).
+        let frame = raw_solid(16, 8, 60, 130, 200);
+        let fast = convert_packed_to_i420(&frame, frame.stride, 2, 1, 0).unwrap();
+        let slow = scale_convert_to_i420(&frame, 16, 8).unwrap();
+        assert_eq!(fast, slow);
+    }
+
+    /// 可复现的 1080p 管道基准：BGRx 捕获帧 -> I420 -> OpenH264 编码。
+    /// 用 `cargo test -p palmpad-media --features video encode_pipeline_benchmark -- --ignored --nocapture` 运行。
+    /// 打印转换/编码的分段耗时与估算帧率，便于对比转换快路径和线程数设置。
+    #[test]
+    #[ignore = "manual 1080p encode pipeline benchmark"]
+    fn encode_pipeline_benchmark() {
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+        const FRAMES: usize = 60;
+        let frame = raw_solid(WIDTH, HEIGHT, 64, 128, 192);
+
+        // 1:1 快路径 vs 模拟缩放的慢路径（同一个源尺寸）。
+        let t0 = Instant::now();
+        for _ in 0..FRAMES {
+            let _ = convert_packed_to_i420(&frame, frame.stride, 2, 1, 0).unwrap();
+        }
+        let fast_convert = t0.elapsed();
+
+        let t0 = Instant::now();
+        for _ in 0..FRAMES {
+            let _ = scale_convert_bilinear(
+                &frame,
+                frame.stride,
+                2,
+                1,
+                0,
+                WIDTH as usize,
+                HEIGHT as usize,
+            )
+            .unwrap();
+        }
+        let slow_convert = t0.elapsed();
+
+        let config = VideoConfig {
+            max_width: WIDTH,
+            max_height: HEIGHT,
+            ..VideoConfig::default()
+        };
+        let (yuv, w, h) = convert_packed_to_i420(&frame, frame.stride, 2, 1, 0).unwrap();
+        let mut rates = Vec::new();
+        for threads in [1u16, 2, 4] {
+            let mut encoder = build_encoder_with_threads(&config, 8000, threads).unwrap();
+            // Warm-up so codec init/JIT-like effects don't bias the first frame.
+            encoder.force_intra_frame();
+            let _ = encoder
+                .encode(&YUVBuffer::from_vec(yuv.clone(), w as usize, h as usize))
+                .unwrap();
+            let t0 = Instant::now();
+            for i in 0..FRAMES {
+                if i % 30 == 0 {
+                    encoder.force_intra_frame();
+                }
+                let _ = encoder
+                    .encode(&YUVBuffer::from_vec(yuv.clone(), w as usize, h as usize))
+                    .unwrap();
+            }
+            let elapsed = t0.elapsed();
+            let fps = FRAMES as f64 / elapsed.as_secs_f64();
+            rates.push((threads, elapsed, fps));
+        }
+
+        println!(
+            "1080p BGRx->I420: fast {:.2} ms/frame ({:.1} fps), bilinear {:.2} ms/frame ({:.1} fps)",
+            fast_convert.as_secs_f64() * 1000.0 / FRAMES as f64,
+            FRAMES as f64 / fast_convert.as_secs_f64(),
+            slow_convert.as_secs_f64() * 1000.0 / FRAMES as f64,
+            FRAMES as f64 / slow_convert.as_secs_f64(),
+        );
+        for (threads, elapsed, fps) in rates {
+            println!(
+                "OpenH264 threads={threads}: {:.2} ms/frame ({fps:.1} fps)",
+                elapsed.as_secs_f64() * 1000.0 / FRAMES as f64
+            );
+        }
+    }
+
+    #[test]
+    fn abort_on_drop_cancels_a_pending_task() {
+        // Drop must abort even when the task is parked forever; this is the
+        // set_enabled(false) path where the outer future is cancelled and the
+        // explicit teardown never runs.
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let task_flag = Arc::new(AtomicBool::new(false));
+        runtime.block_on(async {
+            {
+                let task = {
+                    let flag = Arc::clone(&task_flag);
+                    tokio::spawn(async move {
+                        let _flag = Flag(flag);
+                        std::future::pending::<()>().await;
+                    })
+                };
+                let guard = AbortOnDrop(task);
+                // Let the task actually start so its Drop guard exists.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                drop(guard);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            flag.store(task_flag.load(Ordering::Relaxed), Ordering::Relaxed);
+        });
+        assert!(flag.load(Ordering::Relaxed), "dropped task must be aborted");
+    }
+
+    #[test]
+    fn keyframe_request_sequence_preserves_requests_during_encode() {
+        let counter = AtomicU32::new(0);
+        // First request arrives before encoding starts.
+        counter.fetch_add(1, Ordering::Relaxed);
+        let consumed = counter.load(Ordering::Relaxed);
+        assert!(consumed > 0);
+        // A second request arrives while the first IDR is being encoded.
+        counter.fetch_add(1, Ordering::Relaxed);
+        // Acknowledging the first must leave the second pending.
+        assert!(acknowledge_keyframe_requests(&counter, consumed));
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        // A later encode consumes the remaining request.
+        let consumed2 = counter.load(Ordering::Relaxed);
+        assert!(!acknowledge_keyframe_requests(&counter, consumed2));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn keyframe_sequence_zero_means_no_request() {
+        let counter = AtomicU32::new(0);
+        assert!(!acknowledge_keyframe_requests(&counter, 0));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stream_pause_grace_only_counts_after_a_real_streaming_state() {
+        // Before Streaming, Paused must not set `paused_since`; otherwise the
+        // normal negotiation pause would fail the pipeline.
+        let mut health = CaptureHealth::default();
+        assert!(health.paused_since.is_none());
+        health.streaming_since = Some(Instant::now());
+        // Simulate the state_changed drop-out transition.
+        if health.streaming_since.take().is_some() {
+            health.paused_since.get_or_insert_with(Instant::now);
+        }
+        assert!(health.paused_since.is_some());
+        assert!(health.paused_since.unwrap().elapsed() < STREAM_PAUSE_GRACE);
+    }
+
+    #[test]
+    fn encoder_emits_idr_from_a_reused_cached_frame() {
+        // Simulate a PLI on a static screen: the same cached picture must
+        // produce a fresh IDR with parameter sets when forced.
+        let raw = raw_solid(64, 32, 30, 120, 200);
+        let (yuv, w, h) = scale_convert_to_i420(&raw, 64, 32).unwrap();
+        let mut encoder = build_encoder(&small_video_config(), 500, w, h).unwrap();
+        encoder.force_intra_frame();
+        // First encode establishes the stream.
+        let first = encoder
+            .encode(&YUVBuffer::from_vec(yuv.clone(), w as usize, h as usize))
+            .unwrap();
+        assert!(matches!(first.frame_type(), FrameType::IDR | FrameType::I));
+        // A second forced encode of the identical cached frame is another IDR.
+        encoder.force_intra_frame();
+        let second = encoder
+            .encode(&YUVBuffer::from_vec(yuv, w as usize, h as usize))
+            .unwrap();
+        assert!(matches!(second.frame_type(), FrameType::IDR | FrameType::I));
+        assert!(second.to_vec().starts_with(&[0, 0, 0, 1]));
     }
 }

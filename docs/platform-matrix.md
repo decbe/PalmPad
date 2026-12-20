@@ -25,8 +25,8 @@ hardware".
 | Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context |
 | Clipboard image | ❌ not implemented | ❌ | ❌ | ❌ | n/a | n/a | n/a |
 | Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames |
-| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | RTC Opus (legacy WS fallback) |
-| Screen video (RTC) | ❌ not wired | ❌ not wired | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 |
+| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | RTC Opus (WS fallback) |
+| Screen video (RTC/WS fallback) | ❌ not wired | ❌ not wired | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 (WS: WebCodecs/MSE → canvas) |
 | Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a |
 | Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` |
 | Phone mic as PC virtual microphone | ❌ backend unsupported | ❌ backend unsupported | ✅ PipeWire `pw-loopback`/`pw-cat` | ✅ PipeWire `pw-loopback`/`pw-cat` | n/a (phone is sender) | n/a | ⚠️ HTTPS + Linux PipeWire host |

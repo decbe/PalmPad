@@ -101,7 +101,7 @@ interface MicCapture {
 /** ICE gathering wait budget; the host is ICE-lite so a short wait is enough. */
 export const ICE_GATHER_TIMEOUT_MS = 2_000;
 /** Upper bound from answer acceptance to first media frame. */
-export const CONNECT_TIMEOUT_MS = 8_000;
+export const CONNECT_TIMEOUT_MS = 2_000;
 
 /** Put H.264 first for video and Opus first for audio, preserving the rest. */
 export function sortViewerCodecs<T extends { mimeType: string; sdpFmtpLine?: string }>(

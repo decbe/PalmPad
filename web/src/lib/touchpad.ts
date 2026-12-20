@@ -61,6 +61,7 @@ export class TouchpadTracker {
   private tapY = 0;
   private swipeX = 0;
   private swipeY = 0;
+  private suspended = false;
 
   get pointerCount(): number {
     return this.pointers.size;
@@ -75,7 +76,33 @@ export class TouchpadTracker {
     return this.maxPointers === 1;
   }
 
+  /** True while the loupe grip drag has suspended touchpad input. */
+  get isSuspended(): boolean {
+    return this.suspended;
+  }
+
+  /**
+   * Suspend input for the duration of a loupe resize drag. Any in-progress
+   * gesture is dropped; a held tap-drag button still gets its release event so
+   * the desktop does not stay stuck. Returns events the caller must flush.
+   */
+  suspend(): TouchpadEvent[] {
+    if (this.suspended) return [];
+    this.suspended = true;
+    const release = this.dragging
+      ? [{ kind: "button", button: "left", down: false } as TouchpadEvent]
+      : [];
+    this.resetGesture();
+    return release;
+  }
+
+  /** Re-enable input after a loupe resize; state was already cleared. */
+  resume(): void {
+    this.suspended = false;
+  }
+
   down(id: number, x: number, y: number, now: number): void {
+    if (this.suspended) return;
     this.pointers.set(id, { x, y });
     if (this.pointers.size === 1) {
       this.singleStarted = now;
@@ -115,6 +142,7 @@ export class TouchpadTracker {
   }
 
   move(id: number, x: number, y: number): TouchpadEvent[] {
+    if (this.suspended) return [];
     const pointer = this.pointers.get(id);
     if (!pointer) return [];
     const dx = x - pointer.x;
@@ -190,6 +218,7 @@ export class TouchpadTracker {
   }
 
   up(id: number, now: number): TouchpadEvent[] {
+    if (this.suspended) return [];
     if (!this.pointers.has(id)) return [];
     this.pointers.delete(id);
 
@@ -260,6 +289,7 @@ export class TouchpadTracker {
 
   /** Called by the long-press timer while a single finger is still down. */
   longPress(now: number): TouchpadEvent[] {
+    if (this.suspended) return [];
     if (this.pointers.size !== 1 || this.longPressSent || this.multiUsed) return [];
     if (now - this.singleStarted < LONG_PRESS_MS || this.moved >= TAP_SLOP) return [];
     this.longPressSent = true;
@@ -271,14 +301,21 @@ export class TouchpadTracker {
    * had already pressed the button still needs its release.
    */
   cancel(): TouchpadEvent[] {
+    if (this.suspended) return [];
     const release: TouchpadEvent[] = this.dragging
       ? [{ kind: "button", button: "left", down: false }]
       : [];
+    this.resetGesture();
+    return release;
+  }
+
+  private resetGesture(): void {
     this.dragging = false;
     this.pointers.clear();
     this.moved = 0;
     this.multiMoved = 0;
     this.multiUsed = false;
+    this.maxPointers = 0;
     this.scrolled = false;
     this.longPressSent = false;
     this.scrollCarryX = 0;
@@ -287,7 +324,10 @@ export class TouchpadTracker {
     this.gestureMode = "none";
     this.dragArmed = false;
     this.lastTapAt = 0;
-    return release;
+    this.lastTapX = 0;
+    this.lastTapY = 0;
+    this.swipeX = 0;
+    this.swipeY = 0;
   }
 
   private takeScroll(): TouchpadEvent[] {

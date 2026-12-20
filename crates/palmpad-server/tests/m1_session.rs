@@ -163,6 +163,10 @@ async fn open_session(ws: &mut Ws, tx: &mut LaneCipher, rx: &mut LaneCipher) -> 
         ControlMessage::Config(config) => assert_eq!(config.key, "auto_send"),
         other => panic!("expected config, got {other:?}"),
     }
+    match recv_lane(ws, rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
+    }
     send_lane(ws, tx, &ControlMessage::Ping(palmpad_core::Ping { t: 42 })).await;
     match recv_lane(ws, rx).await {
         ControlMessage::Pong(pong) => assert_eq!(pong.t, 42),
@@ -273,7 +277,7 @@ async fn paired_device_reconnects_with_ik() {
     ws.close(None).await.unwrap();
 
     // The token is burned, and the device record now knows the client key.
-    assert!(!server.state.verify_pairing_token(&pairing.token));
+    assert!(!server.state.check_pairing_token(&pairing.token));
 
     let (mut ws, _) = connect_async(format!("{}?token={}", server.url, pairing.token))
         .await
@@ -373,4 +377,78 @@ async fn rejected_pairing_reports_the_code() {
         ControlMessage::Error(error) => assert_eq!(error.code, "pairing_rejected"),
         other => panic!("expected pairing_rejected, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn aborted_first_pairing_keeps_the_token_until_auth_ok() {
+    let server = start().await;
+    let pairing = server.state.rotate_pairing_token();
+    let client_keys = StaticKeypair::generate().unwrap();
+
+    // Start XX, receive the server's challenge, then drop before the third
+    // auth message: no approval and no AuthOk, so the token must stay valid.
+    let (mut ws, _) = connect_async(format!("{}?token={}", server.url, pairing.token))
+        .await
+        .unwrap();
+    hello(&mut ws, None).await;
+    let mut handshake = Handshake::initiator_xx(&client_keys).unwrap();
+    let m1 = handshake.write(&[]).unwrap();
+    send_plain(&mut ws, &ControlMessage::Auth(Auth { message: m1 })).await;
+    match recv_plain(&mut ws).await {
+        ControlMessage::AuthChallenge(_) => {}
+        other => panic!("expected auth challenge, got {other:?}"),
+    }
+    drop(ws);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        server.state.check_pairing_token(&pairing.token),
+        "dropping before AuthOk must not burn the token"
+    );
+
+    // Retry the same QR token and complete pairing.
+    let (mut ws, _) = connect_async(format!("{}?token={}", server.url, pairing.token))
+        .await
+        .unwrap();
+    hello(&mut ws, None).await;
+    let (mut tx, mut rx) = xx_pair(&mut ws, &client_keys).await;
+    let device_id = open_session(&mut ws, &mut tx, &mut rx).await;
+    assert_eq!(device_id.len(), 16);
+    assert!(
+        !server.state.check_pairing_token(&pairing.token),
+        "the token is burned only after AuthOk was delivered"
+    );
+
+    // Once burned, the same token is rejected on a fresh connection.
+    let (mut ws, _) = connect_async(format!("{}?token={}", server.url, pairing.token))
+        .await
+        .unwrap();
+    hello(&mut ws, None).await;
+    match ws.next().await.unwrap().unwrap() {
+        Message::Binary(bytes) => match decode_control(&bytes).unwrap() {
+            ControlMessage::Error(error) => assert_eq!(error.code, "invalid_token"),
+            other => panic!("expected invalid_token, got {other:?}"),
+        },
+        other => panic!("expected error frame, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn first_pairing_reuses_a_device_with_the_same_static_key() {
+    let server = start().await;
+    let client_keys = StaticKeypair::generate().unwrap();
+    let existing = palmpad_server::devices::Device::new("Old Name", client_keys.public.clone());
+    let existing_id = existing.id.clone();
+    server.state.devices.insert(existing);
+    let pairing = server.state.rotate_pairing_token();
+
+    let (mut ws, _) = connect_async(format!("{}?token={}", server.url, pairing.token))
+        .await
+        .unwrap();
+    hello(&mut ws, None).await;
+    let (mut tx, mut rx) = xx_pair(&mut ws, &client_keys).await;
+    let device_id = open_session(&mut ws, &mut tx, &mut rx).await;
+
+    assert_eq!(device_id, existing_id);
+    assert_eq!(server.state.devices.all().len(), 1);
+    assert!(!server.state.check_pairing_token(&pairing.token));
 }

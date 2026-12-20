@@ -8,8 +8,9 @@ use axum::response::Response;
 use palmpad_core::{
     decode_control, encode_control, AppList, AsrCancel, AsrChunk, AsrError, AsrResult, AsrStart,
     AsrStop, AudioTicket, AuthChallenge, AuthOk, ClientRole, Config, ControlMessage, ErrorMessage,
-    FileAccept, FileAck, FileListResult, FileResult, FileStatus, Hello, HistoryList, MouseAction,
-    MouseButton, MouseEvent, Pong, TextResult, TextStatus, PROTOCOL_VERSION,
+    FileAccept, FileAck, FileListResult, FileResult, FileStatus, Hello, HistoryList, MicError,
+    MicStart, MicTicket, MouseAction, MouseButton, MouseEvent, Pong, TextResult, TextStatus,
+    VideoError, VideoKeyframe, VideoTicket, PROTOCOL_VERSION,
 };
 use palmpad_crypto::{CryptoError, Direction, Handshake, LaneCipher};
 use palmpad_protocol::{FastPointer, KIND_FAST_POINTER};
@@ -18,7 +19,7 @@ use thiserror::Error;
 use crate::devices::Device;
 use crate::history::NewEntry;
 use crate::share::FETCH_CHUNK_SIZE;
-use crate::state::AppState;
+use crate::state::{AppState, ControlOwner};
 use crate::text::TextOutcome;
 
 #[derive(Debug, Error)]
@@ -113,7 +114,13 @@ async fn run(
             device_id: None,
             device_name: Some("PalmPad PC".into()),
             role: ClientRole::Desktop,
-            capabilities: vec!["text".into(), "pointer".into(), "asr".into(), "mic".into()],
+            capabilities: vec![
+                "text".into(),
+                "pointer".into(),
+                "asr".into(),
+                "mic".into(),
+                "ws_media".into(),
+            ],
         }),
     )
     .await?;
@@ -144,16 +151,17 @@ async fn run(
         if remote != device.public_key {
             return reject_lane(socket, &handshake, "device_mismatch", "device key mismatch").await;
         }
-        return finish_session(socket, &state, device, handshake).await;
+        return finish_session(socket, &state, device, handshake, None).await;
     }
 
     // First pairing: XX + human SAS approval. The one-time token from the QR
     // is optional: a browser opened by scanning presents it, while a native
     // app that only knows the PC address has nothing to present. The SAS
     // comparison and the explicit approval on the PC are the real gate, so a
-    // token is verified and burned when supplied but not required.
+    // token is validated when supplied but only burned after AuthOk is sent;
+    // a network drop or rejected approval inside the TTL can retry the QR.
     if let Some(token) = token.as_deref() {
-        if !state.verify_pairing_token(token) {
+        if !state.check_pairing_token(token) {
             return reject_plain(socket, "invalid_token", "invalid or expired pairing token").await;
         }
     }
@@ -179,12 +187,29 @@ async fn run(
     let remote = handshake
         .remote_static()
         .ok_or_else(|| SessionError::Protocol("missing peer static key".into()))?;
-    let device = Device::new(&name, remote);
-    state.devices.insert(device.clone());
-    state.audit("pair", Some(&device), serde_json::json!({}));
-    tracing::info!(device = %device.id, name = %device.name, sas, "device paired");
+    // A retry after a failed AuthOk/config send (or a phone that paired again
+    // with the same static key) must reuse the existing non-revoked device
+    // record instead of creating a duplicate id.
+    let existing = state
+        .devices
+        .find_by_public_key(&remote)
+        .filter(|device| !device.revoked);
+    let (device, reused) = match existing {
+        Some(device) => (device, true),
+        None => {
+            let device = Device::new(&name, remote);
+            state.devices.insert(device.clone());
+            (device, false)
+        }
+    };
+    state.audit(
+        "pair",
+        Some(&device),
+        serde_json::json!({ "reused": reused }),
+    );
+    tracing::info!(device = %device.id, name = %device.name, sas, reused, "device paired");
 
-    finish_session(socket, &state, device, handshake).await
+    finish_session(socket, &state, device, handshake, token.as_deref()).await
 }
 
 async fn run_responder(
@@ -222,6 +247,7 @@ async fn finish_session(
     state: &Arc<AppState>,
     device: Device,
     handshake: Handshake,
+    pairing_token: Option<&str>,
 ) -> Result<(), SessionError> {
     let hash = handshake.handshake_hash()?;
     let (mut tx, mut rx) =
@@ -243,6 +269,12 @@ async fn finish_session(
         }),
     )
     .await?;
+    // Burn the QR only once the phone has actually received AuthOk. Before
+    // this point a retry with the same token must remain possible; after it,
+    // the phone knows its device id and reconnects with IK.
+    if let Some(token) = pairing_token {
+        state.burn_pairing_token(token);
+    }
     // The PC's settings decide the phone's default send mode. The rest of the
     // settings are exposed on the loopback admin API rather than widening the
     // session handshake for every new preference.
@@ -270,6 +302,18 @@ async fn finish_session(
         )
         .await?;
     }
+    // Tell a freshly connected phone who owns control right away. Without
+    // this, a session opened while the desktop holds the lease would silently
+    // drop input with no hint on the phone.
+    send_lane(
+        socket,
+        &mut tx,
+        &ControlMessage::Config(Config {
+            key: "control".into(),
+            value: state.control_config_json(),
+        }),
+    )
+    .await?;
 
     loop {
         tokio::select! {
@@ -318,8 +362,8 @@ async fn handle_frame(
         if !device.has_scope("pointer") {
             return Ok(denied(state, device, "pointer"));
         }
-        if !state.claim_control(&device.id) {
-            return Ok(lease_denied(state, device));
+        if !state.claim_control(&device.id, session_generation) {
+            return Ok(control_denied_response(state, device, session_generation));
         }
         let injected = state.input.mouse_move(pointer.dx, pointer.dy).is_ok();
         state.record_pointer_frame(injected);
@@ -350,6 +394,9 @@ async fn handle_frame(
             if !device.has_scope("text") {
                 return Ok(denied(state, device, "text"));
             }
+            if state.control_state() == ControlOwner::Desktop {
+                return Ok(Vec::new());
+            }
             // A late preview for a draft that already committed must not
             // re-light the HUD.
             if state.result_for(&device.id, &preview.id).is_some() {
@@ -370,6 +417,14 @@ async fn handle_frame(
             }
             if let Some(result) = state.result_for(&device.id, &commit.id) {
                 return Ok(vec![ControlMessage::TextResult(result)]);
+            }
+            if state.control_state() == ControlOwner::Desktop {
+                // Desktop owns the keyboard: report the text as not inserted
+                // (a failed result), not as a permission/disconnect error.
+                return Ok(vec![ControlMessage::TextResult(failed_result(
+                    &commit.id,
+                    "桌面端正在控制，请取回控制权后重试",
+                ))]);
             }
             let attachments = commit.attachments.clone();
             if !attachments.is_empty() {
@@ -506,6 +561,9 @@ async fn handle_frame(
             if !device.has_scope("apps") {
                 return Ok(denied(state, device, "apps"));
             }
+            if state.control_state() == ControlOwner::Desktop {
+                return Ok(Vec::new());
+            }
             let Some(registry) = state.apps() else {
                 return Ok(vec![ControlMessage::Config(Config {
                     key: "app".into(),
@@ -536,8 +594,8 @@ async fn handle_frame(
             if !device.has_scope("pointer") {
                 return Ok(denied(state, device, "pointer"));
             }
-            if !state.claim_control(&device.id) {
-                return Ok(lease_denied(state, device));
+            if !state.claim_control(&device.id, session_generation) {
+                return Ok(control_denied_response(state, device, session_generation));
             }
             let mods = modifiers_bits(key.mods);
             match state.input.inject_key(key.key.wire_name(), mods) {
@@ -545,7 +603,7 @@ async fn handle_frame(
                 Err(error) => Ok(vec![input_error(error.to_string())]),
             }
         }
-        ControlMessage::Mouse(mouse) => Ok(handle_mouse(state, device, mouse)),
+        ControlMessage::Mouse(mouse) => Ok(handle_mouse(state, device, mouse, session_generation)),
         ControlMessage::AudioStart(start) => {
             if !device.has_scope("audio") {
                 return Ok(denied(state, device, "audio"));
@@ -584,6 +642,55 @@ async fn handle_frame(
             })])
         }
         ControlMessage::AudioStop(_) => Ok(Vec::new()),
+        ControlMessage::VideoStart(start) => {
+            Ok(handle_video_start(state, device, session_generation, start))
+        }
+        ControlMessage::VideoStop(_) => {
+            if !state.session_current(&device.id, session_generation) {
+                return Ok(Vec::new());
+            }
+            state.retire_media_ticket(
+                &device.id,
+                crate::state::MediaTicketKind::Video {
+                    max_fps: 0,
+                    max_width: 0,
+                    max_height: 0,
+                    bitrate_kbps: 0,
+                },
+            );
+            state.cancel_ws_media_video_device(&device.id, "client");
+            Ok(Vec::new())
+        }
+        ControlMessage::VideoKeyframe(VideoKeyframe { .. }) => {
+            if !device.has_scope("video") {
+                return Ok(denied(state, device, "video"));
+            }
+            if !state.session_current(&device.id, session_generation) {
+                return Ok(Vec::new());
+            }
+            if let Some(backend) = state.video_backend() {
+                backend.request_keyframe();
+            }
+            Ok(Vec::new())
+        }
+        ControlMessage::MicStart(start) => {
+            Ok(handle_mic_start(state, device, session_generation, start))
+        }
+        ControlMessage::MicStop(_) => {
+            if !state.session_current(&device.id, session_generation) {
+                return Ok(Vec::new());
+            }
+            state.retire_media_ticket(
+                &device.id,
+                crate::state::MediaTicketKind::Mic {
+                    sample_rate: 48_000,
+                    channels: 1,
+                    frame_ms: 20,
+                },
+            );
+            state.cancel_ws_media_mic_device(&device.id, "client");
+            Ok(Vec::new())
+        }
         ControlMessage::RtcOffer(offer) => Ok(vec![
             crate::rtc::handle_offer(state.clone(), device, session_generation, offer).await,
         ]),
@@ -839,6 +946,15 @@ async fn handle_frame(
                     apps: state.app_list(),
                 })]);
             }
+            if config.key == "shortcuts" {
+                // The PC-owned shortcut list is read-only on the phone. No
+                // extra scope is needed to read it; sending a key still goes
+                // through the `pointer` scope and control lease checks.
+                return Ok(vec![ControlMessage::Config(Config {
+                    key: "shortcuts".into(),
+                    value: crate::settings::shortcuts_json(&state.settings().shortcuts),
+                })]);
+            }
             if config.key == "history" {
                 if !device.has_scope("text") {
                     return Ok(denied(state, device, "text"));
@@ -884,6 +1000,11 @@ async fn handle_frame(
                 })]);
             }
             if config.key == "control" {
+                // A replaced session must not take or release the lease of
+                // the session that superseded it.
+                if !state.session_current(&device.id, session_generation) {
+                    return Ok(Vec::new());
+                }
                 match config.value.as_str() {
                     Some("take") => {
                         let previous = state.control_owner();
@@ -891,8 +1012,12 @@ async fn handle_frame(
                         state.audit(
                             "control_taken",
                             Some(device),
-                            serde_json::json!({ "previous": previous }),
+                            serde_json::json!({ "previous": format!("{previous:?}") }),
                         );
+                        // Tell every other live session (and the desktop)
+                        // who owns control now. The requester gets only the
+                        // legacy string ack on its direct response channel.
+                        state.broadcast_control_config_except(Some(&device.id));
                         return Ok(vec![ControlMessage::Config(Config {
                             key: "control".into(),
                             value: serde_json::json!("taken"),
@@ -900,6 +1025,7 @@ async fn handle_frame(
                     }
                     Some("release") => {
                         state.release_control(&device.id);
+                        state.broadcast_control_config_except(Some(&device.id));
                         return Ok(vec![ControlMessage::Config(Config {
                             key: "control".into(),
                             value: serde_json::json!("released"),
@@ -1288,12 +1414,17 @@ fn spawn_asr_job(
     });
 }
 
-fn handle_mouse(state: &AppState, device: &Device, mouse: MouseEvent) -> Vec<ControlMessage> {
+fn handle_mouse(
+    state: &AppState,
+    device: &Device,
+    mouse: MouseEvent,
+    session_generation: u64,
+) -> Vec<ControlMessage> {
     if !device.has_scope("pointer") {
         return denied(state, device, "pointer");
     }
-    if !state.claim_control(&device.id) {
-        return lease_denied(state, device);
+    if !state.claim_control(&device.id, session_generation) {
+        return control_denied_response(state, device, session_generation);
     }
     let result = match mouse.action {
         MouseAction::Move => state.input.mouse_move(mouse.dx, mouse.dy),
@@ -1344,6 +1475,184 @@ fn modifiers_bits(mods: palmpad_core::Modifiers) -> u8 {
         | ((mods.meta as u8) << 3)
 }
 
+fn ws_video_error(
+    request_id: Option<String>,
+    code: &str,
+    message: impl Into<String>,
+) -> ControlMessage {
+    ControlMessage::VideoError(VideoError {
+        request_id,
+        code: code.to_owned(),
+        message: message.into(),
+    })
+}
+
+fn ws_mic_error(
+    request_id: Option<String>,
+    code: &str,
+    message: impl Into<String>,
+) -> ControlMessage {
+    ControlMessage::MicError(MicError {
+        request_id,
+        code: code.to_owned(),
+        message: message.into(),
+    })
+}
+
+fn handle_video_start(
+    state: &AppState,
+    device: &Device,
+    generation: u64,
+    start: palmpad_core::VideoStart,
+) -> Vec<ControlMessage> {
+    // A stale control session must never trigger the portal share prompt.
+    // Reply with a definitive error instead of dropping the request: the
+    // client waits 5 s for a ticket and would otherwise surface a misleading
+    // "video request timed out".
+    if !state.session_current(&device.id, generation) {
+        state.audit(
+            "ws_video_denied",
+            Some(device),
+            serde_json::json!({ "code": "not_ready" }),
+        );
+        return vec![ws_video_error(
+            start.request_id,
+            "not_ready",
+            "video session is not ready; reconnect the phone",
+        )];
+    }
+    if !device.has_scope("video") {
+        state.audit(
+            "ws_video_denied",
+            Some(device),
+            serde_json::json!({ "code": "permission" }),
+        );
+        return vec![ws_video_error(
+            start.request_id,
+            "permission",
+            "device lacks scope: video",
+        )];
+    }
+    let status = state.video_status();
+    if !status.available {
+        state.audit(
+            "ws_video_denied",
+            Some(device),
+            serde_json::json!({ "code": "rtc_unavailable" }),
+        );
+        return vec![ws_video_error(
+            start.request_id,
+            "rtc_unavailable",
+            "screen capture is not configured on this host",
+        )];
+    }
+    if !state.ensure_video_sharing(device) {
+        state.audit(
+            "ws_video_denied",
+            Some(device),
+            serde_json::json!({ "code": "capture_denied" }),
+        );
+        return vec![ws_video_error(
+            start.request_id,
+            "capture_denied",
+            "screen sharing could not be started on the host",
+        )];
+    }
+    let Some(issued) = state.issue_video_ticket(&device.id, generation, start.options.as_ref())
+    else {
+        state.audit(
+            "ws_video_denied",
+            Some(device),
+            serde_json::json!({ "code": "not_ready" }),
+        );
+        return vec![ws_video_error(
+            start.request_id,
+            "not_ready",
+            "video session is not ready; reconnect the phone",
+        )];
+    };
+    state.audit(
+        "ws_video_start",
+        Some(device),
+        serde_json::json!({ "bitrate_kbps": issued.bitrate_kbps }),
+    );
+    vec![ControlMessage::VideoTicket(VideoTicket {
+        request_id: start.request_id,
+        ticket: issued.ticket,
+        expires_ms: crate::state::MEDIA_TICKET_TTL.as_millis() as u64,
+        codec: format!(
+            "avc1.{:06x}",
+            palmpad_webrtc::h264_profile_level_id_for_size(status.max_width, status.max_height)
+                & 0x00ff_ffff
+        ),
+        width: issued.width,
+        height: issued.height,
+        max_width: issued.max_width,
+        max_height: issued.max_height,
+        fps: issued.fps,
+        bitrate_kbps: issued.bitrate_kbps,
+    })]
+}
+
+fn handle_mic_start(
+    state: &AppState,
+    device: &Device,
+    generation: u64,
+    start: MicStart,
+) -> Vec<ControlMessage> {
+    if !state.session_current(&device.id, generation) {
+        state.audit(
+            "ws_mic_denied",
+            Some(device),
+            serde_json::json!({ "code": "not_ready" }),
+        );
+        return vec![ws_mic_error(
+            start.request_id,
+            "not_ready",
+            "microphone session is not ready; reconnect the phone",
+        )];
+    }
+    if !device.has_scope("mic") {
+        state.audit(
+            "ws_mic_denied",
+            Some(device),
+            serde_json::json!({ "code": "permission" }),
+        );
+        return vec![ws_mic_error(
+            start.request_id,
+            "permission",
+            "device lacks scope: mic",
+        )];
+    }
+    let Some(ticket) = state.issue_mic_ticket(&device.id, generation) else {
+        let code = if !state.mic_available() {
+            "mic_unavailable"
+        } else {
+            "not_ready"
+        };
+        state.audit(
+            "ws_mic_denied",
+            Some(device),
+            serde_json::json!({ "code": code }),
+        );
+        return vec![ws_mic_error(
+            start.request_id,
+            code,
+            "microphone is not available on this host",
+        )];
+    };
+    state.audit("ws_mic_start", Some(device), serde_json::json!({}));
+    vec![ControlMessage::MicTicket(MicTicket {
+        request_id: start.request_id,
+        ticket,
+        expires_ms: crate::state::MEDIA_TICKET_TTL.as_millis() as u64,
+        codec: "pcm16".into(),
+        sample_rate: 48_000,
+        channels: 1,
+        frame_ms: 20,
+    })]
+}
+
 fn denied(state: &AppState, device: &Device, scope: &str) -> Vec<ControlMessage> {
     state.audit(
         "denied",
@@ -1356,21 +1665,23 @@ fn denied(state: &AppState, device: &Device, scope: &str) -> Vec<ControlMessage>
     })]
 }
 
-fn lease_denied(state: &AppState, device: &Device) -> Vec<ControlMessage> {
-    let owner = state
-        .control_owner()
-        .and_then(|id| state.devices.find_by_id(&id))
-        .map(|owner| owner.name)
-        .unwrap_or_else(|| "another device".into());
-    state.audit(
-        "denied",
-        Some(device),
-        serde_json::json!({ "scope": "control", "owner": owner }),
-    );
-    vec![ControlMessage::Error(ErrorMessage {
-        code: "lease".into(),
-        message: format!("{owner} is in control; send config control=take to take over"),
-    })]
+/// A stale session and a desktop-owned control lease both drop phone input
+/// silently: the stale socket is gone, and the desktop case is surfaced by the
+/// structured `control` config + a non-blocking hint on the phone. Other paired
+/// devices are never denied here: every current session may control at once.
+fn control_denied_response(
+    state: &AppState,
+    device: &Device,
+    session_generation: u64,
+) -> Vec<ControlMessage> {
+    if !state.session_current(&device.id, session_generation) {
+        return Vec::new();
+    }
+    if state.control_state() == ControlOwner::Desktop {
+        return Vec::new();
+    }
+    // Defensive only: claim_control has no other device-exclusive denial.
+    Vec::new()
 }
 
 struct ControlGuard<'a> {
@@ -1389,6 +1700,7 @@ impl Drop for ControlGuard<'_> {
             .unregister_session(self.device_id, self.generation)
         {
             self.state.release_control(self.device_id);
+            self.state.broadcast_control_config();
         }
     }
 }
@@ -1532,4 +1844,104 @@ fn unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::MemoryDeviceStore;
+    use crate::pairing::AutoApprover;
+    use crate::text::RecordingTextSink;
+    use palmpad_input::UnsupportedBackend;
+
+    fn state() -> Arc<AppState> {
+        AppState::new(
+            "127.0.0.1",
+            12000,
+            Arc::new(MemoryDeviceStore::new()),
+            Arc::new(UnsupportedBackend),
+            Arc::new(RecordingTextSink::new()),
+            Arc::new(AutoApprover),
+        )
+    }
+
+    #[test]
+    fn desktop_control_drops_phone_input_without_a_lease_error() {
+        let state = state();
+        let phone = Device::new("phone", vec![9u8; 32]);
+        let id = phone.id.clone();
+        state.devices.insert(phone);
+        let (_pushed, generation) = state.register_session(&id, &[9u8; 32]);
+        state.reclaim_control_for_desktop();
+        assert!(control_denied_response(
+            &state,
+            &state.devices.find_by_id(&id).unwrap(),
+            generation
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn stale_session_media_starts_return_not_ready_errors() {
+        let state = state();
+        let phone = Device::new("phone", vec![5u8; 32]);
+        let id = phone.id.clone();
+        state.devices.insert(phone);
+        let (_old_pushed, old_generation) = state.register_session(&id, &[5u8; 32]);
+        // A newer control session supersedes `old_generation`.
+        let (_new_pushed, _new_generation) = state.register_session(&id, &[6u8; 32]);
+        let device = state.devices.find_by_id(&id).unwrap();
+
+        let video = handle_video_start(
+            &state,
+            &device,
+            old_generation,
+            palmpad_core::VideoStart {
+                request_id: Some("v-stale".into()),
+                options: None,
+            },
+        );
+        match video.as_slice() {
+            [ControlMessage::VideoError(error)] => {
+                assert_eq!(error.request_id.as_deref(), Some("v-stale"));
+                assert_eq!(error.code, "not_ready");
+            }
+            other => panic!("expected VideoError not_ready, got {other:?}"),
+        }
+
+        let mic = handle_mic_start(
+            &state,
+            &device,
+            old_generation,
+            MicStart {
+                request_id: Some("m-stale".into()),
+            },
+        );
+        match mic.as_slice() {
+            [ControlMessage::MicError(error)] => {
+                assert_eq!(error.request_id.as_deref(), Some("m-stale"));
+                assert_eq!(error.code, "not_ready");
+            }
+            other => panic!("expected MicError not_ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn another_device_can_control_without_a_lease_error() {
+        let state = state();
+        let phone = Device::new("phone", vec![8u8; 32]);
+        let other = Device::new("other", vec![3u8; 32]);
+        let id = phone.id.clone();
+        let other_id = other.id.clone();
+        state.devices.insert(phone);
+        state.devices.insert(other);
+        let (_pushed, generation) = state.register_session(&id, &[8u8; 32]);
+        state.take_control(&other_id);
+        // A second device is not refused while another one controls.
+        assert!(state.claim_control(&id, generation));
+        let messages =
+            control_denied_response(&state, &state.devices.find_by_id(&id).unwrap(), generation);
+        assert!(messages.is_empty());
+        assert_eq!(state.control_state().device_id(), Some(id.as_str()));
+    }
 }

@@ -105,7 +105,11 @@ What the phone does today:
   opens a media-only WebRTC session over Noise-encrypted signaling, renders
   H.264 in a native `<video>` element with live stats, and handles
   PLI/FIR keyframe requests and TWCC/REMB bitrate adaptation. No DataChannel,
-  no TURN/STUN, no relay. Failed video never blocks touch, text, or audio.
+  no TURN/STUN, no relay. If WebRTC is unavailable or its negotiation/ICE
+  fails, the phone switches to the WebSocket media lane (`video_start` ticket,
+  H.264 Annex-B in media frames) for the current session; business failures
+  such as a denied screen share never trigger the fallback. Failed video never
+  blocks touch, text, or audio.
 
 Removed from the phone (and from the protocol): the old cloud-style ASR
 uplink/tab, window preview/video capture, the clipboard control plane,
@@ -122,7 +126,10 @@ no phone entry point.
 
 `PROTOCOL_VERSION` is **6**: v6 adds the WebRTC media plane (`rtc_offer`,
 `rtc_answer`, `rtc_error`, `rtc_stop`), the `video` device scope, H.264 screen
-video and RTC Opus audio with the v4 `/ws/media` audio lane as fallback. The
+video and RTC Opus audio with the `/ws/media` lane as fallback for all three
+media directions (H.264 video, Opus audio, PCM phone microphone). The
+`ws_media` capability is advertised additively; the phone only sends the new
+`video_*`/`mic_*` control messages when the host declares it. The
 phone-microphone additions are additive on v6: an `audio sendonly` m-line, the
 `mic` scope (explicit, not default), `mic`/`mic_active`/mic metrics in
 `config {key:"rtc"}`, and the `mic` capability. v5
@@ -251,7 +258,17 @@ docs/
   Noise IK 校验。恰好一台已配对电脑在线时零点击直连；多台时列表选择；未配对
   电脑永远需要手动点选，并在电脑上确认 6 位配对码。
 - **重连**：前台无限重试（0.5s→10s 退避），发现到同一台电脑立即唤醒；电脑
-  IP/端口变化后通常 2 秒内恢复。
+  IP/端口变化后通常 2 秒内恢复。控制通道每 5 秒心跳、前台 8 秒无任何入站帧
+  即判定半开并重建；浏览器 `offline`/`online`、网络变化（`navigator.connection`，
+  300ms 去抖；仅 `effectiveType` 抖动只做存活探测不重建，真正接口切换才中止
+  进行中的尝试或重建）、回前台与 `pageshow`（合并重复触发）都会立即唤醒重连。
+  等待桌面确认配对码（SAS）期间回前台不会用控制通道探测误杀健康等待，只有
+  实际断线/断网/切网或审批超时才重试。断网期间不刷退避，恢复后重建控制会话
+  以便重新优先尝试 WebRTC、失败再走 WS 媒体。首次配对在等待电脑确认期间断线
+  会在令牌 TTL 内用同一二维码重试；令牌只在 `auth_ok` 成功发送后失效，过期
+  或被轮换时手机清除旧令牌并提示重新扫码。音频流断开/卡住会自动退避自愈，
+  已打开的视频在控制重连后按电脑端视频能力恢复；手机麦克风按隐私约定不自动
+  重开。
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
@@ -282,6 +299,10 @@ sudo bash scripts/setup-uinput.sh
 Then restart PalmPad and check the desktop shell's settings card says
 `输入注入：linux-uinput`. Without this, text/pointer/keys only reach XWayland
 apps and the phone shows a warning. See `docs/linux-input.md`.
+
+## 控制权归属
+
+同一时刻只有一个控制者：某台手机、桌面端，或空闲。手机发来首个指针/按键事件时取得控制权；其他手机会收到 `lease` 提示，可用「接管控制权」显式抢占。桌面端可随时点击顶部栏「收回控制权」，立即释放残留按键/鼠标状态并把控制权拉回桌面：手机端静默暂停所有输入（指针、按键、文字预览/上屏、应用切换），但连接、画面、音频、文件与语音识别保持正常，屏幕角落出现非阻断提示「桌面端正在控制，可点此取回控制权」。手机点「取回控制权」后桌面端释放，输入恢复。控制权变更通过结构化 `config {key: "control"}` 广播给所有在线设备，旧客户端的 `"taken"`/`"released"` 字符串保持兼容。
 
 ## Verify
 

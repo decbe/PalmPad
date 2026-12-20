@@ -73,6 +73,11 @@ pub struct EncodedVideoFrame {
     pub height: u32,
     pub pts_ms: u64,
     pub keyframe: bool,
+    /// Monotonic frame counter owned by the backend, never derived from
+    /// `pts_ms` (which wraps whenever the portal encoder is rebuilt) and never
+    /// reset on bitrate/resolution changes. Consumers use gaps to detect a
+    /// broken H.264 reference chain and wait for the next IDR.
+    pub seq: u64,
 }
 
 /// The screen-sharing backend the rest of the host talks to.
@@ -350,6 +355,7 @@ impl SyntheticEncoder {
             height: self.height,
             pts_ms: seq.saturating_mul(1000 / u64::from(config.max_fps.max(1))),
             keyframe,
+            seq,
         })
     }
 }
@@ -416,6 +422,7 @@ pub fn synthetic_frame(seq: u64, keyframe: bool, width: u32, height: u32) -> Enc
         height,
         pts_ms: seq.saturating_mul(1000 / 30).max(seq),
         keyframe,
+        seq,
     }
 }
 

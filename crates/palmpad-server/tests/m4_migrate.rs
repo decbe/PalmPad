@@ -151,13 +151,18 @@ async fn pair_and_read_config(url: &str, state: &Arc<AppState>) -> serde_json::V
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
+    let auto_send = match recv_lane(&mut ws, &mut rx).await {
         ControlMessage::Config(config) => {
             assert_eq!(config.key, "auto_send");
             config.value
         }
         other => panic!("expected config, got {other:?}"),
+    };
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
     }
+    auto_send
 }
 
 #[test]

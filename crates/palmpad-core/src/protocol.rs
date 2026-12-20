@@ -513,6 +513,96 @@ pub struct AudioLevel {
     pub rms: f32,
 }
 
+/// Phone → PC: start or replace the WebSocket H.264 video fallback stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoStart {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub options: Option<RtcOptions>,
+}
+
+/// PC → phone: one-shot ticket for `/ws/media?ticket=…` carrying video frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoTicket {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub ticket: String,
+    pub expires_ms: u64,
+    /// e.g. `avc1.42c028`, derived from the host capture cap.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoStop {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+/// Phone → PC: ask the encoder for an IDR as soon as possible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoKeyframe {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoError {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Phone → PC: start the WebSocket microphone fallback (48 kHz mono s16le).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicStart {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicTicket {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub ticket: String,
+    pub expires_ms: u64,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicStop {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicError {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
 /// Optional request limits for a WebRTC media session. Values are clamped by
 /// the host to what its capture/encoder supports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -681,6 +771,15 @@ pub enum ControlMessage {
     AudioStop(AudioStop),
     AudioTicket(AudioTicket),
     AudioLevel(AudioLevel),
+    VideoStart(VideoStart),
+    VideoTicket(VideoTicket),
+    VideoStop(VideoStop),
+    VideoKeyframe(VideoKeyframe),
+    VideoError(VideoError),
+    MicStart(MicStart),
+    MicTicket(MicTicket),
+    MicStop(MicStop),
+    MicError(MicError),
     RtcOffer(RtcOffer),
     RtcAnswer(RtcAnswer),
     RtcError(RtcError),

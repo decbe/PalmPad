@@ -17,6 +17,7 @@ pub mod migrate;
 pub mod net;
 pub mod pairing;
 pub mod rtc;
+pub mod rtc_gate;
 pub mod settings;
 pub mod share;
 pub mod state;
@@ -60,8 +61,9 @@ pub use pairing::{AutoApprover, PairingApprover, PairingInfo};
 pub use palmpad_crypto::Identity;
 pub use settings::{
     ConsoleWindowSettings, DeviceSettings, HudMode, HudPosition, HudSettings, InputHudSettings,
-    InsertMode, MagnifierSettings, MagnifierSize, QuickAction, SendMode, Settings, WindowRect,
-    REVOKED_RETENTION_DEFAULT_DAYS, REVOKED_RETENTION_OPTIONS,
+    InsertMode, MagnifierSettings, MagnifierSize, QuickAction, SendMode, Settings, ShortcutBinding,
+    ShortcutMods, WindowRect, REVOKED_RETENTION_DEFAULT_DAYS, REVOKED_RETENTION_OPTIONS,
+    SHORTCUT_LABEL_MAX, SHORTCUT_MAX,
 };
 pub use share::ShareFolder;
 pub use state::AppState;
@@ -477,8 +479,10 @@ mod tests {
         let new_token = value["token"].as_str().unwrap();
         assert_ne!(new_token, old.token);
         assert!(value["web_url"].as_str().unwrap().contains("#token="));
-        assert!(!state.verify_pairing_token(&old.token));
-        assert!(state.verify_pairing_token(new_token));
+        assert!(!state.check_pairing_token(&old.token));
+        assert!(state.check_pairing_token(new_token));
+        assert!(state.burn_pairing_token(new_token));
+        assert!(!state.check_pairing_token(new_token));
     }
 
     #[tokio::test]
@@ -577,7 +581,7 @@ mod tests {
         // A live session and the control lease: the two things a management UI
         // cannot derive from the stored device record.
         let (_rx, generation) = state.register_session(&online_id, &[9u8; 32]);
-        assert!(state.claim_control(&online_id));
+        assert!(state.claim_control(&online_id, generation));
 
         let response = router_from([127, 0, 0, 1], state.clone())
             .oneshot(
@@ -703,7 +707,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(state.verify_pairing_token(&old.token));
+        assert!(state.check_pairing_token(&old.token));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

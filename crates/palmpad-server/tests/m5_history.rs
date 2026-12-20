@@ -177,6 +177,10 @@ async fn connect(server: &TestServer) -> (Ws, LaneCipher, LaneCipher, String) {
         ControlMessage::Config(config) => assert_eq!(config.key, "auto_send"),
         other => panic!("expected config, got {other:?}"),
     }
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
+    }
     (ws, tx, rx, device_id)
 }
 

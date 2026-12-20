@@ -154,14 +154,18 @@ Each paired phone has a static X25519 keypair and a device record:
   documented behavior of this feature. Attachment commits do not run
   configured commands, and the dictionary rewrites only the typed text.
 
-### Control lease
+### Control ownership and desktop reclaim
 
-Only one device may control the pointer/keyboard at a time. The first pointer,
-key or click acquires the lease; other devices get `code: "lease"` and a
-`config {key: "control", value: "take"}` message takes over explicitly (the
-first device is then refused, and can take back). The lease is released when the
-owning session ends. This prevents two phones fighting over the cursor during a
-demo.
+Every paired device with the `pointer` scope may control the pointer and
+keyboard concurrently; there is no exclusive per-device lease. The owner label
+tracks the latest active device for display and audit only, so adding a second
+phone does not require a takeover. The desktop can reclaim control at any
+time; it releases stuck input and pushes a structured `control` config with
+`owner: "desktop"`. While the desktop owns control, every phone silently drops
+input but keeps the session and non-control lanes alive. Any phone can take
+control back (`control=take`, acknowledged and audited), which re-enables input
+for all phones. Device authentication, the per-device `pointer` scope, revoke,
+and the desktop reclaim gate remain the access-control boundary.
 
 ### Panic and audit
 
@@ -180,8 +184,14 @@ demo.
   under the data dir). Entries carry a timestamp, device id/name and a small
   detail object; text and file bytes are never logged.
 - Media lanes are authorized by one-time tickets (60 s, single use, bound to the
-  session transcript); a revoked device is refused on its next frame, including
-  mid-stream audio.
+  session transcript and the per-kind media epoch); a revoked device is refused
+  on its next frame, including mid-stream audio, video or mic. WebSocket video
+  (`video_start`/`video_ticket`), audio (`audio_start`/`audio_ticket`) and phone
+  microphone (`mic_start`/`mic_ticket`) each carry their own epoch, so opening
+  one stream never supersedes another. Every media frame is sealed with a
+  Noise-transcript-derived `media` lane cipher; tickets are additive on v6 and
+  only sent to hosts advertising the `ws_media` capability. The mic fallback
+  still requires HTTPS and `getUserMedia`; WebSocket does not relax that rule.
 - WebRTC media is gated by the `video`/`audio`/`mic` scopes, the desktop
   screen-share switch, the current control session, and the device's lease. A
   paired phone with the `video` scope may open the share prompt by requesting

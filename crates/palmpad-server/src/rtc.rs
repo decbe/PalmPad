@@ -25,6 +25,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
 use crate::devices::Device;
+use crate::rtc_gate::{FrameDecision, KeyframeThrottle, RtcFrameGate};
 use crate::state::{AppState, RtcMetrics};
 
 /// Why an RTC session ended, for audit/UI.
@@ -371,6 +372,7 @@ pub fn handle_stop(state: &Arc<AppState>, device: &Device, stop: &RtcStop) -> Co
 pub fn on_sharing_changed(state: &Arc<AppState>, enabled: bool) {
     if !enabled {
         state.cancel_rtc_video("sharing_stopped");
+        state.cancel_ws_media_video("sharing_stopped");
     }
     state.broadcast_rtc_config();
 }
@@ -397,7 +399,14 @@ async fn run_session(args: SessionArgs) {
     let started = Instant::now();
     let mut next_timeout = started + Duration::from_millis(50);
     let mut disconnect_deadline: Option<Instant> = None;
-    let mut pending_frame: Option<Arc<EncodedVideoFrame>> = None;
+    let mut last_video_sent: Option<Instant> = None;
+    let mut video_gate = RtcFrameGate::new();
+    let mut keyframe_throttle = KeyframeThrottle::new();
+    // Set by `pump` when ICE transitions to connected. On that transition all
+    // pre-connect frames are stale: a cached IDR may be followed by P-frames
+    // referencing frames we never sent, so drop them and start fresh with an
+    // IDR produced after the connect-time keyframe request.
+    let mut ice_just_connected = false;
     let mut last_bitrate_kbps: Option<u32> = None;
     let mut last_cursor: Option<VideoCursor> = None;
     let mut last_cursor_at: Option<Instant> = None;
@@ -440,6 +449,25 @@ async fn run_session(args: SessionArgs) {
     }
 
     let reason = 'session: loop {
+        if ice_just_connected {
+            ice_just_connected = false;
+            // Consume the pre-connect value of the watch channel as our
+            // baseline. `changed()` will now only fire for frames produced
+            // after this point, so the first keyframe we receive is genuinely
+            // fresh — no dependence on `pts_ms`, which can wrap when the
+            // encoder is rebuilt on a bitrate/resolution change.
+            let _ = frames_rx.borrow_and_update();
+            if host.has_video() {
+                // Reset the reference chain and request the IDR *after*
+                // consuming the baseline so a synchronous IDR produced by the
+                // backend cannot be mistaken for a stale pre-connect frame.
+                video_gate.reset_for_connect();
+                last_video_sent = None;
+                let now = Instant::now();
+                keyframe_throttle.force(now);
+                backend.request_keyframe();
+            }
+        }
         tokio::select! {
             received = socket.recv_from(&mut buf) => {
                 if let Ok((len, source)) = received {
@@ -457,6 +485,8 @@ async fn run_session(args: SessionArgs) {
                         &mut next_timeout,
                         &mut disconnect_deadline,
                         &mut last_bitrate_kbps,
+                        &mut ice_just_connected,
+                        &mut keyframe_throttle,
                     ).await {
                         break 'session stop;
                     }
@@ -469,33 +499,68 @@ async fn run_session(args: SessionArgs) {
                 let frame = frames_rx.borrow_and_update().clone();
                 if let Some(frame) = frame {
                     if host.is_connected() {
-                        let pts_us = started.elapsed().as_micros() as u64;
-                        if send_video(&mut host, &frame, pts_us, &metrics).is_ok() {
-                            frames_sent += 1;
-                            bytes_sent += frame.data.len() as u64;
-                        }
-                        if let Some(rx) = cursor_rx.as_mut() {
-                            let cursor = *rx.borrow_and_update();
-                            if let Some(cursor) = cursor {
-                                let now = Instant::now();
-                                let due = last_cursor_at
-                                    .map(|at| now.duration_since(at) >= Duration::from_millis(33))
-                                    .unwrap_or(true);
-                                if last_cursor != Some(cursor) && due {
-                                    state.push_to_device(
-                                        &device_id,
-                                        ControlMessage::Config(palmpad_core::Config {
-                                            key: "cursor".into(),
-                                            value: serde_json::json!({
-                                                "available": true,
-                                                "x": cursor.x,
-                                                "y": cursor.y,
-                                                "visible": cursor.visible,
-                                            }),
-                                        }),
-                                    );
-                                    last_cursor = Some(cursor);
-                                    last_cursor_at = Some(now);
+                        if host.has_video() {
+                            match video_gate.on_frame(frame.seq, frame.keyframe) {
+                                FrameDecision::Send => {
+                                    let pts_us = started.elapsed().as_micros() as u64;
+                                    match send_video(&mut host, &frame, pts_us, &metrics) {
+                                        Ok(()) => {
+                                            video_gate.commit_sent(frame.seq);
+                                            frames_sent += 1;
+                                            bytes_sent += frame.data.len() as u64;
+                                            last_video_sent = Some(Instant::now());
+                                            if let Some(rx) = cursor_rx.as_mut() {
+                                                let cursor = *rx.borrow_and_update();
+                                                if let Some(cursor) = cursor {
+                                                    let now = Instant::now();
+                                                    let due = last_cursor_at
+                                                        .map(|at| {
+                                                            now.duration_since(at)
+                                                                >= Duration::from_millis(33)
+                                                        })
+                                                        .unwrap_or(true);
+                                                    if last_cursor != Some(cursor) && due {
+                                                        state.push_to_device(
+                                                            &device_id,
+                                                            ControlMessage::Config(
+                                                                palmpad_core::Config {
+                                                                    key: "cursor".into(),
+                                                                    value: serde_json::json!({
+                                                                        "available": true,
+                                                                        "x": cursor.x,
+                                                                        "y": cursor.y,
+                                                                        "visible": cursor.visible,
+                                                                    }),
+                                                                },
+                                                            ),
+                                                        );
+                                                        last_cursor = Some(cursor);
+                                                        last_cursor_at = Some(now);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(error) => {
+                                            tracing::debug!(
+                                                %error,
+                                                seq = frame.seq,
+                                                "RTC video frame write failed"
+                                            );
+                                            video_gate.on_send_failed();
+                                            let now = Instant::now();
+                                            if keyframe_throttle.request(now) {
+                                                backend.request_keyframe();
+                                            }
+                                        }
+                                    }
+                                }
+                                FrameDecision::Drop { request_keyframe } => {
+                                    if request_keyframe {
+                                        let now = Instant::now();
+                                        if keyframe_throttle.request(now) {
+                                            backend.request_keyframe();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -509,11 +574,16 @@ async fn run_session(args: SessionArgs) {
                             &mut next_timeout,
                             &mut disconnect_deadline,
                             &mut last_bitrate_kbps,
+                            &mut ice_just_connected,
+                            &mut keyframe_throttle,
                         ).await {
                             break 'session stop;
                         }
                     } else {
-                        pending_frame = Some(frame);
+                        // ICE is still forming: do not forward frames to a
+                        // decoder that is not ready. `frames_rx` keeps the
+                        // newest frame; the connect-time keyframe request
+                        // makes the backend emit a fresh IDR we can start from.
                     }
                 }
             }
@@ -532,6 +602,8 @@ async fn run_session(args: SessionArgs) {
                     &mut next_timeout,
                     &mut disconnect_deadline,
                     &mut last_bitrate_kbps,
+                    &mut ice_just_connected,
+                    &mut keyframe_throttle,
                 ).await {
                     break 'session stop;
                 }
@@ -565,6 +637,8 @@ async fn run_session(args: SessionArgs) {
                                 &mut next_timeout,
                                 &mut disconnect_deadline,
                                 &mut last_bitrate_kbps,
+                                &mut ice_just_connected,
+                                &mut keyframe_throttle,
                             ).await {
                                 break 'session stop;
                             }
@@ -583,13 +657,18 @@ async fn run_session(args: SessionArgs) {
                 };
             }
             _ = bump.tick() => {
-                if host.is_connected() {
-                    if let Some(frame) = pending_frame.take() {
-                        let pts_us = started.elapsed().as_micros() as u64;
-                        if send_video(&mut host, &frame, pts_us, &metrics).is_ok() {
-                            frames_sent += 1;
-                            bytes_sent += frame.data.len() as u64;
-                        }
+                if host.is_connected() && host.has_video() {
+                    let now = Instant::now();
+                    // Retry the connect-time IDR, recover from a coalesced
+                    // reference-chain gap, and keep a static screen alive with
+                    // a roughly once-per-second IDR for late/new decoders.
+                    let needs_keyframe = !video_gate.sent_first_frame()
+                        || video_gate.needs_keyframe()
+                        || last_video_sent
+                            .map(|at| now.saturating_duration_since(at) >= Duration::from_millis(1_000))
+                            .unwrap_or(true);
+                    if needs_keyframe && keyframe_throttle.request(now) {
+                        backend.request_keyframe();
                     }
                 }
                 let Some(current_device) = state.devices.find_by_id(&device_id) else {
@@ -633,6 +712,8 @@ async fn run_session(args: SessionArgs) {
                     &mut next_timeout,
                     &mut disconnect_deadline,
                     &mut last_bitrate_kbps,
+                    &mut ice_just_connected,
+                    &mut keyframe_throttle,
                 ).await {
                     break 'session stop;
                 }
@@ -650,10 +731,14 @@ async fn run_session(args: SessionArgs) {
     let elapsed_ms = started.elapsed().as_millis() as u64;
     state.finish_rtc(&device_id, rtc_id);
     // `client` is our own `rtc_stop`; `replaced` is a new offer taking over;
-    // `closed` means the browser closed the old peer (for example while
-    // restarting the shared session to add audio). None of these should tear
-    // down a newer negotiation on the phone.
-    if !matches!(reason.as_str(), "client" | "replaced" | "closed") {
+    // `closed` means the browser closed the old peer. `superseded` and
+    // `control_closed` are lifecycles of a replaced/removed control session:
+    // pushing their stop would target the *new* session (push_to_device
+    // resolves by device id) and tear down its just-started media.
+    if !matches!(
+        reason.as_str(),
+        "client" | "replaced" | "closed" | "superseded" | "control_closed"
+    ) {
         let _ = state.push_to_device(
             &device_id,
             ControlMessage::RtcStop(RtcStop {
@@ -928,6 +1013,8 @@ async fn pump(
     next_timeout: &mut Instant,
     disconnect_deadline: &mut Option<Instant>,
     last_bitrate_kbps: &mut Option<u32>,
+    ice_just_connected: &mut bool,
+    keyframe_throttle: &mut KeyframeThrottle,
 ) -> Option<String> {
     for _ in 0..64 {
         match host.poll_output() {
@@ -944,7 +1031,9 @@ async fn pump(
                 return None;
             }
             HostOutput::KeyframeRequest { .. } => {
-                backend.request_keyframe();
+                if keyframe_throttle.request(Instant::now()) {
+                    backend.request_keyframe();
+                }
             }
             HostOutput::BitrateEstimate { bps } => {
                 let kbps = ((bps / 1000) as u32).clamp(200, bitrate_cap_kbps);
@@ -966,7 +1055,7 @@ async fn pump(
                     IceConnectionState::Connected | IceConnectionState::Completed => {
                         metrics.connected.store(true, Ordering::Relaxed);
                         *disconnect_deadline = None;
-                        backend.request_keyframe();
+                        *ice_just_connected = true;
                     }
                     IceConnectionState::Disconnected => {
                         if disconnect_deadline.is_none() {
@@ -990,7 +1079,11 @@ async fn pump(
             HostOutput::None => {}
         }
     }
-    *next_timeout = Instant::now() + Duration::from_millis(20);
+    // The batch limit was reached while str0m may still have queued RTP
+    // packets. Resume pumping immediately instead of sleeping 20 ms; the
+    // delay let the latest-only frame watch coalesce scroll-burst frames.
+    *next_timeout = Instant::now();
+    tokio::task::yield_now().await;
     None
 }
 

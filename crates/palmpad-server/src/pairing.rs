@@ -13,6 +13,11 @@ pub fn generate_token() -> String {
 }
 
 /// A one-time token embedded in the pairing QR.
+///
+/// Validation and consumption are separate: a first pairing checks the token
+/// at connect time but only burns it after `auth_ok` has been sent, so a
+/// network drop or a failed approval prompt during the handshake leaves the
+/// same QR valid for a retry inside its TTL.
 #[derive(Debug, Clone)]
 pub struct PairingToken {
     value: String,
@@ -29,16 +34,22 @@ impl PairingToken {
         }
     }
 
-    pub fn verify_and_burn(&mut self, candidate: &str) -> bool {
-        if self.burned || Instant::now() >= self.expires_at {
+    /// Validate without consuming the token.
+    pub fn check(&self, candidate: &str) -> bool {
+        !self.burned && Instant::now() < self.expires_at && self.value == candidate
+    }
+
+    /// Validate and mark the token consumed.
+    pub fn burn(&mut self, candidate: &str) -> bool {
+        if !self.check(candidate) {
             return false;
         }
-        if self.value == candidate {
-            self.burned = true;
-            true
-        } else {
-            false
-        }
+        self.burned = true;
+        true
+    }
+
+    pub fn verify_and_burn(&mut self, candidate: &str) -> bool {
+        self.burn(candidate)
     }
 
     pub fn is_valid(&self) -> bool {
@@ -132,14 +143,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_is_single_use_and_expires() {
+    fn token_checks_burns_and_expires() {
         let mut token = PairingToken::new("abc".into(), Duration::from_secs(60));
-        assert!(!token.verify_and_burn("wrong"));
-        assert!(token.verify_and_burn("abc"));
-        assert!(!token.verify_and_burn("abc"), "token must be burned");
+        assert!(!token.check("wrong"));
+        // Checking is repeatable until a successful session burns the token.
+        assert!(token.check("abc"));
+        assert!(token.check("abc"));
+        assert!(!token.burn("wrong"));
+        assert!(token.burn("abc"));
+        assert!(!token.check("abc"));
+        assert!(!token.burn("abc"), "token must stay burned");
 
         let mut expired = PairingToken::new("abc".into(), Duration::ZERO);
-        assert!(!expired.verify_and_burn("abc"));
+        assert!(!expired.check("abc"));
+        assert!(!expired.burn("abc"));
     }
 
     #[test]

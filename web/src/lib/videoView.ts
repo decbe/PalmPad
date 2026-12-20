@@ -53,8 +53,17 @@ export const DOUBLE_TAP_DISTANCE = 28;
 export const LOUPE_GAP = 28;
 export const LOUPE_MARGIN = 8;
 export const LOUPE_ASPECT = 16 / 9;
-export const MIN_MAGNIFIER_SCALE = 0.6;
-export const MAX_MAGNIFIER_SCALE = 1.8;
+/** Smallest magnifier width the client can drag down to. */
+export const MIN_MAGNIFIER_WIDTH = 48;
+/** Border around the lens inside the video frame, on every side. */
+export const LOUPE_FRAME_MARGIN = 8;
+export const GRIP_DOUBLE_TAP_MS = 320;
+export const GRIP_TAP_SLOP = 10;
+export const GRIP_DOUBLE_TAP_DISTANCE = 28;
+
+// The old per-device multiplier only exists for migrating stored prefs.
+const LEGACY_MIN_MAGNIFIER_SCALE = 0.6;
+const LEGACY_MAX_MAGNIFIER_SCALE = 1.8;
 
 const MAGNIFIER_FACTORS: Record<MagnifierSize, number> = {
   small: 0.72,
@@ -72,11 +81,18 @@ function finite(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }
 
-/** Per-device multiplier on top of the PC-configured small/medium/large preset. */
-export function sanitizeMagnifierScale(value: unknown): number {
+/** Phone-local magnifier width as a fraction of the video frame width. */
+export function sanitizeMagnifierWidthRatio(value: unknown): number | null {
+  const raw = typeof value === "string" ? Number(value) : value;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  return clamp(raw, 0.001, 1);
+}
+
+/** Old per-device multiplier parser, kept only to migrate stored prefs. */
+export function sanitizeLegacyMagnifierScale(value: unknown): number {
   const raw = typeof value === "string" ? Number(value) : value;
   return typeof raw === "number" && Number.isFinite(raw)
-    ? clamp(raw, MIN_MAGNIFIER_SCALE, MAX_MAGNIFIER_SCALE)
+    ? clamp(raw, LEGACY_MIN_MAGNIFIER_SCALE, LEGACY_MAX_MAGNIFIER_SCALE)
     : 1;
 }
 
@@ -304,50 +320,145 @@ export function lensMagnification(scale: number): number {
 }
 
 /**
- * Scale multiplier after dragging the bottom-right grip. Both axes contribute
- * so the gesture feels natural on touch; the result keeps the configured
- * aspect ratio because only the multiplier changes.
+ * Largest 16:9 rectangle that fits inside the video frame after an 8px margin
+ * on every side. Expressed as its width; the height follows from 16:9.
  */
-export function resizeMagnifierScale(
-  startScale: number,
-  dx: number,
-  dy: number,
-  startSize: Size,
-): number {
-  const scale = sanitizeMagnifierScale(startScale);
-  if (startSize.width <= 0 || startSize.height <= 0) return scale;
-  const deltaX = Number.isFinite(dx) ? dx : 0;
-  const deltaY = Number.isFinite(dy) ? dy : 0;
-  const ratio =
-    1 + (deltaX / startSize.width + deltaY / startSize.height) / 2;
-  return sanitizeMagnifierScale(scale * ratio);
+export function maxLensWidth(viewport: Size): number {
+  const width = Math.max(0, finite(viewport.width, 0));
+  const height = Math.max(0, finite(viewport.height, 0));
+  if (!width || !height) return 0;
+  return Math.max(
+    0,
+    Math.min(
+      width - LOUPE_FRAME_MARGIN * 2,
+      (height - LOUPE_FRAME_MARGIN * 2) * LOUPE_ASPECT,
+    ),
+  );
 }
 
-/** Pixel size of the rectangular magnifier PiP for a viewport and PC preset. */
+/** Clamp a lens width to the 48px minimum and the 8px-inset frame maximum. */
+export function clampLensWidth(width: number, viewport: Size): number {
+  const maxWidth = maxLensWidth(viewport);
+  if (!(maxWidth > 0)) return 0;
+  const minWidth = Math.min(MIN_MAGNIFIER_WIDTH, maxWidth);
+  return clamp(finite(width, minWidth), minWidth, maxWidth);
+}
+
+/**
+ * Drag deltas from the bottom-right grip. Both axes contribute so horizontal
+ * and diagonal drags feel natural; the aspect ratio stays locked at 16:9
+ * because only the width changes and the result is clamped to the frame.
+ */
+export function resizeMagnifierWidth(
+  startWidth: number,
+  dx: number,
+  dy: number,
+  viewport: Size,
+): number {
+  const width = finite(startWidth, 0);
+  const deltaX = finite(dx, 0);
+  const deltaY = finite(dy, 0);
+  return clampLensWidth(
+    width + (deltaX + deltaY * LOUPE_ASPECT) / 2,
+    viewport,
+  );
+}
+
+/**
+ * Pixel size of the rectangular magnifier PiP. With `customWidthRatio` null
+ * the PC-configured small/medium/large preset is the base size; otherwise the
+ * phone-local width ratio overrides the preset (still clamped to the frame).
+ */
 export function lensSize(
   viewport: Size,
   size: MagnifierSize = DEFAULT_MAGNIFIER_SIZE,
-  customScale = 1,
+  customWidthRatio: number | null = null,
 ): Size {
   const width = Math.max(0, finite(viewport.width, 0));
   const height = Math.max(0, finite(viewport.height, 0));
   const minDim = Math.min(width, height);
   if (!Number.isFinite(minDim) || minDim <= 0) return { width: 0, height: 0 };
+  if (!(maxLensWidth({ width, height }) > 0)) return { width: 0, height: 0 };
+  const ratio = sanitizeMagnifierWidthRatio(customWidthRatio);
+  const wanted =
+    ratio !== null
+      ? ratio * width
+      : Math.max(
+          MIN_MAGNIFIER_WIDTH,
+          minDim * 0.66 * (MAGNIFIER_FACTORS[size] ?? 1),
+        );
+  const resultWidth = clampLensWidth(wanted, { width, height });
+  return { width: resultWidth, height: resultWidth / LOUPE_ASPECT };
+}
+
+/**
+ * Convert the legacy per-device multiplier (0.6–1.8 on top of the PC preset)
+ * into the new width ratio for the current viewport. Returns null when there
+ * is no legacy override to migrate.
+ */
+export function legacyMagnifierWidthRatio(
+  viewport: Size,
+  size: MagnifierSize = DEFAULT_MAGNIFIER_SIZE,
+  legacyScale: unknown = 1,
+): number | null {
+  const scale = sanitizeLegacyMagnifierScale(legacyScale);
+  if (Math.abs(scale - 1) < 0.001) return null;
+  const width = Math.max(0, finite(viewport.width, 0));
+  const height = Math.max(0, finite(viewport.height, 0));
+  const minDim = Math.min(width, height);
+  if (!(width > 0) || !(height > 0) || !(minDim > 0)) return null;
   const factor = MAGNIFIER_FACTORS[size] ?? 1;
-  const scale = sanitizeMagnifierScale(customScale);
-  const maxWidth = Math.min(
+  const legacyMax = Math.min(
     width - LOUPE_MARGIN * 2,
     (height - LOUPE_MARGIN * 2) * LOUPE_ASPECT,
     minDim * 1.55,
   );
-  if (!(maxWidth > 0)) return { width: 0, height: 0 };
-  const preferred = Math.max(48 * scale, minDim * 0.66 * factor * scale);
-  const resultWidth = clamp(
-    preferred,
-    Math.min(64 * scale, maxWidth),
-    maxWidth,
+  if (!(legacyMax > 0)) return null;
+  const preferred = Math.max(
+    MIN_MAGNIFIER_WIDTH * scale,
+    minDim * 0.66 * factor * scale,
   );
-  return { width: resultWidth, height: resultWidth / LOUPE_ASPECT };
+  const legacyWidth = clamp(
+    preferred,
+    Math.min(64 * scale, legacyMax),
+    legacyMax,
+  );
+  return sanitizeMagnifierWidthRatio(legacyWidth / width);
+}
+
+/**
+ * Pick the stored phone override, falling back to a legacy `magnifierScale`
+ * migration only when no new width ratio is present.
+ */
+export function migrateMagnifierWidthRatio(
+  viewport: Size,
+  size: MagnifierSize,
+  storedWidthRatio: unknown,
+  storedLegacyScale: unknown,
+): number | null {
+  const ratio = sanitizeMagnifierWidthRatio(storedWidthRatio);
+  if (ratio !== null) return ratio;
+  return legacyMagnifierWidthRatio(viewport, size, storedLegacyScale);
+}
+
+export interface GripTap {
+  point: Point;
+  at: number;
+}
+
+/** Detect the second tap of a double-tap on the grip without native dblclick. */
+export function isGripDoubleTap(
+  previous: GripTap | null,
+  point: Point,
+  now: number,
+): boolean {
+  if (!previous) return false;
+  if (!Number.isFinite(now) || !Number.isFinite(previous.at)) return false;
+  const elapsed = now - previous.at;
+  if (elapsed < 0 || elapsed > GRIP_DOUBLE_TAP_MS) return false;
+  const dx = finite(point.x, 0) - finite(previous.point.x, 0);
+  const dy = finite(point.y, 0) - finite(previous.point.y, 0);
+  return Math.hypot(dx, dy) <= GRIP_DOUBLE_TAP_DISTANCE;
 }
 
 /**

@@ -30,7 +30,22 @@
     type ConnectOptions,
   } from "./lib/client";
   import { mediaUrl } from "./lib/media";
+  import { shouldFallbackFromRtc, mapWsVideoPhase } from "./lib/mediaFallback";
+  import { MediaRace, shouldRaceVideo } from "./lib/mediaRace";
+  import { allowsWsVideo, isIosWebKit } from "./lib/platform";
+  import { WsVideoController, type WsVideoStats, type WsVideoSurface } from "./lib/wsVideo";
+  import { WsMicController, WsMicError } from "./lib/wsMic";
+  import { legacyControlAck, parseControlConfig } from "./lib/control";
   import type { ComboKey } from "./lib/keyboard";
+  import {
+    formatShortcut,
+    loadShortcuts,
+    sanitizeShortcutConfig,
+    sanitizeShortcuts,
+    saveShortcuts,
+    sendShortcut,
+    type ShortcutBinding,
+  } from "./lib/shortcuts";
   import {
     HISTORY_FONT_PX,
     isHistoryFont,
@@ -61,13 +76,15 @@
   } from "./lib/attachments";
   import AppsPanel from "./components/AppsPanel.svelte";
   import KeyboardDrawer from "./components/KeyboardDrawer.svelte";
+  import ShortcutsEditor from "./components/ShortcutsEditor.svelte";
   import HistoryStrip from "./components/HistoryStrip.svelte";
   import HistorySheet from "./components/HistorySheet.svelte";
   import VideoViewer from "./components/VideoViewer.svelte";
   import {
     DEFAULT_MAGNIFIER_SIZE,
-    sanitizeMagnifierScale,
+    sanitizeLegacyMagnifierScale,
     sanitizeMagnifierSize,
+    sanitizeMagnifierWidthRatio,
     sanitizeVideoCursor,
     type MagnifierSize,
     type VideoCursor,
@@ -103,19 +120,31 @@
     type FoundServer,
   } from "./lib/discovery";
   import {
+    attemptAddresses,
     candidateFromKnown,
     pickAutoTarget,
     rankTargets,
-    tryAddresses,
     withTimeout,
     type Candidate,
   } from "./lib/connection";
   import {
+    connectionChangeAction,
+    connectionSignatureKey,
+    isDuplicateVisibilityResume,
+    isFatalConnectError,
+    isIdentityMismatch,
+    isInvalidTokenError,
+    isTransportSwitch,
+    networkInterruptionAction,
     nextDelay,
     pairingDelay,
     pairingRetriesLeft,
+    parseConnectionSignature,
+    shouldForceFreshSession,
     shouldReconnect,
     shouldWakeOnDiscovery,
+    visibilityResumeAction,
+    type NetworkSignature,
   } from "./lib/reconnect";
   import {
     DEFAULT_HUD,
@@ -136,7 +165,9 @@
     haptics: boolean;
     /** Row font size of the ambient history list. */
     historyFont: HistoryFont;
-    /** Phone-local magnifier size multiplier (0.6–1.8). */
+    /** Phone-local custom magnifier width as a fraction of the frame width. */
+    magnifierWidthRatio: number | null;
+    /** Legacy phone-local multiplier, kept only until it is migrated. */
     magnifierScale: number;
   }
 
@@ -152,6 +183,7 @@
     scrollRail: true,
     haptics: true,
     historyFont: "m",
+    magnifierWidthRatio: null,
     magnifierScale: 1,
   };
 
@@ -191,6 +223,11 @@
   let ctrl = $state(false);
   let alt = $state(false);
   let shift = $state(false);
+  // Phone-local custom shortcut mappings; never synced with the PC.
+  let shortcuts = $state<ShortcutBinding[]>(loadShortcuts());
+  // PC-configured mappings pushed over `config {key:"shortcuts"}`; memory only.
+  let pcShortcuts = $state<ShortcutBinding[]>([]);
+  let shortcutsOpen = $state(false);
   const pad = new TouchpadTracker();
   let pointerConfig = $state<PointerConfig>(DEFAULT_POINTER);
   const motion = new PointerMotion(DEFAULT_POINTER);
@@ -201,6 +238,9 @@
   let padSpeed = 0;
   let padTouched = $state(false);
   let padEl = $state<HTMLElement | undefined>(undefined);
+  // While the loupe grip is being dragged the whole touchpad is suspended so
+  // no held or new finger can send input to the computer.
+  let padSuspended = false;
   const activePointers = new Set<number>();
   let finger = $state({ x: 0, y: 0, show: false, two: false });
   let ripples = $state<RippleItem[]>([]);
@@ -221,6 +261,29 @@
   let reconnectAttempts = 0;
   let reconnectNextAt = $state(0);
   let manualClose = false;
+  // Attempt token: an aborted/superseded connect must not touch the state of
+  // the attempt that replaced it (including the shared `connecting` flag).
+  let connectAttempt = 0;
+  let attemptStartedAt = 0;
+  let networkOffline = $state(
+    typeof navigator !== "undefined" && navigator.onLine === false,
+  );
+  let sawOfflineTransition = false;
+  let networkChanged = false;
+  let networkSignature = readNetworkSignature();
+  let connectionChangeTimer: ReturnType<typeof setTimeout> | null = null;
+  let visibilityResumeAt = 0;
+  const CONNECTION_CHANGE_DEBOUNCE_MS = 300;
+  // Video intent survives a control reconnect (not a page reload); mic does
+  // not (privacy rule: the phone mic stays off until explicitly enabled).
+  let videoReconnectIntent = false;
+  let videoReconnectPk = "";
+  let wsVideoRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let wsVideoRetryAttempts = 0;
+  let wsMicRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let wsMicRetryAttempts = 0;
+  const WS_VIDEO_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
+  const WS_MIC_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 10_000] as const;
 
   // A live session whose transport dropped. The UI keeps the pad and draft;
   // inputs are disabled through `connected`.
@@ -247,6 +310,9 @@
   let historyEntries = $state<HistoryItem[]>([]);
 
   let leaseBlocked = $state(false);
+  /** Desktop owns the control lease: phone input is paused but the session stays. */
+  let desktopControlling = $state(false);
+  let controlLabel = $state("");
   let inputWarning = $state("");
   let apps = $state<AppShortcut[]>([]);
   let appBusy = $state("");
@@ -264,6 +330,8 @@
   let videoDetail = $state("");
   let videoStats = $state<RtcVideoStats | null>(null);
   let videoStream = $state<MediaStream | null>(null);
+  let videoSurface = $state<HTMLCanvasElement | HTMLVideoElement | null>(null);
+  let videoSurfaceSize = $state<{ width: number; height: number } | null>(null);
   let videoCursor = $state<VideoCursor | null>(null);
   let magnifierSize = $state<MagnifierSize>(DEFAULT_MAGNIFIER_SIZE);
   // Single magnifier switch: off by default; when on it follows the PC
@@ -288,9 +356,498 @@
   let rtcActiveClient: PalmpadClient | null = null;
   let rtcReconcileEpoch = 0;
 
+  // WebSocket media fallback: one controller per capability, enabled only
+  // after a transport-level RTC failure (or when WebRTC is unsupported).
+  let videoFallback = false;
+  let micFallback = false;
+  /** Control session that has permanently switched its media plane to WS. */
+  let rtcFallbackClient: PalmpadClient | null = null;
+  let wsVideo: WsVideoController | null = null;
+  let wsMic: WsMicController | null = null;
+  let wsVideoStats: WsVideoStats | null = null;
+
+  /**
+   * Pre-warmed WS video candidate. Its callbacks only touch this object until
+   * `promoteWsCandidate` copies the latest state into the global UI.
+   */
+  interface WsVideoCandidate {
+    client: PalmpadClient;
+    controller: WsVideoController;
+    promoted: boolean;
+    failed: boolean;
+    error?: string;
+    surface: HTMLCanvasElement | HTMLVideoElement | null;
+    surfaceSize: { width: number; height: number } | null;
+    phase: string;
+    detail: string;
+    stats: WsVideoStats | null;
+    startPromise: Promise<void>;
+  }
+  let wsCandidate: WsVideoCandidate | null = null;
+  let raceToken = 0;
+  /** Set while enterMediaFallback stops RTC, so `closed` cannot overwrite WS. */
+  let enteringFallback = false;
+  /**
+   * iOS WebKit can wedge its GPU/compositor process on the WS H.264 path and
+   * freeze the page. There, video stays RTC-only: no WS race candidate and no
+   * automatic WS video fallback. Audio/mic fallback is unaffected.
+   */
+  const iosNoWsVideo = isIosWebKit(
+    typeof navigator === "undefined" ? null : navigator,
+  );
+  /** WS video is only usable when the platform allows it. */
+  function wsVideoAllowed(): boolean {
+    return allowsWsVideo(iosNoWsVideo);
+  }
+
+  /** Discard a candidate without touching the promoted UI. */
+  function discardWsCandidate(reason: string): void {
+    const candidate = wsCandidate;
+    wsCandidate = null;
+    if (!candidate) return;
+    try {
+      candidate.controller.stop(reason);
+    } catch {
+      // Already stopped.
+    }
+  }
+
+  /** Stop/ignore a race and any candidate it may have started. */
+  function cancelRace(reason = "cancelled"): void {
+    race.cancel();
+    raceToken = 0;
+    discardWsCandidate(reason);
+  }
+
+  /** End the race without discarding a candidate that fallback can promote. */
+  function endRaceKeepCandidate(): void {
+    race.cancel();
+    raceToken = 0;
+  }
+
+  const race = new MediaRace({
+    onStartCandidate: () => {
+      const current = client;
+      if (
+        !current ||
+        !connected ||
+        !videoOpen ||
+        videoFallback ||
+        !wsVideoAllowed() ||
+        !supportsWsMedia() ||
+        current === rtcFallbackClient ||
+        wsCandidate
+      ) return;
+      const candidate: WsVideoCandidate = {
+        client: current,
+        controller: null as unknown as WsVideoController,
+        promoted: false,
+        failed: false,
+        surface: null,
+        surfaceSize: null,
+        phase: "idle",
+        detail: "",
+        stats: null,
+        startPromise: Promise.resolve(),
+      };
+      candidate.controller = createWsVideoController(current, candidate);
+      wsCandidate = candidate;
+      candidate.startPromise = candidate.controller.start();
+      void candidate.startPromise.catch(() => {
+        if (wsCandidate === candidate && !candidate.promoted) {
+          candidate.failed = true;
+          race.markCandidateFailed(raceToken);
+          discardWsCandidate("candidate_failed");
+        }
+      });
+    },
+    onPromoteFallback: (reason) => {
+      const current = client;
+      if (
+        !current ||
+        !connected ||
+        !videoOpen ||
+        videoFallback ||
+        !wsVideoAllowed() ||
+        !supportsWsMedia() ||
+        current === rtcFallbackClient
+      ) return;
+      // The race is over; clear its token without discarding the candidate we
+      // are about to promote.
+      endRaceKeepCandidate();
+      enterMediaFallback(current, reason);
+    },
+    onCancelCandidate: (reason) => {
+      discardWsCandidate(reason);
+    },
+  });
+
+  function supportsWsMedia(): boolean {
+    return client?.supports("ws_media") === true;
+  }
+
+  /**
+   * Whether a transport-level RTC failure may move this session to the WS
+   * media lane. On iOS the video lane is unavailable, so a video-only session
+   * keeps the normal failure UI instead of tearing RTC down for nothing.
+   */
+  function canEnterMediaFallback(): boolean {
+    return wsVideoAllowed() || audioRtcDesired || micWanted;
+  }
+
+  function isBusinessMediaMessage(message: string): boolean {
+    return /permission|denied|not allowed|拒绝|权限|不支持|unsupported|revoked|superseded|not_ready|mic_insecure|mic_unsupported|audio_unavailable|scope/i.test(
+      message,
+    );
+  }
+
+  function isMicTransportError(cause: unknown): boolean {
+    if (cause instanceof WsMicError) {
+      return (
+        cause.code === "transport" ||
+        cause.code === "mic_request_failed" ||
+        cause.code === "mic_failed"
+      );
+    }
+    const message = cause instanceof Error ? cause.message : String(cause);
+    if (isBusinessMediaMessage(message)) return false;
+    return /连接已关闭|连接出错|无法打开|关闭|timed out|timeout|not connected|request failed|connection closed|disconnected/i.test(
+      message,
+    );
+  }
+
+  function clearWsVideoRetry(reset = true): void {
+    if (wsVideoRetryTimer) {
+      clearTimeout(wsVideoRetryTimer);
+      wsVideoRetryTimer = null;
+    }
+    if (reset) wsVideoRetryAttempts = 0;
+  }
+
+  /** Same control session: retry a WS video transport drop with bounded backoff. */
+  function maybeRetryWsVideo(current: PalmpadClient, reason: string): void {
+    if (manualClose) return;
+    if (!videoOpen || current !== client || !connected || !supportsWsMedia()) return;
+    if (isBusinessMediaMessage(reason)) return;
+    if (wsVideoRetryAttempts >= WS_VIDEO_RETRY_DELAYS_MS.length) {
+      clearWsVideoRetry(true);
+      stopWsVideo("retry_exhausted");
+      if (videoOpen) {
+        videoPhase = "failed";
+        videoDetail = "屏幕连接已断开，请重试";
+      }
+      return;
+    }
+    if (wsVideoRetryTimer) return;
+    const delay = WS_VIDEO_RETRY_DELAYS_MS[wsVideoRetryAttempts];
+    wsVideoRetryAttempts += 1;
+    wsVideoRetryTimer = setTimeout(() => {
+      wsVideoRetryTimer = null;
+      if (manualClose || !videoOpen || current !== client || !connected || !supportsWsMedia()) {
+        return;
+      }
+      if (!videoFallback && rtc.currentPhase === "playing") return;
+      const dead = wsVideo;
+      wsVideo = null;
+      wsVideoStats = null;
+      videoFallback = false;
+      if (dead) {
+        try {
+          dead.stop("retry");
+        } catch {
+          // Already stopped.
+        }
+      }
+      discardWsCandidate("retry");
+      videoPhase = "starting";
+      videoDetail = "";
+      void startWsFallback(current, true, micWanted).catch(() => {
+        // startWsFallback reports per-capability failures.
+      });
+    }, delay);
+  }
+
+  function clearWsMicRetry(reset = true): void {
+    if (wsMicRetryTimer) {
+      clearTimeout(wsMicRetryTimer);
+      wsMicRetryTimer = null;
+    }
+    if (reset) wsMicRetryAttempts = 0;
+  }
+
+  /** Same control session: retry a phone-mic transport drop while intent stays on. */
+  function maybeRetryWsMic(current: PalmpadClient, reason: unknown): void {
+    if (manualClose) return;
+    if (!micWanted || current !== client || !connected || !supportsWsMedia()) return;
+    if (!isMicTransportError(reason)) return;
+    if (wsMicRetryAttempts >= WS_MIC_RETRY_DELAYS_MS.length) {
+      clearWsMicRetry(true);
+      stopWsMic();
+      micWanted = false;
+      micState = "error";
+      micDetail = "麦克风连接已断开，请重试";
+      error = micDetail;
+      return;
+    }
+    if (wsMicRetryTimer) return;
+    const delay = WS_MIC_RETRY_DELAYS_MS[wsMicRetryAttempts];
+    wsMicRetryAttempts += 1;
+    micState = "starting";
+    micDetail = "";
+    error = "";
+    wsMicRetryTimer = setTimeout(() => {
+      wsMicRetryTimer = null;
+      if (manualClose || !micWanted || current !== client || !connected || !supportsWsMedia()) {
+        return;
+      }
+      if (typeof window !== "undefined" && window.isSecureContext === false) return;
+      const dead = wsMic;
+      wsMic = null;
+      micFallback = false;
+      if (dead) {
+        try {
+          dead.stop();
+        } catch {
+          // Already stopped.
+        }
+      }
+      micState = "starting";
+      micDetail = "";
+      void startWsFallback(current, false, true).catch(() => {
+        // startWsFallback reports per-capability failures.
+      });
+    }, delay);
+  }
+
+  function stopWsVideo(reason = "stopped"): void {
+    // A candidate may exist without a promoted wsVideo; stop it too.
+    discardWsCandidate(reason);
+    const controller = wsVideo;
+    wsVideo = null;
+    wsVideoStats = null;
+    videoFallback = false;
+    if (controller) controller.stop(reason);
+  }
+
+  /** Build a WS video controller whose callbacks are candidate-safe. */
+  function createWsVideoController(
+    current: PalmpadClient,
+    candidate: WsVideoCandidate | null,
+  ): WsVideoController {
+    // Candidate callbacks stay valid after promotion: the controller is now
+    // the active wsVideo. Reject only stale/failed/replaced candidates.
+    const live = () => wsCandidate === candidate && candidate !== null && !candidate.failed;
+    const promoted = () =>
+      candidate !== null &&
+      candidate.promoted &&
+      !candidate.failed &&
+      wsVideo === candidate.controller &&
+      videoFallback;
+    const candidateLive = () => live() || promoted();
+    const isLive = () =>
+      candidate ? candidateLive() : videoFallback && wsVideo !== null;
+    const applySurface = (next: WsVideoSurface | null) => {
+      const element = next?.element ?? null;
+      const size = next ? { width: next.width, height: next.height } : null;
+      const changed =
+        element !== videoSurface ||
+        !!size !== !!videoSurfaceSize ||
+        (size && videoSurfaceSize &&
+          (size.width !== videoSurfaceSize.width || size.height !== videoSurfaceSize.height));
+      if (!changed) return;
+      videoSurface = element;
+      videoSurfaceSize = size;
+      // Only clear pointer telemetry when the render surface itself or its
+      // resolution changes, not on every deduped frame notification.
+      if (element && changed) videoCursor = null;
+    };
+    const applyPhase = (phase: string, detail: string | undefined) => {
+      const mapped = mapWsVideoPhase(phase, detail);
+      if (mapped.failed) videoPhase = "failed";
+      else videoPhase = phase as typeof videoPhase;
+      if (mapped.detail !== undefined) videoDetail = mapped.detail;
+      else if (detail !== undefined) videoDetail = detail;
+    };
+    const applyStats = (stats: WsVideoStats) => {
+      wsVideoStats = stats;
+      videoStats = stats as unknown as typeof videoStats;
+    };
+    const applyError = (message: string) => {
+      if (videoPhase !== "playing" && videoPhase !== "failed") videoPhase = "failed";
+      videoDetail = message;
+      error = message;
+    };
+    let controllerRef: WsVideoController | null = null;
+    const active = () => wsVideo !== null && wsVideo === controllerRef;
+    const maybeRetry = (phase: string, detail?: string) => {
+      if (phase === "playing") {
+        wsVideoRetryAttempts = 0;
+        return;
+      }
+      if (phase === "error") {
+        if (active() || (candidate?.promoted && candidate.controller === controllerRef)) {
+          maybeRetryWsVideo(current, detail ?? "视频传输中断");
+        }
+        return;
+      }
+      if (phase === "closed") {
+        const reason = detail ?? "closed";
+        if (
+          reason === "server_closed" ||
+          reason === "transport_error" ||
+          reason === "connection_failed"
+        ) {
+          if (active() || (candidate?.promoted && candidate.controller === controllerRef)) {
+            maybeRetryWsVideo(current, reason);
+          }
+        }
+      }
+    };
+    controllerRef = new WsVideoController({
+      controlUrl: current.url ?? "",
+      handshakeHash: current.handshakeHash() ?? new Uint8Array(),
+      client: current,
+      onSurface: (next) => {
+        if (candidate) {
+          if (!candidateLive()) return;
+          candidate.surface = next?.element ?? null;
+          candidate.surfaceSize = next ? { width: next.width, height: next.height } : null;
+          if (candidate.promoted) applySurface(next);
+          return;
+        }
+        if (!isLive()) return;
+        applySurface(next);
+      },
+      createMediaSource: () => {
+        const globals = globalThis as unknown as {
+          ManagedMediaSource?: new () => MediaSource;
+          MediaSource?: new () => MediaSource;
+        };
+        const Source = globals.ManagedMediaSource ?? globals.MediaSource;
+        return Source ? (new Source() as unknown as import("./lib/wsVideo").MediaSourceLike) : null;
+      },
+      onPhase: (phase, detail) => {
+        if (candidate) {
+          if (!candidateLive()) return;
+          candidate.phase = phase;
+          candidate.detail = detail ?? "";
+          if (candidate.promoted) {
+            applyPhase(phase, detail);
+            maybeRetry(phase, detail);
+          }
+          return;
+        }
+        if (!isLive()) return;
+        applyPhase(phase, detail);
+        if (active()) maybeRetry(phase, detail);
+      },
+      onStats: (stats) => {
+        if (candidate) {
+          if (!candidateLive()) return;
+          candidate.stats = stats;
+          if (candidate.promoted) applyStats(stats);
+          return;
+        }
+        if (!isLive()) return;
+        applyStats(stats);
+      },
+      onError: (message) => {
+        if (candidate) {
+          if (!candidateLive()) return;
+          candidate.error = message;
+          candidate.failed = true;
+          if (candidate.promoted) {
+            applyError(message);
+            maybeRetryWsVideo(current, message);
+          }
+          // A failed pre-warm candidate is never promoted later; clear it.
+          if (!candidate.promoted && wsCandidate === candidate) {
+            race.markCandidateFailed(raceToken);
+            discardWsCandidate("candidate_error");
+          }
+          return;
+        }
+        if (!isLive()) return;
+        applyError(message);
+        if (active()) maybeRetryWsVideo(current, message);
+      },
+    });
+    return controllerRef;
+  }
+
+  /** Promote the pre-warmed candidate instead of creating a second controller. */
+  function promoteWsCandidate(current: PalmpadClient, message: string): boolean {
+    const candidate = wsCandidate;
+    if (
+      !candidate ||
+      candidate.client !== current ||
+      candidate.failed ||
+      candidate.promoted ||
+      videoFallback
+    ) {
+      return false;
+    }
+    candidate.promoted = true;
+    wsCandidate = null;
+    wsVideo = candidate.controller;
+    wsVideoStats = candidate.stats;
+    videoFallback = true;
+    videoCursor = null;
+    videoStream = null;
+    if (candidate.surface !== null || candidate.surfaceSize !== null) {
+      videoSurface = candidate.surface;
+      videoSurfaceSize = candidate.surfaceSize;
+    }
+    // Do not write a transient idle/closed candidate phase back to the UI;
+    // those are pre-start states, not a real playback status.
+    if (candidate.phase && candidate.phase !== "idle" && candidate.phase !== "closed") {
+      const mapped = mapWsVideoPhase(candidate.phase, candidate.detail);
+      if (mapped.failed) videoPhase = "failed";
+      else videoPhase = candidate.phase as typeof videoPhase;
+      if (mapped.detail !== undefined) videoDetail = mapped.detail;
+      else if (candidate.detail) videoDetail = candidate.detail;
+    }
+    if (candidate.stats) videoStats = candidate.stats as unknown as typeof videoStats;
+    // Keep the candidate's own detail/error; the race timeout message is only
+    // diagnostic and must not overwrite a more specific phase detail.
+    if (message && !videoDetail) videoDetail = message;
+    // The controller's start promise may still reject after promotion; handle
+    // it here so late failures do not become unhandled rejections.
+    void candidate.startPromise.catch(() => {
+      if (wsVideo === candidate.controller) stopWsVideo();
+      if (videoOpen) {
+        videoPhase = "failed";
+        videoDetail = "WebSocket 视频连接失败，请重试";
+      }
+    });
+    return true;
+  }
+
+  function stopWsMic(): void {
+    wsMic?.stop();
+    wsMic = null;
+    micFallback = false;
+  }
+
+  function resetFallbacks(): void {
+    enteringFallback = false;
+    clearWsVideoRetry();
+    clearWsMicRetry();
+    cancelRace("reset");
+    stopWsVideo();
+    stopWsMic();
+    videoFallback = false;
+    micFallback = false;
+    rtcFallbackClient = null;
+  }
+
   const audioRtcBridge: AudioRtcBridge = {
     available: () =>
-      connected && client !== null && supportsRtc() && rtcStatus?.audio === true,
+      connected &&
+      client !== null &&
+      client !== rtcFallbackClient &&
+      supportsRtc() &&
+      rtcStatus?.audio === true,
     start: async () => {
       audioRtcDesired = true;
       try {
@@ -377,9 +934,19 @@
     void dictation.toggle(client, connected);
   }
 
+  /** RTC is really playing video (not just a track) → cancel the race. */
+  function checkRtcVideoReady(): void {
+    if (raceToken === 0 || videoFallback || enteringFallback) return;
+    if (rtc.currentPhase !== "playing") return;
+    if (!videoOpen || videoStream === null) return;
+    const token = raceToken;
+    raceToken = 0;
+    race.rtcVideoReady(token);
+  }
+
   const rtc = new RtcController({
     onPhase: (phase, detail) => {
-      if (videoOpen) {
+      if (videoOpen && !videoFallback && !enteringFallback) {
         videoPhase = phase;
         if (detail !== undefined) videoDetail = detail;
       }
@@ -392,23 +959,64 @@
           micState = "on";
           micDetail = "";
         }
+        checkRtcVideoReady();
       }
     },
     onVideoTrack: (track) => {
-      if (videoOpen) {
+      if (videoOpen && !videoFallback && !enteringFallback) {
         videoCursor = null;
         videoStream = new MediaStream([track]);
       }
+      checkRtcVideoReady();
     },
     onAudioTrack: (track) => {
       audio.attachRtcTrack(new MediaStream([track]));
     },
     onStats: (stats) => {
-      if (videoOpen) videoStats = stats;
+      if (videoOpen && !videoFallback && !enteringFallback) videoStats = stats;
     },
     onStopped: (reason) => {
+      const current = client;
       const hadVideo = videoOpen;
       const hadMic = micWanted || micState === "starting" || micState === "on";
+      const message = rtcStopReasonText(reason, hadMic, hadVideo);
+      const transportFailure = shouldFallbackFromRtc(reason, message);
+      // A host-reported transport failure must take the same WS fallback path.
+      if (
+        transportFailure &&
+        canEnterMediaFallback() &&
+        current &&
+        connected &&
+        supportsWsMedia() &&
+        current !== rtcFallbackClient
+      ) {
+        const handled = raceRtcFailure(reason, message, current);
+        if (handled) return;
+        cancelRace("rtc_stopped");
+        enterMediaFallback(current, message);
+        return;
+      }
+      if (transportFailure && hadVideo && !wsVideoAllowed()) {
+        // No WS video lane on this platform: keep the failed video UI instead
+        // of silently closing the panel.
+        cancelRace("rtc_stopped_no_ws_video");
+        audioRtcDesired = false;
+        micWanted = false;
+        micState = "off";
+        micDetail = "";
+        rtcReconcileEpoch += 1;
+        rtcSessionKey = "";
+        rtcActiveClient = null;
+        videoStream = null;
+        videoCursor = null;
+        videoStats = null;
+        videoPhase = "failed";
+        videoDetail = message;
+        notice = message;
+        audio.onRtcFailure(message);
+        return;
+      }
+      cancelRace("rtc_stopped_business");
       audioRtcDesired = false;
       micWanted = false;
       if (reason === "mic_failed" || reason === "mic_unavailable") {
@@ -431,11 +1039,30 @@
       rtcSessionKey = "";
       rtcActiveClient = null;
       resetVideoView();
-      const message = rtcStopReasonText(reason, hadMic, hadVideo);
-      notice = message;
-      audio.onRtcFailure(message);
+      const failureMessage = rtcStopReasonText(reason, hadMic, hadVideo);
+      notice = failureMessage;
+      audio.onRtcFailure(failureMessage);
     },
     onFailure: (code, message) => {
+      const current = client;
+      // Let the race promote a pre-warmed candidate (transport) or cancel it
+      // (business error); if no race is active, fall back synchronously.
+      const handled = raceRtcFailure(code, message, current);
+      if (handled) return;
+      if (
+        shouldFallbackFromRtc(code, message) &&
+        canEnterMediaFallback() &&
+        current &&
+        connected &&
+        supportsWsMedia() &&
+        current !== rtcFallbackClient
+      ) {
+        // No live race to promote; clear any leftover candidate before starting
+        // a fresh WS controller.
+        cancelRace("rtc_failure");
+        enterMediaFallback(current, message);
+        return;
+      }
       videoCursor = null;
       if (videoOpen) {
         videoPhase = "failed";
@@ -453,9 +1080,67 @@
     },
   });
 
+  /** Switch the current control session's still-wanted media to WS transport. */
+  function enterMediaFallback(current: PalmpadClient, message: string): void {
+    rtcFallbackClient = current;
+    // iOS never moves video to the WS lane (it can wedge the WebKit renderer),
+    // so only the capabilities that may use WS are handed to the fallback.
+    const wsVideoWanted = videoOpen && wsVideoAllowed();
+    if (videoOpen && !wsVideoWanted) {
+      videoPhase = "failed";
+      videoDetail = message;
+    }
+    // `rtc.stop(true)` emits `closed` synchronously, and startWsFallback's
+    // synchronous prefix sets the WS phase. Only that short window needs the
+    // guard: holding it until the async start settles would swallow real RTC
+    // phases after reconnect/device switch and outlive this session.
+    enteringFallback = true;
+    try {
+      videoStream = null;
+      rtc.stop(true);
+      rtcReconcileEpoch += 1;
+      rtcSessionKey = "";
+      rtcActiveClient = null;
+      videoCursor = null;
+      // Tell the audio controller RTC is gone so it moves to the WS audio lane.
+      audio.onRtcFailure(message);
+      void startWsFallback(current, wsVideoWanted, micWanted).catch(() => {
+        // startWsFallback reports per-capability failures.
+      });
+    } finally {
+      enteringFallback = false;
+    }
+  }
+
+  /** Report an RTC failure to the race; returns true if it handled the fallback. */
+  function raceRtcFailure(code: string, message: string, current: PalmpadClient | null): boolean {
+    if (raceToken === 0 || race.state !== "waiting") return false;
+    const token = raceToken;
+    raceToken = 0;
+    const transport = shouldFallbackFromRtc(code, message);
+    const canPromote =
+      transport &&
+      canEnterMediaFallback() &&
+      current !== null &&
+      connected &&
+      supportsWsMedia() &&
+      current !== rtcFallbackClient;
+    if (!canPromote) {
+      // promotion would be a no-op; cancel the race/candidate and let the
+      // normal failure UI handle it.
+      cancelRace("rtc_failed_no_fallback");
+      return false;
+    }
+    race.rtcFailure(token, true, message);
+    return true;
+  }
+
   function resetVideoView(): void {
+    cancelRace("reset_view");
     videoOpen = false;
     videoStream = null;
+    videoSurface = null;
+    videoSurfaceSize = null;
     videoCursor = null;
     videoStats = null;
     videoPhase = "idle";
@@ -471,6 +1156,7 @@
 
   function detachRtcMedia(): void {
     rtcReconcileEpoch += 1;
+    resetFallbacks();
     audioRtcDesired = false;
     micWanted = false;
     micState = "off";
@@ -479,6 +1165,131 @@
     rtcActiveClient = null;
     rtc.abort();
     resetVideoView();
+  }
+
+  /** Start WS media controllers for the capabilities that still want a stream. */
+  async function startWsFallback(
+    current: PalmpadClient,
+    videoWanted: boolean,
+    micDesired: boolean,
+  ): Promise<void> {
+    if (videoWanted && !wsVideoAllowed()) {
+      // iOS: never open the WS video lane; keep the normal failed UI and let
+      // the audio/mic fallback below proceed unchanged.
+      videoPhase = "failed";
+      videoDetail = "此设备不支持屏幕画面备用通道";
+      videoWanted = false;
+    }
+    if (!supportsWsMedia()) {
+      if (videoWanted) {
+        videoPhase = "failed";
+        videoDetail = "电脑端不支持 WebSocket 媒体兜底";
+      }
+      if (micDesired) {
+        micWanted = false;
+        micState = "error";
+        micDetail = MIC_UNAVAILABLE_MESSAGE;
+        error = micDetail;
+      }
+      return;
+    }
+    if (videoWanted && !videoFallback) {
+      // Reuse a pre-warmed candidate when it belongs to this client and has
+      // not failed; never create a second WsVideoController for the same lane.
+      if (promoteWsCandidate(current, "")) {
+        // The candidate's start promise is already handled.
+      } else {
+        discardWsCandidate("stale_candidate");
+        videoFallback = true;
+        videoPhase = "starting";
+        videoDetail = "";
+        const controller = createWsVideoController(current, null);
+        wsVideo = controller;
+        try {
+          await controller.start();
+          if (wsVideo === controller && videoFallback) {
+            wsVideoRetryAttempts = 0;
+          }
+        } catch (failure) {
+          // A late rejection from a controller that has been reset/replaced
+          // must not overwrite a new session's video state.
+          if (videoFallback && wsVideo === controller) {
+            const failureMessage =
+              failure instanceof Error ? failure.message : String(failure);
+            const failureCode =
+              (failure as { code?: unknown } | null)?.code;
+            stopWsVideo();
+            if (videoOpen) {
+              videoPhase = "failed";
+              videoDetail = failureMessage;
+              maybeRetryWsVideo(
+                current,
+                `${failureMessage} ${typeof failureCode === "string" ? failureCode : ""}`,
+              );
+            }
+          }
+        }
+      }
+      // The session may have been detached or replaced while the video
+      // ticket/socket was starting; never start the mic for a stale session.
+      if (current !== client || !connected) return;
+      if (!videoFallback || wsVideo === null) return;
+    }
+    if (micDesired && !micFallback) {
+      if (current !== client || !connected) return;
+      micFallback = true;
+      micState = "starting";
+      const controller = new WsMicController({
+        controlUrl: current.url ?? "",
+        handshakeHash: current.handshakeHash() ?? new Uint8Array(),
+        client: current,
+        onState: (state) => {
+          if (!micFallback || wsMic !== controller) return;
+          if (state === "capturing") {
+            wsMicRetryAttempts = 0;
+            micState = "on";
+            micDetail = "";
+          } else if (state === "error") {
+            micState = "error";
+          }
+        },
+        onError: (message) => {
+          if (!micFallback || wsMic !== controller) return;
+          if (micWanted && isMicTransportError(message)) {
+            micDetail = "";
+            error = "";
+            maybeRetryWsMic(current, message);
+            return;
+          }
+          micState = "error";
+          micDetail = message;
+          error = message;
+        },
+      });
+      wsMic = controller;
+      try {
+        await controller.start();
+      } catch (failure) {
+        // Ignore late failures from a controller no longer owned by this
+        // session: reset/device switch may have started a new mic lane.
+        if (!micFallback || wsMic !== controller) return;
+        const failureMessage =
+          failure instanceof Error ? failure.message : String(failure);
+        const transport = isMicTransportError(failure);
+        stopWsMic();
+        if (transport && micWanted && current === client && connected) {
+          micState = "starting";
+          micDetail = "";
+          error = "";
+          maybeRetryWsMic(current, failure);
+        } else {
+          micWanted = false;
+          micState = "error";
+          micDetail = failureMessage;
+          error = micDetail;
+        }
+      }
+    }
   }
 
   /**
@@ -491,6 +1302,7 @@
     const audioWanted = audioRtcDesired;
     const micDesired = micWanted;
     if (!videoWanted && !audioWanted && !micDesired) {
+      cancelRace("no_media");
       rtc.stop(true);
       rtcSessionKey = "";
       rtcActiveClient = null;
@@ -500,8 +1312,30 @@
     if (!current || !connected) {
       throw new Error("控制连接未就绪");
     }
-    if (!supportsRtc()) {
-      throw new Error("当前浏览器不支持 WebRTC 媒体通道");
+    // A session that already fell back stays on WS: never race a fresh RTC
+    // attempt against running WS streams.
+    if (current === rtcFallbackClient) {
+      return startWsFallback(current, videoWanted, micDesired);
+    }
+    // Browsers without WebRTC go straight to WS when the host supports it.
+    // With WebRTC available, keep trying RTC even on an old host that does
+    // not advertise `ws_media`; only a transport failure switches to WS.
+    if (!supportsRtc() && supportsWsMedia()) {
+      cancelRace("no_rtc");
+      return startWsFallback(current, videoWanted, micDesired);
+    }
+    if (!supportsRtc() && !supportsWsMedia()) {
+      if (videoWanted) {
+        videoPhase = "failed";
+        videoDetail = "当前浏览器不支持 WebRTC，电脑端也不支持 WebSocket 媒体兜底";
+      }
+      if (micDesired) {
+        micWanted = false;
+        micState = "error";
+        micDetail = MIC_UNAVAILABLE_MESSAGE;
+        error = micDetail;
+      }
+      return;
     }
     const key = `${videoWanted ? "v" : ""}${audioWanted ? "a" : ""}${micDesired ? "m" : ""}`;
     if (
@@ -520,11 +1354,33 @@
       }
       return;
     }
+    // Compute this before overwriting rtcSessionKey: a renegotiation of an
+    // existing RTC session (mic/audio toggle) must never start a second race.
+    const hadActiveSession =
+      rtcSessionKey !== "" &&
+      rtcActiveClient === current &&
+      rtc.currentPhase !== "idle" &&
+      rtc.currentPhase !== "closed" &&
+      rtc.currentPhase !== "failed";
+    const shouldRace = shouldRaceVideo(
+      videoWanted,
+      hadActiveSession,
+      supportsRtc(),
+      supportsWsMedia(),
+      videoFallback,
+      current === rtcFallbackClient,
+      wsVideoAllowed(),
+    );
     rtcSessionKey = key;
     rtcActiveClient = current;
     if (videoWanted) {
       videoPhase = "starting";
       videoDetail = "";
+      if (shouldRace) {
+        // Only a brand-new RTC video session races a short WS pre-warm.
+        cancelRace("new_session");
+        raceToken = race.start();
+      }
     }
     try {
       await rtc.start(current, {
@@ -581,6 +1437,28 @@
           videoDetail = videoFailureDetail(failure);
         }
       }
+      if (
+        shouldFallbackFromRtc(code, message) &&
+        canEnterMediaFallback() &&
+        supportsWsMedia() &&
+        connected &&
+        current === client
+      ) {
+        // Transport-level RTC failure: restore the desired state and move the
+        // still-wanted capabilities to the WebSocket media lane.
+        micWanted = micDesired;
+        // `RtcController.fail()` already invoked `onFailure` synchronously,
+        // which may have promoted the race and entered the fallback before
+        // `rtc.start()` rejected. Never enter it a second time for the same
+        // client: a duplicate call starts the mic/controller twice.
+        if (current !== rtcFallbackClient) {
+          // Keep a valid pre-warmed candidate for startWsFallback to promote.
+          endRaceKeepCandidate();
+          enterMediaFallback(current, message);
+        }
+        return;
+      }
+      cancelRace("rtc_business_error");
       throw failure;
     }
   }
@@ -647,22 +1525,27 @@
       return;
     }
     if (!client || !connected) return;
-    if (!supportsRtc()) {
-      error = "当前浏览器不支持 WebRTC 屏幕视频";
+    if (!supportsRtc() && !supportsWsMedia()) {
+      error = "当前浏览器不支持屏幕视频通道";
       return;
     }
     error = "";
+    videoReconnectIntent = false;
+    videoReconnectPk = "";
+    clearWsVideoRetry(true);
     videoOpen = true;
     videoDetail = "";
     videoStats = null;
     videoStream = null;
+    videoSurface = null;
+    videoSurfaceSize = null;
     videoCursor = null;
     videoPhase = "starting";
     videoBottom = 0;
     try {
       await reconcileRtc();
     } catch (failure) {
-      if (videoOpen) {
+      if (videoOpen && !videoFallback) {
         videoPhase = "failed";
         videoDetail = videoFailureDetail(failure);
       }
@@ -670,6 +1553,10 @@
   }
 
   function closeVideo(): void {
+    videoReconnectIntent = false;
+    videoReconnectPk = "";
+    clearWsVideoRetry(true);
+    stopWsVideo();
     resetVideoView();
     videoStats = null;
     void reconcileRtc().catch(() => {
@@ -686,13 +1573,15 @@
       notice = "未连接电脑";
       return;
     }
-    if (rtcStatus?.mic !== true) return;
+    if (rtcStatus?.mic !== true && !supportsWsMedia()) return;
     haptic(6);
     if (micWanted || micState === "starting" || micState === "on") {
       micWanted = false;
       micState = "off";
       micDetail = "";
       error = "";
+      clearWsMicRetry(true);
+      stopWsMic();
       void reconcileRtc().catch(() => {
         // The remaining tracks (if any) surface their own failures.
       });
@@ -717,6 +1606,7 @@
       error = micDetail;
       return;
     }
+    clearWsMicRetry(true);
     micWanted = true;
     micState = "starting";
     const pending = reconcileRtc();
@@ -790,6 +1680,7 @@
     return Math.max(0, Math.ceil((reconnectNextAt - Date.now()) / 1000));
   });
   const paired = $derived(knownServers.length > 0);
+  const canRetry = $derived(pendingPairing !== null || knownServers.length > 0);
   const asrButtonTitle = $derived(
     dictationState === "recording"
       ? "点击停止并识别"
@@ -923,7 +1814,8 @@
         scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
         haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
         historyFont: isHistoryFont(parsed.historyFont) ? parsed.historyFont : "m",
-        magnifierScale: sanitizeMagnifierScale(parsed.magnifierScale),
+        magnifierWidthRatio: sanitizeMagnifierWidthRatio(parsed.magnifierWidthRatio),
+        magnifierScale: sanitizeLegacyMagnifierScale(parsed.magnifierScale),
       };
     } catch {
       return { ...DEFAULT_PREFS };
@@ -1043,8 +1935,19 @@
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onVisibility);
+    window.addEventListener("online", onNetworkOnline);
+    window.addEventListener("offline", onNetworkOffline);
+    const connection = navConnection();
+    connection?.addEventListener?.("change", onConnectionChange);
+    networkSignature = readNetworkSignature();
     // Closing or navigating away must release the phone microphone track.
-    const onPageHide = () => detachRtcMedia();
+    const onPageHide = () => {
+      videoReconnectIntent = false;
+      videoReconnectPk = "";
+      clearWsVideoRetry();
+      clearWsMicRetry();
+      detachRtcMedia();
+    };
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("beforeunload", onPageHide);
 
@@ -1054,6 +1957,10 @@
       if (padLongPressTimer) clearTimeout(padLongPressTimer);
       if (toastTimer) clearTimeout(toastTimer);
       if (fbTimer) clearTimeout(fbTimer);
+      if (connectionChangeTimer) {
+        clearTimeout(connectionChangeTimer);
+        connectionChangeTimer = null;
+      }
       clearReconnect();
       if (viewportRaf) cancelAnimationFrame(viewportRaf);
       window.removeEventListener("resize", scheduleViewport);
@@ -1062,6 +1969,9 @@
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onVisibility);
+      window.removeEventListener("online", onNetworkOnline);
+      window.removeEventListener("offline", onNetworkOffline);
+      connection?.removeEventListener?.("change", onConnectionChange);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("beforeunload", onPageHide);
       discoveryHandle?.stop();
@@ -1127,6 +2037,219 @@
     return `${native ? "PalmPad" : "PWA"} · ${platform}`.slice(0, 48);
   }
 
+  interface NavigatorConnectionLike {
+    type?: string;
+    effectiveType?: string;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  }
+
+  function navConnection(): NavigatorConnectionLike | null {
+    if (typeof navigator === "undefined") return null;
+    const connection = (
+      navigator as unknown as { connection?: NavigatorConnectionLike }
+    ).connection;
+    return connection ?? null;
+  }
+
+  function readNetworkSignature(): NetworkSignature {
+    return parseConnectionSignature(navConnection());
+  }
+
+  function mediaNeedsRebuild(): boolean {
+    return (
+      rtcFallbackClient !== null ||
+      videoFallback ||
+      micFallback ||
+      videoPhase === "failed" ||
+      audioStatus === "error" ||
+      audioStatus === "interrupted"
+    );
+  }
+
+  /** Invalidate the in-flight connect attempt and synchronously abort it. */
+  function abortPendingConnect(_reason = "aborted"): void {
+    connectAttempt += 1;
+    const current = client;
+    client = null;
+    connecting = false;
+    attemptStartedAt = 0;
+    if (!current) return;
+    try {
+      current.forceDrop(new Error("connection aborted"));
+    } catch {
+      try {
+        current.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+
+  /** Drop a live control session and immediately rebuild it from scratch. */
+  function rebuildControlSession(reason: string): void {
+    const current = client;
+    if (current && phase === "connected" && !linkDown) {
+      current.forceDrop(new Error(reason));
+    }
+    clearReconnect();
+    if (!manualClose) scheduleReconnect(true);
+  }
+
+  function handleNetworkSwitch(
+    previous: NetworkSignature,
+    next: NetworkSignature,
+  ): void {
+    if (manualClose) return;
+    const offline =
+      networkOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    const action = connectionChangeAction({
+      previous,
+      next,
+      offline,
+      phase,
+      linkDown,
+      mediaFallback: mediaNeedsRebuild(),
+    });
+    if (action === "ignore") return;
+    const switched = isTransportSwitch(previous, next);
+    reconnectAttempts = 0;
+    clearReconnect();
+    if (action === "abort-attempt") {
+      abortPendingConnect("connection changed");
+      phase = "closed";
+      linkDown = false;
+      sas = "";
+      sawOfflineTransition = false;
+      networkChanged = false;
+      status = pendingPairing ? "配对连接中断，正在重试…" : "连接中断，正在重试…";
+      scheduleReconnect(true);
+      return;
+    }
+    if (action === "rebuild") {
+      sawOfflineTransition = false;
+      networkChanged = false;
+      rebuildControlSession("connection changed");
+      return;
+    }
+    if (action === "probe") {
+      const current = client;
+      if (!current) return;
+      networkChanged = switched;
+      void current.probeAlive(1500).then((alive) => {
+        if (alive || manualClose) {
+          if (alive) networkChanged = false;
+          return;
+        }
+        if (client !== current || phase !== "connected" || linkDown) {
+          networkChanged = false;
+          return;
+        }
+        networkChanged = false;
+        sawOfflineTransition = false;
+        rebuildControlSession("network probe failed");
+      });
+      return;
+    }
+    // reconnect: a real transport switch while the session is already down.
+    sawOfflineTransition = false;
+    networkChanged = false;
+    scheduleReconnect(true);
+  }
+
+  function onNetworkOffline(): void {
+    if (manualClose) return;
+    networkOffline = true;
+    sawOfflineTransition = true;
+    reconnectAttempts = 0;
+    clearReconnect();
+    if (phase === "connected" && !linkDown && client) {
+      const current = client;
+      current.forceDrop(new Error("network offline"));
+    } else if (
+      networkInterruptionAction({
+        kind: "offline",
+        phase,
+        offline: true,
+      }) === "abort"
+    ) {
+      abortPendingConnect("network offline");
+      phase = "closed";
+      linkDown = false;
+      sas = "";
+    }
+    status = "网络已断开，等待网络恢复";
+    notice = "网络已断开，等待网络恢复";
+  }
+
+  function onNetworkOnline(): void {
+    networkOffline = false;
+    reconnectAttempts = 0;
+    clearReconnect();
+    void probeSaved();
+    if (manualClose) return;
+    const wasOffline = sawOfflineTransition;
+    const changed = networkChanged;
+    const media = mediaNeedsRebuild();
+    sawOfflineTransition = false;
+    networkChanged = false;
+    if (phase === "connected" && !linkDown && client) {
+      if (
+        shouldForceFreshSession({
+          phase,
+          linkDown,
+          offline: false,
+          sawOffline: wasOffline,
+          connectionChanged: changed,
+          mediaFallback: media,
+        })
+      ) {
+        rebuildControlSession("network changed");
+        return;
+      }
+      const current = client;
+      void current.probeAlive(1500).then((alive) => {
+        if (alive || manualClose) return;
+        if (client !== current || phase !== "connected" || linkDown) return;
+        rebuildControlSession("network probe failed");
+      });
+      audio.onVisible();
+      return;
+    }
+    if (phase === "connecting" || phase === "pairing") {
+      if (wasOffline || changed) {
+        abortPendingConnect("network online");
+        phase = "closed";
+        linkDown = false;
+        sas = "";
+        status = pendingPairing ? "配对连接中断，正在重试…" : "连接已断开，正在重试…";
+        scheduleReconnect(true);
+      }
+      return;
+    }
+    if (linkDown || phase === "closed") {
+      scheduleReconnect(true);
+    }
+  }
+
+  function onConnectionChange(): void {
+    if (connectionChangeTimer) clearTimeout(connectionChangeTimer);
+    connectionChangeTimer = setTimeout(() => {
+      connectionChangeTimer = null;
+      const next = readNetworkSignature();
+      const previous = networkSignature;
+      if (connectionSignatureKey(previous) === connectionSignatureKey(next)) return;
+      networkSignature = next;
+      if (manualClose) return;
+      const offline =
+        networkOffline ||
+        (typeof navigator !== "undefined" && navigator.onLine === false);
+      if (offline) return;
+      handleNetworkSwitch(previous, next);
+    }, CONNECTION_CHANGE_DEBOUNCE_MS);
+  }
+
   function clearReconnect(): void {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -1145,12 +2268,13 @@
       pairedCount: knownServers.length,
       hasPendingPairing: pendingPairing !== null,
       hidden: typeof document !== "undefined" && document.visibilityState !== "visible",
+      offline: networkOffline || (typeof navigator !== "undefined" && navigator.onLine === false),
     });
   }
 
   function scheduleReconnect(immediate = false): void {
     if (!canReconnect() || reconnectTimer) return;
-    const pairing = knownServers.length === 0 && pendingPairing !== null;
+    const pairing = pendingPairing !== null;
     if (pairing && pairingRetriesLeft(pairingRetries) <= 0) return;
     const delay = immediate
       ? 0
@@ -1171,7 +2295,7 @@
     if (!canReconnect()) return;
     // A first pairing retries the exact target the user picked; a paired
     // session prefers a live candidate and falls back to the latest success.
-    if (knownServers.length === 0 && pendingPairing) {
+    if (pendingPairing) {
       await connectTo(pendingPairing, { silent: true, background: true });
       return;
     }
@@ -1186,16 +2310,63 @@
 
   function onVisibility(): void {
     if (document.visibilityState !== "visible") {
-      // Leaving the page must not leave the PC's left button held down.
+      // Leaving the page must not leave the PC's left button held down. Media
+      // streams stay alive like the RTC/audio paths; pagehide/beforeunload
+      // tears them down when the page is actually going away.
+      visibilityResumeAt = 0;
       releaseDrag(true);
       return;
     }
-    if (manualClose) return;
+    const now = Date.now();
+    const duplicate = isDuplicateVisibilityResume({
+      now,
+      lastAt: visibilityResumeAt,
+    });
+    const offline =
+      networkOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    const elapsed = attemptStartedAt > 0 ? now - attemptStartedAt : 0;
+    const action = visibilityResumeAction({
+      visible: true,
+      manualClose,
+      offline,
+      phase,
+      elapsedMs: elapsed,
+      duplicate,
+    });
+    if (action === "none") return;
+    visibilityResumeAt = now;
+    if (action === "offline") {
+      notice = "网络已断开，等待网络恢复";
+      return;
+    }
+    if (action === "abort") {
+      // A pairing wait is never probed over the control lane: the server is
+      // blocked in approval and will not answer frames until `auth_ok`, so a
+      // foreground resume must only abort after the approval budget expires.
+      abortPendingConnect(
+        phase === "pairing" ? "visibility approval timeout" : "visibility stalled",
+      );
+      phase = "closed";
+      linkDown = false;
+      sas = "";
+      status = pendingPairing ? "配对连接中断，正在重试…" : "连接已断开，正在重试…";
+      scheduleReconnect(true);
+      return;
+    }
+    if (action === "wait") return;
     // A long background can leave the WebSocket half-open. Close it first so
     // the normal reconnect path builds a fresh session; the attach handler
-    // then restores audio without any prompt.
+    // then restores audio/video without any prompt.
     const dropped = phase === "connected" && !linkDown && client?.ensureAlive();
-    if (linkDown || phase === "closed") scheduleReconnect(true);
+    if (linkDown || phase === "closed") {
+      // Visibility is a fresh wake signal: skip any remaining backoff delay,
+      // but do not re-arm a timer that is already due.
+      if (!reconnectTimer || reconnectNextAt > now) {
+        clearReconnect();
+        scheduleReconnect(true);
+      }
+    }
     if (!dropped) audio.onVisible();
     void probeSaved();
   }
@@ -1248,6 +2419,9 @@
         hasPendingPairing: pendingPairing !== null,
         lastAttemptAt,
         now: Date.now(),
+        offline:
+          networkOffline ||
+          (typeof navigator !== "undefined" && navigator.onLine === false),
       })
     ) {
       return;
@@ -1301,6 +2475,21 @@
     };
   }
 
+  const INVALID_TOKEN_MESSAGE =
+    "二维码已过期或已被使用，请在电脑端刷新二维码后重新扫码";
+
+  function clearExpiredToken(): void {
+    token = "";
+    manualToken = "";
+    try {
+      if (typeof location !== "undefined" && location.hash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+    } catch {
+      // History API may be unavailable in embedded webviews.
+    }
+  }
+
   async function connectTo(
     candidate: Candidate,
     options: { token?: string; silent?: boolean; background?: boolean } = {},
@@ -1352,6 +2541,8 @@
       return;
     }
 
+    const attempt = ++connectAttempt;
+    attemptStartedAt = Date.now();
     connecting = true;
     manualClose = false;
     lastAttemptAt = Date.now();
@@ -1368,8 +2559,11 @@
       sas = "";
       latency = null;
       leaseBlocked = false;
+      desktopControlling = false;
+      controlLabel = "";
       inputWarning = "";
       apps = [];
+      pcShortcuts = [];
       asrHost = null;
       serverName = candidate.name && candidate.name !== "电脑" ? candidate.name : "PalmPad";
       linkDown = false;
@@ -1385,16 +2579,23 @@
     let sawSasThisAttempt = false;
 
     try {
-      const info = await tryAddresses(
+      const info = await attemptAddresses(
         attempts,
-        async (address) => {
-        serverHost = formatAddress(address.host, address.port);
-        serverTls = address.tls === true;
-        client?.close();
-        const current = new PalmpadClient();
-        client = current;
-        let established = false;
-        const connectOptions: ConnectOptions = {
+        {
+          attempt,
+          currentAttempt: () => connectAttempt,
+          createClient: () => new PalmpadClient(),
+          prepare: (address) => {
+            serverHost = formatAddress(address.host, address.port);
+            serverTls = address.tls === true;
+          },
+          installClient: (current) => {
+            client = current;
+          },
+          close: (current) => current.close(),
+          connect: async (address, current) => {
+            let established = false;
+            const connectOptions: ConnectOptions = {
           url: wsUrlFor(address.host, address.port, address.tls === true),
           token: connectToken,
           identity: stored!.identity,
@@ -1403,10 +2604,12 @@
           expectServerKey: expectedKey,
           deviceName: deviceName(),
           openTimeoutMs: 3000,
+          handshakeTimeoutMs: 8000,
+          approvalTimeoutMs: 125_000,
           handlers: {
             onSas: (code) => {
               // XX only (client.ts no longer reports SAS on IK reconnects).
-              if (client !== current) return;
+              if (client !== current || attempt !== connectAttempt) return;
               sawSasThisAttempt = true;
               sas = code;
               phase = "pairing";
@@ -1415,20 +2618,62 @@
             onState: (state) => {
               // A replaced client may still deliver its close; it must not
               // touch the session the app has already moved on to.
-              if (client !== current) return;
+              if (client !== current || attempt !== connectAttempt) return;
               if (state === "connected") {
+                resetFallbacks();
                 established = true;
                 phase = "connected";
                 linkDown = false;
                 status = "已连接";
                 error = "";
                 leaseBlocked = false;
+                desktopControlling = false;
+                controlLabel = "";
                 reconnectAttempts = 0;
                 pairingRetries = 0;
                 pendingPairing = null;
                 clearReconnect();
                 audio.attach(current, mediaUrl(wsUrl()));
+                if (videoReconnectIntent) {
+                  const nextPk = current.serverPublicKey
+                    ? toBase64Url(current.serverPublicKey)
+                    : candidate.pk;
+                  const samePc =
+                    !videoReconnectPk || !nextPk || nextPk === videoReconnectPk;
+                  videoReconnectIntent = false;
+                  videoReconnectPk = "";
+                  if (
+                    samePc &&
+                    (rtcStatus?.video === true || supportsWsMedia())
+                  ) {
+                    videoOpen = true;
+                    videoPhase = "starting";
+                    videoDetail = "";
+                    videoStats = null;
+                    videoStream = null;
+                    videoSurface = null;
+                    videoSurfaceSize = null;
+                    videoCursor = null;
+                    videoBottom = 0;
+                    clearWsVideoRetry(true);
+                    void reconcileRtc().catch((failure) => {
+                      if (videoOpen && !videoFallback) {
+                        videoPhase = "failed";
+                        videoDetail = videoFailureDetail(failure);
+                      }
+                    });
+                  }
+                }
               } else if (state === "closed" && established) {
+                if (videoOpen && !videoReconnectIntent) {
+                  videoReconnectIntent = true;
+                  videoReconnectPk =
+                    currentPk ||
+                    (current.serverPublicKey
+                      ? toBase64Url(current.serverPublicKey)
+                      : "");
+                }
+                resetFallbacks();
                 // Keep the session on screen; inputs stay disabled through
                 // `connected` until the transport is back.
                 phase = "connected";
@@ -1436,11 +2681,12 @@
                 status = "已断开，正在重连…";
                 notice = "";
                 detachRtcMedia();
-      dictation.reset();
-      audio.detach();
+                dictation.reset();
+                audio.detach();
                 // The socket is gone; dropping the client keeps every guarded
                 // input from touching a closed lane (releaseDrag included).
                 client = null;
+                pcShortcuts = [];
                 releaseDrag(true);
                 padCancel();
                 submitBusy = false;
@@ -1454,13 +2700,18 @@
             onSuperseded: (message) => {
               // A stale client can deliver this after the app already moved
               // on; only the current control session may change global state.
-              if (client !== current) return;
+              if (client !== current || attempt !== connectAttempt) return;
               manualClose = true;
+              videoReconnectIntent = false;
+              videoReconnectPk = "";
               clearReconnect();
+              clearWsVideoRetry();
+              clearWsMicRetry();
               detachRtcMedia();
-      dictation.reset();
-      audio.detach();
+              dictation.reset();
+              audio.detach();
               releaseDrag(true);
+              pcShortcuts = [];
               linkDown = false;
               phase = "closed";
               status = "已在另一页面使用";
@@ -1487,6 +2738,7 @@
               dictation.handleRemoteError(failure.id, failure.code, failure.message);
             },
             onWarning: (message) => {
+              if (client !== current) return;
               inputWarning = message;
             },
             onRtcStop: (reason) => {
@@ -1496,6 +2748,7 @@
               rtc.handleHostStop(reason);
             },
             onLease: () => {
+              if (client !== current) return;
               leaseBlocked = true;
             },
             onLatency: (ms) => {
@@ -1516,7 +2769,22 @@
               if (result.status !== "launched") error = notice;
             },
             onConfig: (key, value) => {
-              if (key === "auto_send" && typeof value === "boolean") {
+              if (client !== current) return;
+              if (key === "control") {
+                applyDesktopControl(value);
+                // Legacy ack: "taken" is sent to the device that just took
+                // control, so *we* own it now — clear both the desktop hint
+                // and any stale lease block.
+                const ack = legacyControlAck(value);
+                if (ack === "owned") {
+                  desktopControlling = false;
+                  leaseBlocked = false;
+                  controlLabel = "";
+                } else if (ack === "free") {
+                  desktopControlling = false;
+                  leaseBlocked = false;
+                }
+              } else if (key === "auto_send" && typeof value === "boolean") {
                 autoSend = value;
               } else if (key === "hud") {
                 hud = sanitizeHud(value);
@@ -1551,20 +2819,14 @@
                 magnifierSize = sanitizeMagnifierSize(value);
               } else if (key === "cursor") {
                 videoCursor = sanitizeVideoCursor(value);
+              } else if (key === "shortcuts") {
+                pcShortcuts = sanitizeShortcutConfig(value);
               }
             },
           },
         };
-        try {
-          return await (isPaired
-            ? withTimeout(current.connect(connectOptions), 5000, () => current.close())
-            : current.connect(connectOptions));
-        } catch (failure) {
-          current.close();
-          throw failure;
-        }
-        },
-        {
+            return await current.connect(connectOptions);
+          },
           // A wrong identity is just a stale address: try the next one.
           // A rejected pairing or a dead protocol is final for this candidate.
           stopOn: (failure) =>
@@ -1573,6 +2835,7 @@
         },
       );
 
+      if (attempt !== connectAttempt) return;
       connectMs = Math.round(performance.now() - started);
       const actualPk = toBase64Url(info.serverPublicKey);
       const actualFp = shortFingerprint(info.serverPublicKey);
@@ -1621,64 +2884,71 @@
         `[palmpad] connected in ${connectMs}ms src=${candidate.sources.join("+")} addr=${serverHost}`,
       );
     } catch (cause) {
+      // A superseded attempt (network switch/visibility abort) must not touch
+      // the state of the attempt that replaced it.
+      if (attempt !== connectAttempt) return;
       const fatal = isFatalConnectError(cause);
+      const invalidToken = isInvalidTokenError(cause);
+      if (fatal) {
+        videoReconnectIntent = false;
+        videoReconnectPk = "";
+        pendingPairing = null;
+        if (invalidToken) clearExpiredToken();
+      }
       if (background) {
         // Stay on the pad and keep retrying unless the pairing itself is gone.
         status = fatal ? "连接已失效" : "已断开，正在重连…";
         if (fatal) {
           linkDown = false;
           phase = "closed";
-          error = describeConnectError(cause, isPaired);
+          error = invalidToken
+            ? INVALID_TOKEN_MESSAGE
+            : describeConnectError(cause, isPaired);
+          clearWsVideoRetry();
+          clearWsMicRetry();
           detachRtcMedia();
-      dictation.reset();
-      audio.detach();
+          dictation.reset();
+          audio.detach();
         } else {
           scheduleReconnect();
         }
       } else {
         phase = "closed";
         linkDown = false;
-        status = "连接失败";
-        error = describeConnectError(cause, isPaired);
+        clearWsVideoRetry();
+        clearWsMicRetry();
         detachRtcMedia();
-      dictation.reset();
-      audio.detach();
-        // A first pairing that already showed a SAS must not retry by
-        // itself: the PC would get another approval prompt.
-        if (!fatal && !sawSasThisAttempt) scheduleReconnect();
-        else pendingPairing = null;
+        dictation.reset();
+        audio.detach();
+        if (fatal) {
+          status = "连接失败";
+          error = invalidToken
+            ? INVALID_TOKEN_MESSAGE
+            : describeConnectError(cause, isPaired);
+        } else if (pendingPairing !== null) {
+          // A first pairing interrupted while waiting for the PC (or during
+          // the transport handshake) keeps the same token: the server only
+          // burns it after AuthOk, so retry within the bounded budget.
+          if (pairingRetriesLeft(pairingRetries) > 0) {
+            status = "配对连接中断，正在重试…";
+            error = "";
+            scheduleReconnect();
+          } else {
+            status = "配对连接中断";
+            error = "配对连接中断，请点击重试或重新扫码";
+          }
+        } else {
+          status = "连接失败";
+          error = describeConnectError(cause, isPaired);
+          scheduleReconnect();
+        }
       }
     } finally {
-      connecting = false;
+      if (attempt === connectAttempt) {
+        connecting = false;
+        attemptStartedAt = 0;
+      }
     }
-  }
-
-  const FATAL_CONNECT_CODES = new Set([
-    "unknown_device",
-    "device_revoked",
-    "device_mismatch",
-    "pairing_rejected",
-    "invalid_token",
-    "unsupported",
-  ]);
-
-  /** Errors that retrying cannot fix; the user must re-pair or update. */
-  function isFatalConnectError(cause: unknown): boolean {
-    if (cause instanceof RequestError && FATAL_CONNECT_CODES.has(cause.code)) {
-      return true;
-    }
-    const text = cause instanceof Error ? cause.message : String(cause);
-    return /unknown device|protocol|device revoked|pairing rejected|invalid token|expired token/i.test(
-      text,
-    );
-  }
-
-  /** The address answered with a different PC; the next address may be right. */
-  function isIdentityMismatch(cause: unknown): boolean {
-    return (
-      (cause instanceof RequestError && cause.code === "identity_mismatch") ||
-      /identity mismatch/i.test(cause instanceof Error ? cause.message : String(cause))
-    );
   }
 
   function addressFrom(
@@ -1709,7 +2979,7 @@
         case "pairing_rejected":
           return "电脑拒绝了这次配对。";
         case "invalid_token":
-          return "二维码已过期，请在电脑上刷新二维码后重试。";
+          return INVALID_TOKEN_MESSAGE;
         case "identity_mismatch":
           return isPaired
             ? "电脑身份与本地记录不一致，为安全起见已停止连接。"
@@ -1797,10 +3067,20 @@
 
   function cancelPairing(): void {
     manualClose = true;
+    connectAttempt += 1;
+    attemptStartedAt = 0;
     clearReconnect();
+    clearWsVideoRetry();
+    clearWsMicRetry();
+    videoReconnectIntent = false;
+    videoReconnectPk = "";
     releaseDrag(true);
+    detachRtcMedia();
+    dictation.reset();
+    audio.detach();
     client?.close();
     client = null;
+    pcShortcuts = [];
     connecting = false;
     linkDown = false;
     pendingPairing = null;
@@ -1814,20 +3094,28 @@
 
   function disconnectSession(): void {
     manualClose = true;
+    connectAttempt += 1;
+    attemptStartedAt = 0;
     clearReconnect();
+    clearWsVideoRetry();
+    clearWsMicRetry();
+    videoReconnectIntent = false;
+    videoReconnectPk = "";
     detachRtcMedia();
       dictation.reset();
       audio.detach();
     releaseDrag(true);
-    padCancel();
+    pendingPairing = null;
     client?.close();
     client = null;
+    connecting = false;
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
     }
     composerPanel = null;
     submitBusy = false;
+    pcShortcuts = [];
     linkDown = false;
     pendingPairing = null;
     pairingRetries = 0;
@@ -1836,6 +3124,8 @@
     status = "未连接";
     latency = null;
     leaseBlocked = false;
+    desktopControlling = false;
+    controlLabel = "";
     inputWarning = "";
     sheet = null;
   }
@@ -1843,8 +3133,23 @@
   /** "立即重试" on the reconnect bar: skip the remaining backoff. */
   function retryNow(): void {
     clearReconnect();
+    pairingRetries = 0;
+    reconnectAttempts = 0;
     void reconnectNow();
   }
+
+  /** Explicit retry from the error sheet: clears any manual-close latch. */
+  function retryFromErrorSheet(): void {
+    closeSheet();
+    manualClose = false;
+    clearReconnect();
+    pairingRetries = 0;
+    reconnectAttempts = 0;
+    if (pendingPairing || knownServers.length > 0) {
+      void reconnectNow();
+    }
+  }
+
 
   /**
    * "切换电脑" on the reconnect bar: end the retained session and return to
@@ -1853,7 +3158,14 @@
    */
   function switchComputer(): void {
     manualClose = true;
+    connectAttempt += 1;
+    attemptStartedAt = 0;
     clearReconnect();
+    clearWsVideoRetry();
+    clearWsMicRetry();
+    videoReconnectIntent = false;
+    videoReconnectPk = "";
+    connecting = false;
     detachRtcMedia();
       dictation.reset();
       audio.detach();
@@ -1863,6 +3175,7 @@
     clearUploads();
     attachLimits = { ...DEFAULT_ATTACHMENT_LIMITS };
     asrHost = null;
+    pcShortcuts = [];
     client?.close();
     client = null;
     linkDown = false;
@@ -1873,6 +3186,8 @@
     status = "已断开";
     latency = null;
     leaseBlocked = false;
+    desktopControlling = false;
+    controlLabel = "";
     inputWarning = "";
     error = "";
   }
@@ -1901,13 +3216,13 @@
     if (previewTimer) clearTimeout(previewTimer);
     previewTimer = setTimeout(() => {
       previewTimer = null;
-      if (!client || !connected) return;
+      if (!client || !connected || desktopControlling) return;
       client.preview(draftId, text);
     }, delay);
   }
 
   function sendPreviewNow(): void {
-    if (!client || !connected) return;
+    if (!client || !connected || inputBlocked()) return;
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
@@ -1922,7 +3237,7 @@
       clearTimeout(previewTimer);
       previewTimer = null;
     }
-    client?.preview(draftId, "");
+    if (!desktopControlling) client?.preview(draftId, "");
     syncTextareaHeight();
     textareaEl?.focus();
   }
@@ -2094,6 +3409,7 @@
   }
 
   async function submitDraft(force: boolean): Promise<void> {
+    if (inputBlocked()) return;
     const body = text.trim();
     if (uploadsPending) {
       notice = "请等待附件上传完成";
@@ -2193,7 +3509,61 @@
     }
   }
 
+  /**
+   * Desktop has pulled the control lease back. Drop every local input latch so
+   * taking control back does not replays a stuck drag, long press or modifier.
+   */
+  function applyDesktopControl(value: unknown): void {
+    const status = parseControlConfig(value);
+    const next = status.owner === "desktop";
+    if (next && !desktopControlling) {
+      releaseDrag(true);
+      padCancel();
+      railPointerId = null;
+      railCarry = 0;
+      railActive = false;
+      ctrl = false;
+      alt = false;
+      shift = false;
+      if (previewTimer) {
+        clearTimeout(previewTimer);
+        previewTimer = null;
+      }
+      previewActive = false;
+    }
+    desktopControlling = next;
+    controlLabel = status.label;
+    // Device/idle ownership means a previous lease error no longer applies
+    // (the other controller released it, or nobody holds it any more).
+    if (!next && (status.owner === "device" || status.owner === "idle")) {
+      leaseBlocked = false;
+    }
+  }
+
+  let lastInputBlockedToast = 0;
+
+  /** Non-blocking guard for every phone-to-desktop input operation. */
+  function inputBlocked(): boolean {
+    if (!desktopControlling) return false;
+    // Pointer move fires dozens of times a second; the persistent notice bar
+    // already explains the situation, so rate-limit the transient toast.
+    const now = Date.now();
+    if (now - lastInputBlockedToast > 2000) {
+      lastInputBlockedToast = now;
+      showToast("桌面端正在控制，可点此取回控制权");
+    }
+    return true;
+  }
+
+  function takeBackControl(): void {
+    client?.takeControl();
+    leaseBlocked = false;
+    error = "";
+    closeSheet();
+  }
+
   function handlePad(events: TouchpadEvent[], speed = 0, point?: { x: number; y: number }): void {
+    if (padSuspended || inputBlocked()) return;
     for (const event of events) {
       // Drag mode owns the left button. A stray tap or tap-drag must not click
       // or silently release the latch while the other finger is moving.
@@ -2230,6 +3600,7 @@
   }
 
   function handleSwipe(fingers: 3 | 4, direction: "left" | "right" | "up" | "down"): void {
+    if (inputBlocked()) return;
     if (!pointerConfig.gestures) return;
     haptic(12);
     if (fingers === 3) {
@@ -2251,7 +3622,8 @@
   }
 
   function padDown(event: PointerEvent): void {
-    if (!connected) return;
+    if (!connected || padSuspended) return;
+    if ((event.target as Element | null)?.closest?.(".video-loupe-grip")) return;
     if (event.pointerType === "touch" && Math.max(event.width, event.height) > 70) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     padTouched = true;
@@ -2276,7 +3648,8 @@
   }
 
   function padMove(event: PointerEvent): void {
-    if (!connected) return;
+    if (!connected || padSuspended) return;
+    if (!activePointers.has(event.pointerId)) return;
     const coalesced =
       typeof event.getCoalescedEvents === "function" ? event.getCoalescedEvents() : [];
     const points = coalesced.length > 0 ? coalesced : [event];
@@ -2299,6 +3672,11 @@
   }
 
   function padUp(event: PointerEvent): void {
+    if (padSuspended) return;
+    if (!activePointers.has(event.pointerId)) {
+      (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
+      return;
+    }
     (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
     if (padLongPressTimer) {
       clearTimeout(padLongPressTimer);
@@ -2313,6 +3691,7 @@
   }
 
   function padCancel(): void {
+    if (padSuspended) return;
     if (padLongPressTimer) {
       clearTimeout(padLongPressTimer);
       padLongPressTimer = null;
@@ -2323,10 +3702,48 @@
     handlePad(pad.cancel());
   }
 
+  /* ---------- 放大镜角标拖拽：临时挂起触摸板 ---------- */
+
+  function suspendPadForMagnifier(): void {
+    if (padSuspended) return;
+    if (padLongPressTimer) {
+      clearTimeout(padLongPressTimer);
+      padLongPressTimer = null;
+    }
+    padSpeed = 0;
+    motion.reset();
+    activePointers.clear();
+    finger = { ...finger, show: false, two: false };
+    padTouched = false;
+    // Flush any button held by the touchpad before dropping its gesture.
+    releaseDrag(true);
+    const release = pad.suspend();
+    if (release.length > 0) handlePad(release, 0);
+    if (railPointerId !== null) {
+      padEl?.releasePointerCapture?.(railPointerId);
+      railPointerId = null;
+      railCarry = 0;
+      railActive = false;
+    }
+    padSuspended = true;
+  }
+
+  function resumePadFromMagnifier(): void {
+    if (!padSuspended) return;
+    padSuspended = false;
+    activePointers.clear();
+    pad.resume();
+  }
+
+  function setMagnifierResizing(resizing: boolean): void {
+    if (resizing) suspendPadForMagnifier();
+    else resumePadFromMagnifier();
+  }
+
   /* ---------- 单手边缘滚动条 ---------- */
 
   function railDown(event: PointerEvent): void {
-    if (!connected) return;
+    if (!connected || padSuspended) return;
     event.stopPropagation();
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     railPointerId = event.pointerId;
@@ -2338,7 +3755,7 @@
   }
 
   function railMove(event: PointerEvent): void {
-    if (railPointerId !== event.pointerId || !connected) return;
+    if (padSuspended || railPointerId !== event.pointerId || !connected || inputBlocked()) return;
     event.stopPropagation();
     const dy = event.clientY - railLastY;
     railLastY = event.clientY;
@@ -2352,7 +3769,7 @@
   }
 
   function railUp(event: PointerEvent): void {
-    if (railPointerId !== event.pointerId) return;
+    if (padSuspended || railPointerId !== event.pointerId) return;
     event.stopPropagation();
     (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
     railPointerId = null;
@@ -2363,7 +3780,7 @@
   /* ---------- 拖拽锁 ---------- */
 
   function toggleDrag(): void {
-    if (!connected) return;
+    if (!connected || inputBlocked()) return;
     if (dragLocked) {
       releaseDrag();
       return;
@@ -2387,25 +3804,53 @@
   }
 
   function press(key: string): void {
+    if (inputBlocked()) return;
     haptic(6);
     counters.key += 1;
     client?.key(key, { ctrl, alt, shift });
   }
 
   function pressCombo(combo: ComboKey): void {
+    if (inputBlocked()) return;
     haptic(9);
     counters.key += 1;
     client?.key(combo.key, { ctrl: combo.ctrl, alt: combo.alt, shift: combo.shift });
     feedback(`${combo.modLabel} + ${combo.keyLabel}`);
   }
 
+  function pressShortcut(binding: ShortcutBinding): void {
+    if (!connected) return;
+    if (inputBlocked()) {
+      feedback("桌面端持有控制权");
+      return;
+    }
+    haptic(9);
+    counters.key += 1;
+    if (client) sendShortcut(client, binding);
+    feedback(binding.label ?? formatShortcut(binding));
+  }
+
+  function persistShortcuts(next: ShortcutBinding[]): void {
+    const clean = sanitizeShortcuts(next);
+    shortcuts = clean;
+    saveShortcuts(clean);
+  }
+
   function resetPairing(): void {
     manualClose = true;
+    connectAttempt += 1;
+    attemptStartedAt = 0;
     clearReconnect();
+    clearWsVideoRetry();
+    clearWsMicRetry();
+    videoReconnectIntent = false;
+    videoReconnectPk = "";
+    connecting = false;
     detachRtcMedia();
       dictation.reset();
       audio.detach();
     releaseDrag(true);
+    pcShortcuts = [];
     client?.close();
     client = null;
     if (previewTimer) {
@@ -2456,6 +3901,8 @@
     token = "";
     manualToken = "";
     leaseBlocked = false;
+    desktopControlling = false;
+    controlLabel = "";
     inputWarning = "";
     sheet = null;
   }
@@ -2747,7 +4194,7 @@
             <p>{error}</p>
             <div class="error-actions">
               {#if leaseBlocked}
-                <button type="button" class="primary" onclick={() => { client?.takeControl(); leaseBlocked = false; error = ""; }}>接管控制权</button>
+                <button type="button" class="primary" onclick={takeBackControl}>接管控制权</button>
               {/if}
               {#if currentPk || knownServers.length > 0}
                 <button type="button" class="ghost-btn" onclick={resetPairing}>清除已存配对</button>
@@ -2799,16 +4246,21 @@
       {#if videoOpen}
         <VideoViewer
           stream={videoStream}
+          surface={videoSurface}
+          surfaceSize={videoSurfaceSize}
           phase={videoPhase}
           detail={videoDetail}
           magnifierSize={magnifierSize}
-          magnifierScale={prefs.magnifierScale}
+          magnifierWidthRatio={prefs.magnifierWidthRatio}
+          legacyMagnifierScale={prefs.magnifierScale}
           cursor={videoCursor}
           cursorAvailable={cursorAvailable}
           mode={magnifierMode}
           finger={finger}
           onFrameBottom={(bottom) => (videoBottom = bottom)}
-          onMagnifierScale={(scale) => savePrefs({ ...prefs, magnifierScale: scale })}
+          onMagnifierWidthRatio={(ratio) =>
+            savePrefs({ ...prefs, magnifierWidthRatio: ratio, magnifierScale: 1 })}
+          onResizeStateChange={setMagnifierResizing}
         />
       {/if}
       <HistoryStrip
@@ -2871,8 +4323,14 @@
     </section>
 
 
-    {#if linkDown || inputWarning || error}
+    {#if linkDown || desktopControlling || inputWarning || error}
       <div class="notice-stack">
+        {#if desktopControlling}
+          <div class="notice-bar warn" role="status" aria-live="polite">
+            <span>桌面端正在控制，可点此取回控制权</span>
+            <button type="button" onclick={takeBackControl}>取回控制权</button>
+          </div>
+        {/if}
         {#if linkDown}
           <div class="notice-bar warn reconnect" role="status">
             <span>
@@ -3162,7 +4620,15 @@
               {ctrl}
               {alt}
               {shift}
+              shortcuts={shortcuts}
+              computerShortcuts={pcShortcuts}
               onToggleMod={(key) => {
+                if (inputBlocked()) {
+                  ctrl = false;
+                  alt = false;
+                  shift = false;
+                  return;
+                }
                 haptic(5);
                 if (key === "ctrl") ctrl = !ctrl;
                 else if (key === "alt") alt = !alt;
@@ -3170,6 +4636,11 @@
               }}
               onPress={press}
               onCombo={pressCombo}
+              onShortcut={pressShortcut}
+              onEditShortcuts={() => {
+                haptic(5);
+                shortcutsOpen = true;
+              }}
               onClose={() => {
                 haptic(5);
                 composerPanel = null;
@@ -3196,6 +4667,7 @@
         busy={appBusy}
         error={error}
         onActivate={(id) => {
+          if (inputBlocked()) return;
           haptic(7);
           appBusy = id;
           notice = "";
@@ -3212,6 +4684,17 @@
         entries={historyEntries}
         onRefresh={() => client?.requestHistory(80)}
         onClose={() => (historyOpen = false)}
+      />
+    {/if}
+
+    {#if shortcutsOpen}
+      <ShortcutsEditor
+        {shortcuts}
+        onSave={(next) => {
+          persistShortcuts(next);
+          shortcutsOpen = false;
+        }}
+        onClose={() => (shortcutsOpen = false)}
       />
     {/if}
   {/if}
@@ -3268,20 +4751,6 @@
               </div>
             </div>
 
-            <div class="pref-row">
-              <span>发送记录</span>
-              <button
-                type="button"
-                class="ghost-btn"
-                onclick={() => {
-                  closeSheet();
-                  haptic(6);
-                  historyOpen = true;
-                  client?.requestHistory(80);
-                }}
-              >查看全部</button>
-            </div>
-
             <label class="pref-switch">
               <div>
                 <strong>单手边缘滚动条</strong>
@@ -3315,9 +4784,12 @@
           <p class="error-copy">{error || "连接异常，可以重试或清除配对。"}</p>
           <div class="error-actions">
             {#if leaseBlocked}
-              <button type="button" class="primary" onclick={() => { client?.takeControl(); leaseBlocked = false; error = ""; closeSheet(); }}>接管控制权</button>
+              <button type="button" class="primary" onclick={takeBackControl}>接管控制权</button>
             {/if}
-            <button type="button" class={leaseBlocked ? "ghost-btn" : "primary"} onclick={() => { closeSheet(); void reconnectNow(); }}>重新连接</button>
+            {#if canRetry}
+              <button type="button" class={leaseBlocked ? "ghost-btn" : "primary"} onclick={retryFromErrorSheet}>重新连接</button>
+            {/if}
+            <button type="button" class="ghost-btn" onclick={() => { closeSheet(); switchComputer(); }}>{canRetry ? "切换电脑" : "重新扫码 / 输入地址"}</button>
             <button type="button" class="danger-btn" onclick={() => { closeSheet(); resetPairing(); }}>清除配对</button>
           </div>
         {/if}
