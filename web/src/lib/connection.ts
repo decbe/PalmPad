@@ -8,6 +8,8 @@
 
 import type { Address, DiscoverySource, FoundServer } from "./discovery";
 import type { KnownServer } from "./servers";
+import { RequestError } from "./client";
+import { isIdentityMismatch } from "./reconnect";
 
 export interface Candidate {
   pk: string;
@@ -339,4 +341,53 @@ function addressOrder(
   if (!pageHttps) return order;
   // An HTTPS page can only open wss; try TLS addresses before plain ones.
   return (address.tls === true ? 0 : 100) + order;
+}
+
+export const INVALID_TOKEN_MESSAGE =
+  "二维码已过期或已被使用，请在电脑端刷新二维码后重新扫码";
+
+
+export function describeConnectError(cause: unknown, isPaired: boolean): string {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  if (cause instanceof RequestError) {
+    switch (cause.code) {
+      case "unknown_device":
+        return "电脑已不再认识这台手机，请在电脑上刷新二维码后重新配对。";
+      case "device_revoked":
+        return "这台手机已被电脑移除，请重新扫码配对。";
+      case "device_mismatch":
+        return "手机与电脑保存的设备密钥不一致，请重新扫码配对。";
+      case "pairing_rejected":
+        return "电脑拒绝了这次配对。";
+      case "invalid_token":
+        return INVALID_TOKEN_MESSAGE;
+      case "identity_mismatch":
+        return isPaired
+          ? "电脑身份与本地记录不一致，为安全起见已停止连接。"
+          : "该地址上的电脑与发现信息不一致，已跳过。";
+      default:
+        break;
+    }
+  }
+  if (isIdentityMismatch(cause)) {
+    return isPaired
+      ? "电脑身份与本地记录不一致，为安全起见已停止连接。"
+      : "该地址上的电脑与发现信息不一致，已跳过。";
+  }
+  if (/cannot open WebSocket|WebSocket error|connection closed/i.test(text)) {
+    return "无法连接电脑：请确认电脑端 PalmPad 正在运行，且手机与电脑在同一网络。";
+  }
+  if (/超时|timed out/i.test(text)) {
+    return "连接超时：请确认手机和电脑在同一 Wi-Fi，且电脑端防火墙允许该端口。";
+  }
+  if (/unknown device/i.test(text)) {
+    return "电脑已不再认识这台手机，请在电脑上刷新二维码后重新配对。";
+  }
+  if (/protocol/i.test(text)) {
+    return "电脑端协议版本不匹配，请更新 PalmPad 后重试。";
+  }
+  if (/mismatch/i.test(text)) {
+    return "电脑身份与本地记录不一致，为安全起见已停止连接。";
+  }
+  return isPaired ? `连接失败：${text}` : `配对失败：${text}`;
 }

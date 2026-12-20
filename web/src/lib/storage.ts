@@ -2,6 +2,8 @@
 
 import { fromHex, hex } from "./bytes";
 import { generateKeyPair, type KeyPair } from "./noise";
+import { isHistoryFont, type HistoryFont } from "./history";
+import { sanitizeLegacyMagnifierScale, sanitizeMagnifierWidthRatio } from "./videoView";
 
 const STORAGE_KEY = "palmpad.identity.v1";
 
@@ -68,5 +70,57 @@ export function forget(): void {
     localStorage.removeItem(STORAGE_KEY);
   } catch {
     // Nothing to do.
+  }
+}
+
+export type ThemeMode = "auto" | "dark" | "light";
+
+export interface LocalPrefs {
+  theme: ThemeMode;
+  scrollRail: boolean;
+  haptics: boolean;
+  /** Row font size of the ambient history list. */
+  historyFont: HistoryFont;
+  /** Phone-local custom magnifier width as a fraction of the frame width. */
+  magnifierWidthRatio: number | null;
+  /** Legacy phone-local multiplier, kept only until it is migrated. */
+  magnifierScale: number;
+}
+
+export const DEFAULT_PREFS: LocalPrefs = {
+  theme: "auto",
+  scrollRail: true,
+  haptics: true,
+  historyFont: "m",
+  magnifierWidthRatio: null,
+  magnifierScale: 1,
+};
+
+export function loadPrefs(): LocalPrefs {
+  try {
+    const raw = localStorage.getItem("palmpad.prefs");
+    if (!raw) return { ...DEFAULT_PREFS };
+    const parsed = JSON.parse(raw) as Partial<LocalPrefs>;
+    return {
+      theme:
+        parsed.theme === "dark" || parsed.theme === "light" || parsed.theme === "auto"
+          ? parsed.theme
+          : "auto",
+      scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
+      haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
+      historyFont: isHistoryFont(parsed.historyFont) ? parsed.historyFont : "m",
+      magnifierWidthRatio: sanitizeMagnifierWidthRatio(parsed.magnifierWidthRatio),
+      magnifierScale: sanitizeLegacyMagnifierScale(parsed.magnifierScale),
+    };
+  } catch {
+    return { ...DEFAULT_PREFS };
+  }
+}
+
+export function persistPrefs(next: LocalPrefs): void {
+  try {
+    localStorage.setItem("palmpad.prefs", JSON.stringify(next));
+  } catch {
+    // Storage unavailable.
   }
 }
