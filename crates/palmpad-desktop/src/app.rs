@@ -579,11 +579,11 @@ fn build_application() -> Application {
             Backend::X11 => gpui::WindowingModes::X11,
             Backend::Wayland => gpui::WindowingModes::WAYLAND,
         };
-        gpui_kit::platform::linux(modes).with_assets(gpui_kit::assets::Assets)
+        gpui_kit::platform::linux(modes).with_assets(crate::ui::assets::AppAssets)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        gpui_kit::application().with_assets(gpui_kit::assets::Assets)
+        gpui_kit::application().with_assets(crate::ui::assets::AppAssets)
     }
 }
 

@@ -11,7 +11,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::{store_shortcuts, ShellView};
-use crate::ui::components::{card, card_hint, card_title};
+use crate::ui::components::{card, card_hint, card_title, icon_text};
 use crate::ui::theme::Palette;
 
 const SAVED_FOR: Duration = Duration::from_millis(1800);
@@ -176,6 +176,59 @@ pub fn shortcut_key_label(key: &str) -> String {
     key.to_owned()
 }
 
+/// Lucide icon for navigation keys whose label used to be a Unicode glyph.
+fn key_icon(key: &str) -> Option<gpui_kit::assets::IconName> {
+    use gpui_kit::assets::IconName;
+    match key {
+        "backspace" => Some(IconName::Delete),
+        "up" => Some(IconName::ArrowUp),
+        "down" => Some(IconName::ArrowDown),
+        "left" => Some(IconName::ArrowLeft),
+        "right" => Some(IconName::ArrowRight),
+        _ => None,
+    }
+}
+
+/// The same mapping by glyph, for already-formatted combos like `Ctrl + ↑`.
+fn glyph_icon(label: &str) -> Option<gpui_kit::assets::IconName> {
+    use gpui_kit::assets::IconName;
+    match label {
+        "⌫" => Some(IconName::Delete),
+        "↑" => Some(IconName::ArrowUp),
+        "↓" => Some(IconName::ArrowDown),
+        "←" => Some(IconName::ArrowLeft),
+        "→" => Some(IconName::ArrowRight),
+        _ => None,
+    }
+}
+
+/// Render a `format_shortcut` combo with Lucide icons replacing the key
+/// glyphs, so keycaps match the rest of the shell's icon set.
+fn combo_element(combo: &str, color: gpui::Hsla, icon_size: f32) -> gpui::Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(4.))
+        .text_color(color);
+    for (index, part) in combo.split(" + ").enumerate() {
+        if index > 0 {
+            row = row.child(div().child("+"));
+        }
+        if let Some(icon) = glyph_icon(part) {
+            row = row.child(
+                gpui_kit::component::Icon::new(icon)
+                    .size(px(icon_size))
+                    .text_color(color),
+            );
+        } else {
+            row = row.child(div().child(part.to_owned()));
+        }
+    }
+    row
+}
+
 /// Render a binding as e.g. `Ctrl + E` (Ctrl, Alt, Shift, Meta order).
 pub fn format_shortcut(binding: &palmpad_server::ShortcutBinding) -> String {
     let mut parts = Vec::new();
@@ -331,7 +384,12 @@ pub fn render(
                             .bg(p.accent_soft)
                             .text_color(p.accent)
                             .text_size(px(11.))
-                            .child("✓ 已同步至在线设备"),
+                            .child(icon_text(
+                                gpui_kit::assets::IconName::Check,
+                                "已同步至在线设备",
+                                p.accent,
+                                12.,
+                            )),
                     )
                 }),
         );
@@ -415,8 +473,11 @@ fn shortcut_row(
     p: &Palette,
 ) -> gpui::AnyElement {
     let combo = format_shortcut(binding);
-    let title = binding.label.clone().unwrap_or_else(|| combo.clone());
     let has_label = binding.label.is_some();
+    let title = match binding.label.as_deref() {
+        Some(label) => div().child(label.to_owned()),
+        None => combo_element(&combo, p.ink, 14.),
+    };
     let edit_binding = binding.clone();
     let delete_id = binding.id.clone();
 
@@ -451,7 +512,7 @@ fn shortcut_row(
                             .text_size(px(11.))
                             .font_family("Noto Sans Mono")
                             .text_color(p.muted)
-                            .child(combo),
+                            .child(combo_element(&combo, p.muted, 12.)),
                     )
                 }),
         )
@@ -501,6 +562,11 @@ fn editor_form(
         .as_deref()
         .is_none_or(|key| !is_shortcut_key(key));
     let can_save = !preview_empty;
+    let preview_body = if preview_empty {
+        div().child(preview)
+    } else {
+        combo_element(&preview, p.ink, 15.)
+    };
 
     let mut form = div()
         .v_flex()
@@ -533,7 +599,7 @@ fn editor_form(
                         .text_size(px(14.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if preview_empty { p.muted } else { p.ink })
-                        .child(preview),
+                        .child(preview_body),
                 ),
         );
 
@@ -624,10 +690,15 @@ fn editor_form(
         let mut grid = div().flex().flex_row().flex_wrap().gap_1();
         for (key, label) in group.keys {
             let selected = selected_key.as_deref() == Some(key);
+            let icon = key_icon(key);
+            let color = if selected { p.accent_ink } else { p.ink_2 };
             grid = grid.child(
                 div()
                     .id(gpui::ElementId::Name(format!("shortcut-key-{key}").into()))
                     .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .px(px(10.))
                     .py(px(5.))
                     .rounded(px(8.))
@@ -648,7 +719,13 @@ fn editor_form(
                             cx.notify();
                         }),
                     )
-                    .child(label),
+                    .child(match icon {
+                        Some(icon) => gpui_kit::component::Icon::new(icon)
+                            .size(px(14.))
+                            .text_color(color)
+                            .into_any_element(),
+                        None => div().child(label).into_any_element(),
+                    }),
             );
         }
         groups = groups.child(

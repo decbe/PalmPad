@@ -7,6 +7,28 @@ use gpui_kit::component::StyledExt as _;
 
 use crate::ui::theme::Palette;
 
+/// A small Lucide icon followed by a short label, tinted with `color` — used
+/// for inline status feedback (copied / synced) that used to be a `✓` glyph.
+pub fn icon_text(
+    icon: gpui_kit::assets::IconName,
+    label: impl Into<String>,
+    color: gpui::Hsla,
+    icon_size: f32,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .text_color(color)
+        .child(
+            gpui_kit::component::Icon::new(icon)
+                .size(px(icon_size))
+                .text_color(color),
+        )
+        .child(label.into())
+}
+
 /// A rounded surface with the card look (radius 18, 20px padding).
 pub fn card(p: &Palette) -> gpui::Div {
     div()

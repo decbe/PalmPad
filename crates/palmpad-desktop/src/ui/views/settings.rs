@@ -14,7 +14,7 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, segmented};
+use crate::ui::components::{card, card_hint, card_title, icon_text, segmented};
 use crate::ui::theme::Palette;
 
 const PRECISION: (f32, f32, f32) = (1.15, 0.15, 0.);
@@ -103,7 +103,12 @@ fn text_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
                 .bg(p.accent_soft)
                 .text_color(p.accent)
                 .text_size(px(11.))
-                .child("✓ 已同步至在线设备"),
+                .child(icon_text(
+                    gpui_kit::assets::IconName::Check,
+                    "已同步至在线设备",
+                    p.accent,
+                    12.,
+                )),
         );
     }
 
@@ -311,7 +316,12 @@ fn touchpad_card(
                         div()
                             .text_size(px(12.))
                             .text_color(p.accent)
-                            .child("✓ 已同步至在线设备"),
+                            .child(icon_text(
+                                gpui_kit::assets::IconName::Check,
+                                "已同步至在线设备",
+                                p.accent,
+                                13.,
+                            )),
                     )
                 }),
         )

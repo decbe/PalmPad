@@ -1,11 +1,48 @@
 //! Raster-free UI assets: the pairing QR as vector quads and data-URI app
 //! icons decoded into cached GPUI render images.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::prelude::*;
-use gpui::{canvas, fill, px, Bounds, RenderImage, SharedString};
+use gpui::{canvas, fill, px, AssetSource, Bounds, RenderImage, SharedString};
+
+// Lucide icons used by the console beyond gpui-kit's default component set,
+// taken verbatim from the bundled catalog (ISC/MIT). Selecting only the icons
+// we reference keeps the binary small while guaranteeing identical monochrome
+// SVG icons on every platform.
+gpui_kit::assets::icon_assets!(
+    UiIcons,
+    [
+        LayoutDashboard,
+        MonitorSmartphone,
+        Settings,
+        LayoutGrid,
+        Keyboard,
+        ClipboardList,
+        Monitor,
+    ]
+);
+
+/// Application asset source: gpui-kit's default component icons plus the
+/// extra console icons above.
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(data) = UiIcons.load(path)? {
+            return Ok(Some(data));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(UiIcons.list(path)?);
+        Ok(paths)
+    }
+}
 
 /// Pairing URLs are short and stable, so cache the matrices per URL.
 fn qr_matrix(text: &str) -> Arc<Vec<bool>> {
@@ -210,5 +247,49 @@ mod tests {
         let payload = "A".repeat(MAX_ICON_BYTES * 2);
         let uri = format!("data:image/png;base64,{payload}");
         assert!(validate_icon_uri(&uri).is_none());
+    }
+
+    #[test]
+    fn console_icons_are_served_by_the_app_asset_source() {
+        use super::{AppAssets, UiIcons};
+        use gpui::AssetSource as _;
+        let bundled = [
+            gpui_kit::assets::IconName::LayoutDashboard,
+            gpui_kit::assets::IconName::MonitorSmartphone,
+            gpui_kit::assets::IconName::Settings,
+            gpui_kit::assets::IconName::LayoutGrid,
+            gpui_kit::assets::IconName::Keyboard,
+            gpui_kit::assets::IconName::ClipboardList,
+            gpui_kit::assets::IconName::Monitor,
+        ];
+        for icon in bundled {
+            let path = icon.path();
+            assert!(
+                UiIcons.load(&path).unwrap().is_some(),
+                "bundled icon missing: {path}"
+            );
+            assert!(
+                AppAssets.load(&path).unwrap().is_some(),
+                "app asset source missing icon: {path}"
+            );
+        }
+        let defaults = [
+            gpui_kit::assets::IconName::Menu,
+            gpui_kit::assets::IconName::Sun,
+            gpui_kit::assets::IconName::Moon,
+            gpui_kit::assets::IconName::Check,
+            gpui_kit::assets::IconName::Delete,
+            gpui_kit::assets::IconName::ArrowUp,
+            gpui_kit::assets::IconName::ArrowDown,
+            gpui_kit::assets::IconName::ArrowLeft,
+            gpui_kit::assets::IconName::ArrowRight,
+        ];
+        for icon in defaults {
+            let path = icon.path();
+            assert!(
+                AppAssets.load(&path).unwrap().is_some(),
+                "app asset source missing default icon: {path}"
+            );
+        }
     }
 }

@@ -264,7 +264,11 @@ fn app_tile(
                     .ml_auto()
                     .text_color(p.accent)
                     .text_size(px(14.))
-                    .child("✓"),
+                    .child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check)
+                            .size(px(14.))
+                            .text_color(p.accent),
+                    ),
             )
         })
         .into_any_element()

@@ -9,7 +9,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::assets::qr_canvas;
-use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
+use crate::ui::components::{card, card_hint, card_title, icon_text, pill, segmented, stat_tile};
 use crate::ui::theme::Palette;
 
 pub fn render(
@@ -314,9 +314,14 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                             cx.listener(|shell, _, _, cx| shell.copy_pairing_url(cx)),
                         )
                         .child(if copied {
-                            "已复制 ✓"
+                            icon_text(
+                                gpui_kit::assets::IconName::Check,
+                                "已复制",
+                                p.accent,
+                                12.,
+                            )
                         } else {
-                            "复制链接"
+                            div().child("复制链接")
                         }),
                 ),
         )
@@ -370,7 +375,16 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                                         gpui::MouseButton::Left,
                                         cx.listener(|shell, _, _, cx| shell.copy_ca_url(cx)),
                                     )
-                                    .child(if ca_copied { "已复制 ✓" } else { "复制" }),
+                                    .child(if ca_copied {
+                                        icon_text(
+                                            gpui_kit::assets::IconName::Check,
+                                            "已复制",
+                                            p.accent,
+                                            12.,
+                                        )
+                                    } else {
+                                        div().child("复制")
+                                    }),
                             ),
                     )
                     .child(

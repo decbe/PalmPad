@@ -13,7 +13,7 @@ use crate::ui::components::card_hint;
 use crate::ui::layout::{Layout, MAX_CONTENT};
 use crate::ui::theme::{palette, Palette};
 
-/// How long the "已复制 ✓" feedback stays before reverting.
+/// How long the "已复制" feedback stays before reverting.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// The six navigation tabs, in sidebar order.
@@ -59,14 +59,17 @@ impl Tab {
         }
     }
 
-    fn glyph(self) -> &'static str {
+    /// Lucide icon from the bundled gpui-kit-assets catalog. SVGs are tinted
+    /// with the row's text color, so macOS/Linux/Windows render identically.
+    fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName;
         match self {
-            Tab::Overview => "⌘",
-            Tab::Devices => "⌥",
-            Tab::Settings => "⚙",
-            Tab::Apps => "⊞",
-            Tab::Shortcuts => "⌨",
-            Tab::Audit => "☰",
+            Tab::Overview => IconName::LayoutDashboard,
+            Tab::Devices => IconName::MonitorSmartphone,
+            Tab::Settings => IconName::Settings,
+            Tab::Apps => IconName::LayoutGrid,
+            Tab::Shortcuts => IconName::Keyboard,
+            Tab::Audit => IconName::ClipboardList,
         }
     }
 }
@@ -112,6 +115,17 @@ impl ThemePref {
             ThemePref::Dark => "主题：深色",
         }
     }
+
+    /// Lucide icon matching the preference: a monitor for auto, sun/moon for
+    /// the explicit light/dark modes.
+    pub fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName;
+        match self {
+            ThemePref::Auto => IconName::Monitor,
+            ThemePref::Light => IconName::Sun,
+            ThemePref::Dark => IconName::Moon,
+        }
+    }
 }
 
 pub struct ShellView {
@@ -149,9 +163,9 @@ pub struct ShellView {
     /// Live counters for the overview tiles.
     pub pointer_frames: u64,
     pub pointer_errors: u64,
-    /// "已复制 ✓" feedback deadline for the pairing URL box.
+    /// "已复制" feedback deadline for the pairing URL box.
     pub copied_until: Option<std::time::Instant>,
-    /// "已复制 ✓" feedback deadline for the CA download URL.
+    /// "已复制" feedback deadline for the CA download URL.
     pub copied_ca_until: Option<std::time::Instant>,
     /// Devices page search box (lazily created — InputState needs a Window).
     pub device_search: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
@@ -167,7 +181,7 @@ pub struct ShellView {
     pub pointer_acceleration: f32,
     pub pointer_inertia: f32,
     pub pointer_gestures: bool,
-    /// "✓ 已同步至在线设备" feedback deadline (1.8 s after a save).
+    /// "已同步至在线设备" feedback deadline (1.8 s after a save).
     pub saved_until: Option<std::time::Instant>,
     /// Phone HUD preview state mirror.
     pub hud_mode: palmpad_server::HudMode,
@@ -813,9 +827,14 @@ impl ShellView {
                     .child(
                         div()
                             .w(px(20.))
-                            .text_center()
-                            .text_size(px(14.))
-                            .child(tab.glyph()),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                gpui_kit::component::Icon::new(tab.icon())
+                                    .size(px(16.))
+                                    .text_color(if active { p.accent } else { p.ink_2 }),
+                            ),
                     )
                     .child(tab.title())
                     .when(tab == Tab::Devices && self.online_count > 0, |item| {
@@ -888,8 +907,13 @@ impl ShellView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(15.))
-                                            .child("☰"),
+                                            .child(
+                                                gpui_kit::component::Icon::new(
+                                                    gpui_kit::assets::IconName::Menu,
+                                                )
+                                                .size(px(16.))
+                                                .text_color(p.accent_ink),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -956,7 +980,11 @@ impl ShellView {
                                 gpui::MouseButton::Left,
                                 cx.listener(|shell, _, _, cx| shell.cycle_theme(cx)),
                             )
-                            .child("◐")
+                            .child(
+                                gpui_kit::component::Icon::new(self.theme_pref.icon())
+                                    .size(px(14.))
+                                    .text_color(p.ink_2),
+                            )
                             .child(self.theme_pref.label()),
                     ),
             )
