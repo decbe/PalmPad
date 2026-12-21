@@ -473,7 +473,7 @@ describe("MSE sourceopen flow", () => {
     }
   });
 
-  it("uses consecutive pts delta as the fMP4 sample duration", async () => {
+  it("keeps a contiguous MSE timeline with a fixed 30 fps sample slot", async () => {
     const socket = new FakeSocket();
     const client = {
       requestWsVideo: vi.fn(async () => ({ ticket: "v-dur", codec: "avc1.42e01f", width: 320, height: 240, fps: 30 })),
@@ -532,11 +532,11 @@ describe("MSE sourceopen flow", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       socket.open();
       await started;
-      socket.frame(sealVideo(0, IDR_AU, true)); // pts 0 -> first sample fallback 3000
+      socket.frame(sealVideo(0, IDR_AU, true)); // pts 0 -> tick 0
       await Promise.resolve();
-      socket.frame(sealVideo(1, P_AU, false)); // pts 33 -> delta 33ms -> 2970 ticks
+      socket.frame(sealVideo(1, P_AU, false)); // pts 33 -> next 30 fps slot
       await Promise.resolve();
-      expect(durations).toEqual([3000, 2970]);
+      expect(durations).toEqual([3000, 3000]);
       controller.stop();
     } finally {
       URL.createObjectURL = realCreate;
@@ -882,6 +882,125 @@ describe("WS video direct surface", () => {
       URL.createObjectURL = realCreate;
       URL.revokeObjectURL = realRevoke;
     }
+  });
+
+  it("preferMse skips WebCodecs and appends to an MSE video surface", async () => {
+    const realCreate = URL.createObjectURL;
+    const realRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mse-forced");
+    URL.revokeObjectURL = vi.fn(() => {});
+    try {
+      const socket = new FakeSocket();
+      const client = {
+        requestWsVideo: vi.fn(async () => ({ ticket: "v-ios", codec: "avc1.42c032", width: 320, height: 240, fps: 30 })),
+        requestWsVideoKeyframe: vi.fn(),
+        stopWsVideo: vi.fn(),
+      };
+      const createDecoder = vi.fn();
+      const buffers: Array<{ mime: string; data: Uint8Array }> = [];
+      const listeners: Record<string, Array<() => void>> = {};
+      let mime = "";
+      const video = {
+        src: "",
+        muted: false,
+        playsInline: false,
+        autoplay: false,
+        disableRemotePlayback: false,
+        play: vi.fn(async () => {}),
+        pause: vi.fn(),
+        load: vi.fn(),
+        removeAttribute: vi.fn(),
+      } as unknown as HTMLVideoElement;
+      const controller = new WsVideoController({
+        controlUrl: "wss://host/ws/control",
+        handshakeHash: HASH,
+        client,
+        preferMse: true,
+        videoElement: video,
+        createDecoder: createDecoder as never,
+        createMediaSource: () => ({
+          readyState: "open",
+          addSourceBuffer: (value: string) => {
+            mime = value;
+            return {
+              updating: false,
+              appendBuffer: (data: Uint8Array) => {
+                buffers.push({ mime, data });
+                queueMicrotask(() => { for (const fn of [...(listeners.updateend ?? [])]) fn(); });
+              },
+              addEventListener: (type: string, fn: () => void) => { (listeners[type] ??= []).push(fn); },
+              removeEventListener: (type: string, fn: () => void) => {
+                listeners[type] = (listeners[type] ?? []).filter((candidate) => candidate !== fn);
+              },
+            };
+          },
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        }),
+        socketFactory: () => socket as never,
+      });
+      const started = controller.start();
+      await new Promise((r) => setTimeout(r, 0));
+      socket.open();
+      await started;
+      socket.frame(sealers().sealVideo(0, IDR_AU, true));
+      await Promise.resolve();
+      expect(createDecoder).not.toHaveBeenCalled();
+      expect(buffers.length).toBe(2);
+      expect(mime).toBe('video/mp4; codecs="avc1.42e01f"');
+      controller.stop();
+    } finally {
+      URL.createObjectURL = realCreate;
+      URL.revokeObjectURL = realRevoke;
+    }
+  });
+
+  it("preferMse falls back to WebCodecs when the browser has no MSE", async () => {
+    const socket = new FakeSocket();
+    const client = {
+      requestWsVideo: vi.fn(async () => ({ ticket: "v-ios", codec: "avc1.42e01f", width: 320, height: 240, fps: 30 })),
+      requestWsVideoKeyframe: vi.fn(),
+      stopWsVideo: vi.fn(),
+    };
+    const frames: Array<{ data: Uint8Array; keyFrame: boolean }> = [];
+    const decoder = {
+      configure: vi.fn(),
+      decode: (data: { data: Uint8Array; keyFrame: boolean; timestamp: number }) => frames.push(data),
+      flush: async () => {},
+      close: vi.fn(),
+      onconfig: null,
+      onframe: null,
+    };
+    const createDecoder = vi.fn(() => decoder as never);
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage: vi.fn() }),
+    } as unknown as HTMLCanvasElement;
+    const errors: string[] = [];
+    const controller = new WsVideoController({
+      controlUrl: "wss://host/ws/control",
+      handshakeHash: HASH,
+      client,
+      canvas,
+      preferMse: true,
+      // iPhone Safari < 17.1: no ManagedMediaSource and no classic MediaSource.
+      createMediaSource: () => null,
+      createDecoder,
+      onError: (message) => errors.push(message),
+      socketFactory: () => socket as never,
+    });
+    const { sealVideo } = sealers();
+    const started = controller.start();
+    await new Promise((r) => setTimeout(r, 0));
+    socket.open();
+    await started;
+    socket.frame(sealVideo(0, IDR_AU, true));
+    expect(createDecoder).toHaveBeenCalledTimes(1);
+    expect(frames.length).toBe(1);
+    expect(errors).toEqual([]);
+    expect(controller.currentPhase).not.toBe("error");
+    controller.stop();
   });
 
   it("replaces the notified surface on resolution change", async () => {
@@ -1973,6 +2092,19 @@ describe("fMP4 segments", () => {
     return new Uint8Array(0);
   };
   const boxPayload = (data: Uint8Array) => data.subarray(8);
+  /** Find a direct child box, so missing intermediate container boxes fail. */
+  const childBox = (data: Uint8Array, type: string): Uint8Array => {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let offset = 0;
+    while (offset + 8 <= data.length) {
+      const size = view.getUint32(offset, false);
+      if (size < 8 || size > data.length - offset) break;
+      const boxType = new TextDecoder().decode(data.subarray(offset + 4, offset + 8));
+      if (boxType === type) return data.subarray(offset, offset + size);
+      offset += size;
+    }
+    return new Uint8Array(0);
+  };
 
   it("builds a valid init segment with mvex/trex and avcC", () => {
     const description = avcCDecoderDescription(SPS, PPS);
@@ -1982,6 +2114,21 @@ describe("fMP4 segments", () => {
     expect(moov.length).toBeGreaterThan(0);
     expect(findBox(moov, "mvex").length).toBeGreaterThan(0);
     expect(findBox(moov, "trex").length).toBeGreaterThan(0);
+    // MSE parsers require the full sample table hierarchy, not flattened
+    // boxes: moov > trak > mdia > minf > stbl > stsd > avc1 > avcC.
+    const trak = childBox(moov.subarray(8), "trak");
+    expect(trak.length).toBeGreaterThan(0);
+    const mdia = childBox(trak.subarray(8), "mdia");
+    expect(mdia.length).toBeGreaterThan(0);
+    const minf = childBox(mdia.subarray(8), "minf");
+    expect(minf.length).toBeGreaterThan(0);
+    const stbl = childBox(minf.subarray(8), "stbl");
+    expect(stbl.length).toBeGreaterThan(0);
+    const stsd = childBox(stbl.subarray(8), "stsd");
+    expect(stsd.length).toBeGreaterThan(0);
+    const avc1 = childBox(stsd.subarray(16), "avc1");
+    expect(avc1.length).toBeGreaterThan(0);
+    expect(childBox(avc1.subarray(8 + 78), "avcC").length).toBeGreaterThan(0);
     const avcC = findBox(moov, "avcC");
     expect(Array.from(boxPayload(avcC))).toEqual(Array.from(description));
     expect(avc1CodecFromSps(SPS)).toBe("avc1.42e01f");
@@ -2009,16 +2156,21 @@ describe("fMP4 segments", () => {
     expect(boxPayload(mfhd)[0]).toBe(0); // version
     expect(new DataView(mfhd.buffer, mfhd.byteOffset + 12, 4).getUint32(0, false)).toBe(7);
     expect(trun[8]).toBe(0); // version
-    expect(new Uint8Array([trun[9], trun[10], trun[11]]).reduce((n, b) => (n << 8) | b, 0)).toBe(0x000301);
+    expect(new Uint8Array([trun[9], trun[10], trun[11]]).reduce((n, b) => (n << 8) | b, 0)).toBe(0x000701);
     const dataOffset = new DataView(trun.buffer, trun.byteOffset + 16, 4).getUint32(0, false);
     const mdat = findBox(segment, "mdat");
     // mdat payload starts 8 bytes after the mdat box header; dataOffset is
     // relative to the start of the moof box.
     expect(dataOffset).toBe(moof.length + 8);
     expect(mdat.length).toBe(8 + 7);
-    expect(moof.length).toBe(96);
+    expect(moof.length).toBe(100);
     expect(tfdt[8]).toBe(1); // version 1, 64-bit decode time
     expect(new DataView(tfdt.buffer, tfdt.byteOffset + 12, 8).getBigUint64(0, false)).toBe(90000n);
+    // Per-sample flags: keyframe (sync) by default, P slice when not.
+    expect(new DataView(trun.buffer, trun.byteOffset + 28, 4).getUint32(0, false)).toBe(0x02000000);
+    const pred = fmp4MediaSegment(avcc, 90000, 3000, 8, false);
+    const predTrun = findBox(findBox(pred, "moof"), "trun");
+    expect(new DataView(predTrun.buffer, predTrun.byteOffset + 28, 4).getUint32(0, false)).toBe(0x01010000);
   });
 });
 

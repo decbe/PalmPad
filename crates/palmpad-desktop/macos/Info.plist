@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Merge this key into the app bundle's Info.plist. -->
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>PalmPad 需要“屏幕录制”权限来采集屏幕画面与系统声音并发送到已配对的手机。</string>
+</dict>
+</plist>

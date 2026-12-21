@@ -10,7 +10,9 @@ use gpui::{prelude::*, App, Application, Entity, Global, WindowBounds, WindowKin
 use gpui_kit::component::theme::ThemeMode;
 
 use crate::bridge::{PairingBridge, ShellFocus, UiEvent};
-use crate::platform::{hud_window::HudWindow, window_ctl, Backend};
+#[cfg(target_os = "linux")]
+use crate::platform::Backend;
+use crate::platform::{hud_window::HudWindow, window_ctl};
 use crate::runtime::{self, Shell};
 use crate::ui::theme::apply_theme;
 use crate::ui::views::shell::{ShellView, ThemePref};
@@ -132,7 +134,10 @@ impl DesktopApp {
                     // Re-apply the saved rectangle before mapping it so wake-up
                     // resumes exactly where the user left the console.
                     if let Some(rect) = saved_console_rect(cx) {
+                        #[cfg(target_os = "linux")]
                         window_ctl::apply_console_rect(handle, cx, rect);
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = rect;
                     }
                     window_ctl::show_and_focus(handle, cx);
                     tracing::info!("main window restored from background");
@@ -497,30 +502,62 @@ pub fn run() -> anyhow::Result<()> {
                     (main_handle, hud_window, spawn_due)
                 });
                 let mut hud_dead = false;
-                let (main, hud) = cx.update(|cx| {
+                let (mut main, mut hud, main_raw, hud_raw) = cx.update(|cx| {
                     let main = main_handle
                         .map(|handle| {
-                            handle
-                                .update(cx, |_, window, _| window.is_window_active())
-                                .unwrap_or(false)
+                            let mut raw = None;
+                            let active = handle
+                                .update(cx, |_, window, _| {
+                                    raw = window_ctl::raw_window_id(window);
+                                    window.is_window_active()
+                                })
+                                .unwrap_or(false);
+                            (active, raw)
                         })
-                        .unwrap_or(false);
+                        .unwrap_or((false, None));
                     let hud = match hud_window {
                         Some(hud_window) => {
                             if !hud_window.is_alive(cx) {
                                 hud_dead = true;
-                                false
+                                (false, None)
                             } else {
-                                hud_window
+                                let mut raw = None;
+                                let active = hud_window
                                     .handle()
-                                    .update(cx, |_, window, _| window.is_window_active())
-                                    .unwrap_or(false)
+                                    .update(cx, |_, window, _| {
+                                        raw = window_ctl::raw_window_id(window);
+                                        window.is_window_active()
+                                    })
+                                    .unwrap_or(false);
+                                (active, raw)
                             }
                         }
-                        None => false,
+                        None => (false, None),
                     };
-                    (main, hud)
+                    (main.0, hud.0, main.1, hud.1)
                 });
+                // GPUI's cached `active` flag misses FocusOut when a window is
+                // unmapped or the WM hands focus away during a re-map, and a
+                // stale `true` here blocks every commit with "焦点在 PalmPad
+                // 窗口上". On X11 ask the server which window actually owns
+                // the keyboard; the cached flag stays the Wayland fallback
+                // (no queryable active window there) and a failed query keeps
+                // the cached answer so a transient X error does not flip the
+                // guard.
+                #[cfg(target_os = "linux")]
+                {
+                    if window_ctl::current_backend() != Backend::Wayland {
+                        let ids: Vec<u32> = [main_raw, hud_raw].into_iter().flatten().collect();
+                        if !ids.is_empty() {
+                            if let Some(x11_main) =
+                                window_ctl::x11_active_is_one_of(&ids)
+                            {
+                                main = x11_main;
+                                hud = false;
+                            }
+                        }
+                    }
+                }
                 focus_for_poll.observe_main(main);
                 focus_for_poll.observe_hud(hud);
                 if hud_dead {
@@ -659,6 +696,7 @@ fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
         .update(cx, |_, window, cx| {
             // GPUI's X11 backend writes `window_min_size` as physical pixels;
             // re-apply the logical minimum once the scale factor is known.
+            #[cfg(target_os = "linux")]
             window_ctl::apply_min_size(window, CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT);
             window.on_window_should_close(cx, |window, cx| {
                 save_console_from_window(window, cx);
@@ -701,7 +739,10 @@ fn reapply_console_geometry(handle: gpui::AnyWindowHandle, cx: &mut App) {
     let Some(rect) = saved_console_rect(cx) else {
         return;
     };
+    #[cfg(target_os = "linux")]
     window_ctl::apply_console_rect(handle, cx, rect);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (handle, rect);
     cx.spawn(async move |cx| {
         for delay in [160u64, 700] {
             cx.background_executor()
@@ -710,7 +751,10 @@ fn reapply_console_geometry(handle: gpui::AnyWindowHandle, cx: &mut App) {
             cx.update(|cx| {
                 // A display change in between re-clamps the rectangle.
                 if let Some(rect) = saved_console_rect(cx) {
+                    #[cfg(target_os = "linux")]
                     window_ctl::apply_console_rect(handle, cx, rect);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (handle, rect);
                 }
             });
         }

@@ -61,6 +61,7 @@ pub async fn handle_offer(
     device: &Device,
     generation: u64,
     offer: RtcOffer,
+    peer: Option<SocketAddr>,
 ) -> ControlMessage {
     let request_id = offer.request_id.clone();
     let summary: OfferSummary = match palmpad_webrtc::inspect_offer(&offer.sdp) {
@@ -176,11 +177,14 @@ pub async fn handle_offer(
     };
     let status = backend.status();
 
-    // Bind the UDP socket to the host address the phone reaches (the same
-    // address the pairing URL/mDNS advertises). str0m matches incoming STUN
-    // requests against the advertised candidate, so the bound address and the
-    // single advertised host candidate must be the same concrete IP.
-    let bind_ip = select_rtc_ip(&state.host);
+    // Bind the UDP socket to the local interface the phone reached on the
+    // control connection (falling back to the advertised/routed host). A
+    // multi-homed host like a VM with both a Wi-Fi LAN address and a virtual
+    // bridge can have several addresses; advertising one the phone cannot
+    // route to makes every ICE check fail. str0m also matches incoming STUN
+    // destination addresses against the advertised candidate, so the socket
+    // bind and advertised candidate must be the same concrete IP.
+    let bind_ip = select_rtc_ip_for_peer(&state.host, peer);
     let socket = match UdpSocket::bind((bind_ip, 0)).await {
         Ok(socket) => socket,
         Err(error) => {
@@ -317,6 +321,7 @@ pub async fn handle_offer(
     tracing::info!(
         device = %device.name,
         port,
+        bind_ip = %bind_ip,
         video = summary.has_video,
         audio = summary.has_audio,
         mic = summary.has_mic,
@@ -1087,6 +1092,63 @@ async fn pump(
     None
 }
 
+/// Pick the local interface address for RTC media that the peer can reach.
+///
+/// The control WebSocket's remote address tells us which local subnet the
+/// phone is on; choose the local interface in that subnet. When no interface
+/// matches (or the peer is unknown/IPv6), fall back to [`select_rtc_ip`].
+pub fn select_rtc_ip_for_peer(advertised_host: &str, peer: Option<SocketAddr>) -> Ipv4Addr {
+    let Some(SocketAddr::V4(peer)) = peer else {
+        return select_rtc_ip(advertised_host);
+    };
+    let peer_ip = *peer.ip();
+    if peer_ip.is_loopback() {
+        return Ipv4Addr::LOCALHOST;
+    }
+    if peer_ip.is_unspecified() {
+        return select_rtc_ip(advertised_host);
+    }
+    let interfaces: Vec<(Ipv4Addr, Ipv4Addr)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.netmask)),
+            _ => None,
+        })
+        .collect();
+    let preferred = advertised_host.parse::<Ipv4Addr>().ok();
+    if let Some(ip) = select_interface_ip(peer_ip, &interfaces, preferred) {
+        return ip;
+    }
+    select_rtc_ip(advertised_host)
+}
+
+/// Pure subnet match: return the local IPv4 sharing the peer's subnet,
+/// preferring `preferred` when several interfaces match.
+fn select_interface_ip(
+    peer: Ipv4Addr,
+    interfaces: &[(Ipv4Addr, Ipv4Addr)],
+    preferred: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    let mut fallback = None;
+    for &(ip, netmask) in interfaces {
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        let mask = u32::from(netmask);
+        if mask == 0 || (u32::from(peer) & mask) != (u32::from(ip) & mask) {
+            continue;
+        }
+        if Some(ip) == preferred {
+            return Some(ip);
+        }
+        if fallback.is_none() {
+            fallback = Some(ip);
+        }
+    }
+    fallback
+}
+
 /// Pick the concrete IPv4 address to bind/advertise for RTC media.
 ///
 /// Prefers the server's advertised host (what the phone used to reach the
@@ -1128,4 +1190,47 @@ pub fn select_rtc_ip(advertised_host: &str) -> Ipv4Addr {
         }
     }
     Ipv4Addr::LOCALHOST
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr::new(a, b, c, d)
+    }
+
+    #[test]
+    fn selects_the_local_interface_in_the_peer_subnet() {
+        let interfaces = [
+            (v4(192, 168, 122, 40), v4(255, 255, 255, 0)),
+            (v4(192, 168, 110, 193), v4(255, 255, 255, 0)),
+        ];
+        // A phone on Wi-Fi must get the Wi-Fi address, not the VM bridge.
+        assert_eq!(
+            select_interface_ip(v4(192, 168, 110, 77), &interfaces, Some(v4(192, 168, 122, 40))),
+            Some(v4(192, 168, 110, 193))
+        );
+        // The advertised interface wins when both match (e.g. /16 overlaps).
+        let overlapping = [
+            (v4(10, 0, 1, 5), v4(255, 255, 0, 0)),
+            (v4(10, 0, 2, 6), v4(255, 255, 0, 0)),
+        ];
+        assert_eq!(
+            select_interface_ip(v4(10, 0, 3, 9), &overlapping, Some(v4(10, 0, 2, 6))),
+            Some(v4(10, 0, 2, 6))
+        );
+        // No matching subnet falls back to None (caller uses select_rtc_ip).
+        assert_eq!(select_interface_ip(v4(203, 0, 113, 5), &interfaces, None), None);
+    }
+
+    #[test]
+    fn loopback_peer_uses_loopback_candidate() {
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 50000));
+        assert_eq!(
+            select_rtc_ip_for_peer("192.168.110.193", Some(peer)),
+            Ipv4Addr::LOCALHOST
+        );
+    }
 }

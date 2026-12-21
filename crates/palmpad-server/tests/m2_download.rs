@@ -50,7 +50,7 @@ async fn start() -> TestServer {
     state.configure_share(&share).unwrap();
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(listener, app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
     TestServer {
         url: format!("ws://{addr}/ws/control"),

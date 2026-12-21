@@ -3,7 +3,7 @@ import { type WsVideoCandidate } from "./state.svelte.js";
 import { PalmpadClient } from "../client";
 import { isBusinessMediaMessage, isMicTransportError, mapWsVideoPhase } from "../mediaFallback";
 import { MIC_UNAVAILABLE_MESSAGE } from "../micSession";
-import { allowsWsVideo } from "../platform";
+import { allowsWsVideo, allowsWsVideoRace, hasMseSupport, prefersWsMse } from "../platform";
 import { WsMicController } from "../wsMic";
 import { WsVideoController, type WsVideoStats, type WsVideoSurface } from "../wsVideo";
 
@@ -13,6 +13,10 @@ export const WS_MIC_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 10_000] 
 
 export function wsVideoAllowed(): boolean {
   return allowsWsVideo(app.iosNoWsVideo);
+}
+
+export function wsVideoRaceAllowed(): boolean {
+  return allowsWsVideoRace(app.iosNoWsVideo);
 }
 
 export function discardWsCandidate(reason: string): void {
@@ -233,6 +237,7 @@ export function createWsVideoController(
     controlUrl: current.url ?? "",
     handshakeHash: current.handshakeHash() ?? new Uint8Array(),
     client: current,
+    preferMse: prefersWsMse(app.iosNoWsVideo, hasMseSupport(globalThis)),
     onSurface: (next) => {
       if (candidate) {
         if (!candidateLive()) return;
@@ -404,10 +409,10 @@ export async function startWsFallback(
       const controller = createWsVideoController(current, null);
       app.wsVideo = controller;
       try {
+        // Opening the socket is not success: only a decoded frame resets the
+        // retry budget (onPhase "playing"). Resetting here would make every
+        // reconnect retry forever at the shortest delay.
         await controller.start();
-        if (app.wsVideo === controller && app.videoFallback) {
-          app.wsVideoRetryAttempts = 0;
-        }
       } catch (failure) {
         // A late rejection from a controller that has been reset/replaced
         // must not overwrite a new session's video state.
@@ -498,7 +503,7 @@ app.race = new MediaRace({
       !app.connected ||
       !app.videoOpen ||
       app.videoFallback ||
-      !wsVideoAllowed() ||
+      !wsVideoRaceAllowed() ||
       !supportsWsMedia() ||
       current === app.rtcFallbackClient ||
       app.wsCandidate
@@ -533,7 +538,7 @@ app.race = new MediaRace({
       !app.connected ||
       !app.videoOpen ||
       app.videoFallback ||
-      !wsVideoAllowed() ||
+      !wsVideoRaceAllowed() ||
       !supportsWsMedia() ||
       current === app.rtcFallbackClient
     ) return;

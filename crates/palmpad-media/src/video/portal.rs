@@ -16,16 +16,16 @@ use std::time::{Duration, Instant};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType, Stream};
 use ashpd::desktop::{PersistMode, Session};
 use futures_util::StreamExt;
-use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Level,
-    Profile, RateControlMode, UsageType, VuiConfig,
-};
+use openh264::encoder::FrameType;
 use openh264::formats::YUVBuffer;
-use openh264::OpenH264API;
 use pipewire as pw;
 use pw::properties::properties;
 use tokio::sync::watch;
 
+use super::convert::{fit_dimensions, scale_convert_to_i420, PixelFormat, RawFrame};
+use super::encode::{
+    acknowledge_keyframe_requests, bitrate_changed, build_encoder, frame_for_keyframe, EncoderState,
+};
 use super::{EncodedVideoFrame, VideoBackend, VideoConfig, VideoCursor, VideoStatus};
 
 const STREAM_NAME: &str = "palm-pad-screen";
@@ -602,14 +602,6 @@ const STREAM_PAUSE_GRACE: Duration = Duration::from_millis(1500);
 // PipeWire capture
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PixelFormat {
-    Bgrx,
-    Rgbx,
-    Rgba,
-    Bgra,
-}
-
 impl PixelFormat {
     fn from_spa(format: pw::spa::param::video::VideoFormat) -> Option<Self> {
         use pw::spa::param::video::VideoFormat;
@@ -625,15 +617,6 @@ impl PixelFormat {
             None
         }
     }
-}
-
-#[derive(Clone)]
-pub(crate) struct RawFrame {
-    width: u32,
-    height: u32,
-    format: PixelFormat,
-    stride: usize,
-    data: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1024,8 +1007,10 @@ fn run_pipewire_capture(
                         state.paused_since = None;
                     }
                     if let Ok(mut status) = user_data.status.lock() {
-                        status.capturing = true;
-                        status.detail = None;
+                        if status.enabled {
+                            status.capturing = true;
+                            status.detail = None;
+                        }
                     }
                 }
                 StreamState::Paused | StreamState::Unconnected | StreamState::Connecting => {
@@ -1296,106 +1281,6 @@ fn run_pipewire_capture(
 // H.264 encoder
 // ---------------------------------------------------------------------------
 
-struct EncoderState {
-    encoder: Encoder,
-    bitrate_kbps: u32,
-    width: u32,
-    height: u32,
-    created: Instant,
-}
-
-fn h264_level_for_cap(width: u32, height: u32) -> Level {
-    if width > 1920 || height > 1080 {
-        Level::Level_5_0
-    } else if width > 1280 || height > 720 {
-        Level::Level_4_0
-    } else {
-        Level::Level_3_1
-    }
-}
-
-pub(crate) fn build_encoder(
-    config: &VideoConfig,
-    bitrate_kbps: u32,
-    _width: u32,
-    _height: u32,
-) -> Result<Encoder, String> {
-    // Leave the OpenH264 thread count at its default (0/auto). The 1080p
-    // benchmark measured no gain from a fixed pool: 1/2/4 threads were all
-    // within noise (~10.7 ms/frame), so we don't pin a value that only adds
-    // variance. `build_encoder_with_threads` is kept for that benchmark.
-    build_encoder_with_threads(config, bitrate_kbps, 0)
-}
-
-fn build_encoder_with_threads(
-    config: &VideoConfig,
-    bitrate_kbps: u32,
-    threads: u16,
-) -> Result<Encoder, String> {
-    // Keep the SPS level consistent with the capability advertised in the
-    // WebRTC answer. The cap decides the level even when a smaller monitor is
-    // captured, so a session never changes H.264 level mid-stream.
-    let level = h264_level_for_cap(config.max_width, config.max_height);
-    let encoder_config = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(bitrate_kbps.saturating_mul(1000)))
-        .max_frame_rate(FrameRate::from_hz(config.max_fps as f32))
-        .usage_type(UsageType::ScreenContentRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .profile(Profile::Baseline)
-        .level(level)
-        .complexity(Complexity::Low)
-        .skip_frames(true)
-        .adaptive_quantization(false)
-        .background_detection(false)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(config.max_fps.max(1)))
-        // Thread count does not change the SPS profile/level or frame format.
-        .num_threads(threads)
-        .vui(VuiConfig::bt709());
-    Encoder::with_api_config(OpenH264API::from_source(), encoder_config)
-        .map_err(|error| error.to_string())
-}
-
-/// Pick the frame to encode when a keyframe is requested. A static screen
-/// produces no new PipeWire buffer, so reuse the cached frame if present;
-/// without a cache, keep the request latched and wait for the first real frame
-/// rather than fabricating an empty picture.
-fn frame_for_keyframe(
-    incoming: RawFrame,
-    requested: bool,
-    cached: Option<Arc<RawFrame>>,
-) -> RawFrame {
-    if requested {
-        if let Some(frame) = cached {
-            return (*frame).clone();
-        }
-    }
-    incoming
-}
-
-/// Clear exactly the keyframe requests the encoder has just satisfied.
-/// `consumed` is the counter value snapshotted before encoding; a request made
-/// during the encode increments the counter and is preserved for the next
-/// frame. Returns `true` when a higher request is still pending.
-fn acknowledge_keyframe_requests(counter: &AtomicU32, consumed: u32) -> bool {
-    loop {
-        let current = counter.load(Ordering::Relaxed);
-        // All requests up to `consumed` were satisfied by this IDR. Subtract
-        // them; any request made during the encode keeps the remainder > 0.
-        let remaining = current.saturating_sub(consumed);
-        // A concurrent request may land between load and compare_exchange;
-        // retrying keeps it pending instead of clearing it with a stale value.
-        match counter.compare_exchange_weak(
-            current,
-            remaining,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return remaining > 0,
-            Err(_) => continue,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_encoder(
     config: VideoConfig,
@@ -1495,248 +1380,25 @@ fn run_encoder(
         };
         frames_tx.send_replace(Some(Arc::new(frame)));
         if let Ok(mut status) = status.lock() {
-            status.capturing = true;
-            status.width = width;
-            status.height = height;
-            status.fps = config.max_fps;
-            status.bitrate_kbps = requested_bitrate;
-            status.detail = None;
+            if status.enabled {
+                status.capturing = true;
+                status.width = width;
+                status.height = height;
+                status.fps = config.max_fps;
+                status.bitrate_kbps = requested_bitrate;
+                status.detail = None;
+            }
         }
         let _ = &error_slot;
     }
     Ok(())
 }
 
-pub(crate) fn bitrate_changed(previous: u32, next: u32) -> bool {
-    if previous == 0 {
-        return true;
-    }
-    let diff = previous.abs_diff(next);
-    diff * 100 / previous.max(1) >= 20
-}
-
-// ---------------------------------------------------------------------------
-// Pixel conversion
-// ---------------------------------------------------------------------------
-
-/// Fit `width x height` inside `max_width x max_height`, preserving aspect and
-/// rounding to even dimensions (H.264 4:2:0 requirement).
-pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
-    let width = width.max(2);
-    let height = height.max(2);
-    let max_width = max_width.max(2);
-    let max_height = max_height.max(2);
-    let scale_w = max_width as f64 / width as f64;
-    let scale_h = max_height as f64 / height as f64;
-    let scale = scale_w.min(scale_h).min(1.0);
-    let mut out_w = ((width as f64 * scale).round() as u32).max(2) & !1;
-    let mut out_h = ((height as f64 * scale).round() as u32).max(2) & !1;
-    if out_w > max_width {
-        out_w = max_width & !1;
-    }
-    if out_h > max_height {
-        out_h = max_height & !1;
-    }
-    (out_w.max(2), out_h.max(2))
-}
-
-/// Convert a packed BGRx/RGBx/RGBA/BGRA frame to I420 without resampling.
-/// Used when the source already fits the configured cap (the common 1080p
-/// case). Chroma is averaged over each 2x2 block exactly as in the scaled
-/// path, and the BT.709 limited-range luma/chroma coefficients are identical.
-fn convert_packed_to_i420(
-    frame: &RawFrame,
-    src_stride: usize,
-    r_off: usize,
-    g_off: usize,
-    b_off: usize,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    let y_size = w * h;
-    let uv_w = w / 2;
-    let uv_h = h / 2;
-    let mut y_plane = vec![0u8; y_size];
-    let mut u_plane = vec![0u8; uv_w * uv_h];
-    let mut v_plane = vec![0u8; uv_w * uv_h];
-    // Accumulate chroma over each 2x2 block in wider integers, then divide by
-    // four exactly as the bilinear path does (no per-sample rounding).
-    let mut u_acc = vec![0u32; uv_w * uv_h];
-    let mut v_acc = vec![0u32; uv_w * uv_h];
-    for y in 0..h {
-        let row = y * src_stride;
-        for x in 0..w {
-            let base = row + x * 4;
-            let r = frame.data[base + r_off] as i32;
-            let g = frame.data[base + g_off] as i32;
-            let b = frame.data[base + b_off] as i32;
-            let luma = ((2992 * r + 10_066 * g + 1016 * b + 8192) >> 14) + 16;
-            y_plane[y * w + x] = luma.clamp(16, 235) as u8;
-            let u = ((-1649 * r - 5546 * g + 7193 * b + 8192) >> 14) + 128;
-            let v = ((7193 * r - 6534 * g - 659 * b + 8192) >> 14) + 128;
-            // Accumulate chroma into the top-left pixel of each 2x2 block and
-            // divide by four when the block is complete (matching the scaled
-            // path which averages four equally weighted samples).
-            let ci = (y / 2) * uv_w + x / 2;
-            u_acc[ci] += u.clamp(0, 255) as u32;
-            v_acc[ci] += v.clamp(0, 255) as u32;
-        }
-    }
-    for ci in 0..uv_w * uv_h {
-        u_plane[ci] = (u_acc[ci] / 4) as u8;
-        v_plane[ci] = (v_acc[ci] / 4) as u8;
-    }
-    let mut out = Vec::with_capacity(y_size + uv_w * uv_h * 2);
-    out.extend_from_slice(&y_plane);
-    out.extend_from_slice(&u_plane);
-    out.extend_from_slice(&v_plane);
-    Some((out, frame.width, frame.height))
-}
-
-/// Bilinear conversion path used when the source must be scaled to the cap.
-/// Kept as a separate function so the 1:1 fast path can be benchmarked against
-/// it without duplicating the production code.
-fn scale_convert_bilinear(
-    frame: &RawFrame,
-    src_stride: usize,
-    r_off: usize,
-    g_off: usize,
-    b_off: usize,
-    dst_w_u: usize,
-    dst_h_u: usize,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let src_w = frame.width as usize;
-    let src_h = frame.height as usize;
-    let dst_w = dst_w_u as u64;
-    let dst_h = dst_h_u as u64;
-    let y_size = dst_w_u * dst_h_u;
-    let uv_w = dst_w_u / 2;
-    let uv_h = dst_h_u / 2;
-    let mut y_plane = vec![0u8; y_size];
-    let mut u_plane = vec![0u8; uv_w * uv_h];
-    let mut v_plane = vec![0u8; uv_w * uv_h];
-
-    // Fixed-point source coordinate mapping (16.16). Destination pixel centers
-    // map to source pixel centers; coordinates are clamped to the source.
-    let map_x: Vec<(usize, usize, u32)> = (0..dst_w_u)
-        .map(|x| {
-            let sx = (((2 * x as u64 + 1) * src_w as u64) << 15) / dst_w;
-            let sx = sx.saturating_sub(32768);
-            let max = ((src_w - 1) as u64) << 16;
-            let sx = sx.min(max);
-            let x0 = (sx >> 16) as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let frac = (sx & 0xFFFF) as u32;
-            (x0, x1, frac)
-        })
-        .collect();
-    let map_y: Vec<(usize, usize, u32)> = (0..dst_h_u)
-        .map(|y| {
-            let sy = (((2 * y as u64 + 1) * src_h as u64) << 15) / dst_h;
-            let sy = sy.saturating_sub(32768);
-            let max = ((src_h - 1) as u64) << 16;
-            let sy = sy.min(max);
-            let y0 = (sy >> 16) as usize;
-            let y1 = (y0 + 1).min(src_h - 1);
-            let frac = (sy & 0xFFFF) as u32;
-            (y0, y1, frac)
-        })
-        .collect();
-
-    let sample = |x: usize, y: usize| -> (u32, u32, u32) {
-        let base = y * src_stride + x * 4;
-        let r = frame.data[base + r_off] as u32;
-        let g = frame.data[base + g_off] as u32;
-        let b = frame.data[base + b_off] as u32;
-        (r, g, b)
-    };
-
-    let mut u_row = vec![0u32; uv_w];
-    let mut v_row = vec![0u32; uv_w];
-    for (dy, &(y0, y1, fy)) in map_y.iter().enumerate() {
-        let row_off = dy * dst_w_u;
-        let uv_row = dy / 2;
-        if dy % 2 == 0 {
-            u_row.fill(0);
-            v_row.fill(0);
-        }
-        for dx in 0..dst_w_u {
-            let (x0, x1, fx) = map_x[dx];
-            let p00 = sample(x0, y0);
-            let p10 = sample(x1, y0);
-            let p01 = sample(x0, y1);
-            let p11 = sample(x1, y1);
-            let inv_fx = 65_536u64 - fx as u64;
-            let inv_fy = 65_536u64 - fy as u64;
-            let w00 = ((inv_fx * inv_fy) >> 16) as u32;
-            let w10 = ((fx as u64 * inv_fy) >> 16) as u32;
-            let w01 = ((inv_fx * fy as u64) >> 16) as u32;
-            let w11 = ((fx as u64 * fy as u64) >> 16) as u32;
-            let weight_sum = w00 + w10 + w01 + w11;
-            let r = (p00.0 * w00 + p10.0 * w10 + p01.0 * w01 + p11.0 * w11) / weight_sum;
-            let g = (p00.1 * w00 + p10.1 * w10 + p01.1 * w01 + p11.1 * w11) / weight_sum;
-            let b = (p00.2 * w00 + p10.2 * w10 + p01.2 * w01 + p11.2 * w11) / weight_sum;
-            // BT.709 limited range, fixed point 14-bit coefficients.
-            let y = ((2992 * r + 10_066 * g + 1016 * b + 8192) >> 14) + 16;
-            y_plane[row_off + dx] = y.clamp(16, 235) as u8;
-            let u = ((-1649i32 * r as i32 - 5546 * g as i32 + 7193 * b as i32 + 8192) >> 14) + 128;
-            let v = ((7193 * r as i32 - 6534 * g as i32 - 659 * b as i32 + 8192) >> 14) + 128;
-            let ci = dx / 2;
-            u_row[ci] += u.clamp(0, 255) as u32;
-            v_row[ci] += v.clamp(0, 255) as u32;
-        }
-        if dy % 2 == 1 {
-            let uv_off = uv_row * uv_w;
-            for cx in 0..uv_w {
-                u_plane[uv_off + cx] = (u_row[cx] / 4) as u8;
-                v_plane[uv_off + cx] = (v_row[cx] / 4) as u8;
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(y_size + uv_w * uv_h * 2);
-    out.extend_from_slice(&y_plane);
-    out.extend_from_slice(&u_plane);
-    out.extend_from_slice(&v_plane);
-    Some((out, dst_w_u as u32, dst_h_u as u32))
-}
-
-pub(crate) fn scale_convert_to_i420(
-    frame: &RawFrame,
-    max_width: u32,
-    max_height: u32,
-) -> Option<(Vec<u8>, u32, u32)> {
-    if frame.width < 2 || frame.height < 2 {
-        return None;
-    }
-    let (dst_w, dst_h) = fit_dimensions(frame.width, frame.height, max_width, max_height);
-    let src_w = frame.width as usize;
-    let src_h = frame.height as usize;
-    let src_stride = frame.stride.max(src_w * 4);
-    if frame.data.len() < src_stride * src_h {
-        return None;
-    }
-    let (r_off, g_off, b_off) = match frame.format {
-        PixelFormat::Bgrx => (2usize, 1usize, 0usize),
-        PixelFormat::Rgbx => (0, 1, 2),
-        PixelFormat::Rgba => (0, 1, 2),
-        PixelFormat::Bgra => (2, 1, 0),
-    };
-    let dst_w_u = dst_w as usize;
-    let dst_h_u = dst_h as usize;
-    // 1:1 fast path: capture already fits the cap, so sample every pixel
-    // directly instead of paying for a bilinear lookup per channel. Same
-    // BT.709 limited-range coefficients as the general path, so text detail
-    // and colour are unchanged.
-    if dst_w_u == src_w && dst_h_u == src_h {
-        return convert_packed_to_i420(frame, src_stride, r_off, g_off, b_off);
-    }
-    scale_convert_bilinear(frame, src_stride, r_off, g_off, b_off, dst_w_u, dst_h_u)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::convert::{convert_packed_to_i420, scale_convert_bilinear};
+    use crate::video::encode::build_encoder_with_threads;
 
     fn small_video_config() -> VideoConfig {
         VideoConfig {

@@ -126,6 +126,8 @@ export interface WsVideoOptions {
   socketFactory?: (url: string) => SocketLike;
   createDecoder?: (config: DecoderConfig, onFrame: (frame: VideoFrameLike) => void, onConfig: (config: { displayWidth?: number; displayHeight?: number }) => void, onError: (message: string) => void) => VideoDecoderLike | null;
   createMediaSource?: () => MediaSourceLike | null;
+  /** Decode exclusively through MSE (<video>) instead of WebCodecs + canvas. */
+  preferMse?: boolean;
   mediaUrl?: (controlUrl: string) => string;
   videoElement?: HTMLVideoElement | null;
   /** Milliseconds to wait for MediaSource `sourceopen` before failing. */
@@ -246,7 +248,8 @@ interface MseMediaSourceLike extends MediaSourceLike {
 }
 
 const KEYFRAME_REQUEST_INTERVAL_MS = 500;
-const TIMESCALE = 90_000;
+/** Every MSE sample gets one 30 fps slot (3000 ticks at 90 kHz). */
+const MSE_FRAME_TICKS = 3_000;
 /** Keep the WebCodecs decode queue short so Safari VideoToolbox stays healthy. */
 const MAX_DECODE_QUEUE = 4;
 const MAX_PENDING_CHUNKS = 30;
@@ -280,7 +283,6 @@ export class WsVideoController {
   private lastHeight = 0;
   private lastFrameAt = 0;
   private lastKeyframeRequestAt = 0;
-  private lastPtsMs: number | null = null;
   private lastVideoTime: number | null = null;
   private lastTotalFrames = 0;
   private videoFrameCallbackId: number | null = null;
@@ -297,8 +299,6 @@ export class WsVideoController {
   private pumpTimer: ReturnType<typeof setTimeout> | null = null;
   private lastWebCodecsTimestamp = -1;
   private lastMseDts = -1;
-  /** Raw tick of the first sample in the current MSE source; tfdt is relative to it. */
-  private mseOriginTick: number | null = null;
   private bytesWindow = 0;
   private stats: WsVideoStats = {
     framesReceived: 0,
@@ -355,12 +355,11 @@ export class WsVideoController {
     this.stopped = false;
     this.haveKeyframe = false;
     this.consecutiveFailures = 0;
-    this.preferMse = false;
+    this.preferMse = this.options.preferMse === true;
     this.lastSeq = null;
     this.lastSpps = null;
     this.lastWebCodecsTimestamp = -1;
     this.lastMseDts = -1;
-    this.mseOriginTick = null;
     this.lastVideoTime = null;
     this.lastTotalFrames = 0;
     this.lastFrameAt = 0;
@@ -467,7 +466,6 @@ export class WsVideoController {
       this.stats.height = parsed.height;
       this.haveKeyframe = true;
       this.lastSeq = parsed.seq;
-      this.lastPtsMs = null;
       this.configureDecoder(parsed);
       if (!this.decoder && !this.source) return;
     } else {
@@ -480,7 +478,6 @@ export class WsVideoController {
   private resetStreamAfterGap(): void {
     this.haveKeyframe = false;
     this.lastSeq = null;
-    this.lastPtsMs = null;
     this.closeDecoder();
     this.requestKeyframe(true);
   }
@@ -521,17 +518,28 @@ export class WsVideoController {
       codedHeight: parsed.height,
       description,
     };
-    // Only `preferMse` (a permanent downgrade) skips WebCodecs. A changed SPS/PPS
-    // still uses WebCodecs, just with a fresh decoder carrying the new avcC;
-    // `closeDecoder()` above already retired the old generation.
-    const decoder = this.preferMse ? null : this.createDecoder(config, this.decoderGeneration);
+    // Only `preferMse` (a platform policy or a permanent downgrade) skips
+    // WebCodecs. A changed SPS/PPS still uses WebCodecs, just with a fresh
+    // decoder carrying the new avcC; `closeDecoder()` above already retired
+    // the old generation.
+    let decoder = this.preferMse ? null : this.createDecoder(config, this.decoderGeneration);
     if (!decoder) {
       // WebCodecs unavailable (or permanently downgraded) → MSE fallback with
       // the new description and width/height.
       if (this.setupMediaSource(codec, description, parsed)) return;
-      this.haveKeyframe = false;
-      this.fail("当前浏览器不支持 H.264 解码");
-      return;
+      // `preferMse` is only a preference (e.g. iOS prefers MSE to avoid the
+      // WebKit canvas draw path). A browser without MSE constructors (iPhone
+      // Safari before iOS 17.1 has VideoDecoder but no ManagedMediaSource)
+      // must still be allowed to use WebCodecs instead of failing here.
+      if (this.preferMse && this.options.preferMse === true) {
+        this.preferMse = false;
+        decoder = this.createDecoder(config, this.decoderGeneration);
+      }
+      if (!decoder) {
+        this.haveKeyframe = false;
+        this.fail("当前浏览器不支持 H.264 解码");
+        return;
+      }
     }
     this.decoder = decoder;
     this.decoderConfig = config;
@@ -594,17 +602,15 @@ export class WsVideoController {
     if (!source) return false;
     const video = this.options.videoElement ?? this.createSurfaceVideo();
     if (!video) return false;
-    const mime = `video/mp4; codecs=${codec}`;
+    const mime = `video/mp4; codecs="${codec}"`;
 
     this.source = source;
     this.videoEl = video;
     this.sourceBuffer = null;
     this.appendQueue = [fmp4InitSegment(description, parsed.width, parsed.height)];
     this.appending = false;
-    // A fresh source starts its timeline near zero even if WebCodecs was
-    // playing for seconds before the downgrade. `nextMseDts` anchors on the
-    // first appended sample's raw tick.
-    this.mseOriginTick = null;
+    // A fresh source starts at tick 0 even if WebCodecs was playing for
+    // seconds before the downgrade.
     this.lastMseDts = -1;
     this.phase("starting");
 
@@ -902,12 +908,10 @@ export class WsVideoController {
       this.pumpDecodeQueue();
     }
     if (this.source) {
-      const dts = this.nextMseDts(parsed.ptsMs);
-      const delta = this.lastPtsMs === null ? 0 : parsed.ptsMs - this.lastPtsMs;
-      this.lastPtsMs = parsed.ptsMs;
-      const duration =
-        delta > 0 && delta <= 1000 ? Math.round(delta * (TIMESCALE / 1000)) : 3000;
-      this.appendQueue.push(fmp4MediaSegment(avcc, dts, duration, this.mediaSequence++));
+      const dts = this.nextMseDts();
+      this.appendQueue.push(
+        fmp4MediaSegment(avcc, dts, MSE_FRAME_TICKS, this.mediaSequence++, parsed.keyframe),
+      );
       this.flushAppendQueue();
     }
   }
@@ -922,18 +926,19 @@ export class WsVideoController {
     return ts;
   }
 
-  /** First sample of each MSE source defines tick 0; tfdt stays near zero. */
-  private nextMseDts(ptsMs: number): number {
-    const tick = Math.round(ptsMs * (TIMESCALE / 1000));
-    if (this.mseOriginTick === null) this.mseOriginTick = tick;
-    const relative = tick - this.mseOriginTick;
-    if (relative <= this.lastMseDts) {
-      // 1 ms at 90 kHz; keep strictly increasing within the same source.
-      this.lastMseDts += 90;
-      return this.lastMseDts;
+  /**
+   * Keep the MSE timeline contiguous: each sample gets the next 30 fps slot.
+   * Preserving sparse capture gaps would start a new buffered range with a
+   * non-IDR sample, which Chromium drops, freezing the picture after a still
+   * screen. Contiguous samples extend the current range instead.
+   */
+  private nextMseDts(): number {
+    if (this.lastMseDts < 0) {
+      this.lastMseDts = 0;
+      return 0;
     }
-    this.lastMseDts = relative;
-    return relative;
+    this.lastMseDts += MSE_FRAME_TICKS;
+    return this.lastMseDts;
   }
 
   private noteDecodedFrame(): void {
@@ -1051,7 +1056,6 @@ export class WsVideoController {
     this.sourceOpenHandler = null;
     this.appendQueue = [];
     this.appending = false;
-    this.mseOriginTick = null;
     this.lastMseDts = -1;
     if (this.objectUrl) {
       try {

@@ -7,11 +7,13 @@
 //! Wayland toplevels are compositor policy; there we degrade and say so —
 //! the console keeps close-to-exit behaviour instead.
 
+#[cfg(target_os = "linux")]
 use anyhow::{anyhow, Result};
 
 /// Whether an X11 window id still exists on the server. GPUI can keep its
 /// internal handle after the X window was force-destroyed, so liveness checks
 /// must ask the X server rather than trust the handle alone.
+#[cfg(target_os = "linux")]
 pub fn x11_window_exists(window_id: u32) -> bool {
     use x11rb::protocol::xproto::ConnectionExt as _;
     let Ok((conn, _screen)) = x11rb::connect(None) else {
@@ -24,6 +26,37 @@ pub fn x11_window_exists(window_id: u32) -> bool {
         Err(_) => true,
     };
     exists
+}
+
+/// Whether the X server currently gives the keyboard to one of `window_ids`.
+/// Reads `_NET_ACTIVE_WINDOW` (the EWMH truth the WM maintains) instead of
+/// toolkit-local caches, which go stale when a window is unmapped or its
+/// focus events are missed. `None` means X11 could not be asked (no display,
+/// connection failure): callers keep their previous answer instead of
+/// flipping the guard on a transient error.
+#[cfg(target_os = "linux")]
+pub fn x11_active_is_one_of(window_ids: &[u32]) -> Option<bool> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let active_atom = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let reply = conn
+        .get_property(false, root, active_atom, x11rb::protocol::xproto::AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let active = reply.value32()?.next()?;
+    // A zero active window (no focus) never belongs to us.
+    if active == 0 {
+        return Some(false);
+    }
+    Some(window_ids.contains(&active))
 }
 
 /// Whether the GPUI handle still points at a live window. On X11 this also
@@ -52,7 +85,14 @@ pub fn window_alive(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
 /// sampled there describes a position the window never had and must not be
 /// persisted over one saved under X11.
 pub fn can_place_windows() -> bool {
-    current_backend() != crate::platform::Backend::Wayland
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        current_backend() != crate::platform::Backend::Wayland
+    }
 }
 
 /// A logical console rectangle clamped so it stays reachable on the display
@@ -83,6 +123,7 @@ pub fn clamp_console_rect(
 /// window manager treats as physical pixels; on a 2x display that would halve
 /// the usable minimum. Called once after the window exists, when the scale
 /// factor is known. Other backends already use logical units.
+#[cfg(target_os = "linux")]
 pub fn apply_min_size(window: &gpui::Window, logical_width: f32, logical_height: f32) {
     if current_backend() == crate::platform::Backend::Wayland {
         return;
@@ -118,6 +159,7 @@ pub fn apply_min_size(window: &gpui::Window, logical_width: f32, logical_height:
 
 /// Move and resize a hidden or visible X11 toplevel. Bounds are logical, so
 /// they are multiplied by the window's scale factor before hitting X11.
+#[cfg(target_os = "linux")]
 pub fn apply_console_rect(
     handle: gpui::AnyWindowHandle,
     cx: &mut gpui::App,
@@ -165,6 +207,7 @@ pub fn current_backend() -> crate::platform::Backend {
 
 /// Hide (unmap) a toplevel. On XWayland the window keeps its state; the
 /// process keeps running (tray-resident shell).
+#[cfg(target_os = "linux")]
 pub fn hide_window(raw_window_id: u32) -> Result<()> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -180,6 +223,7 @@ pub fn hide_window(raw_window_id: u32) -> Result<()> {
 
 /// Map the window again and ask the WM to raise + focus it, mirroring the
 /// old shell's `show -> unminimize -> activate` sequence.
+#[cfg(target_os = "linux")]
 pub fn show_window(raw_window_id: u32) -> Result<()> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -207,6 +251,7 @@ pub fn show_window(raw_window_id: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn atom(conn: &x11rb::rust_connection::RustConnection, name: &str) -> Result<u32> {
     use x11rb::protocol::xproto::ConnectionExt as _;
     Ok(conn
@@ -217,7 +262,10 @@ fn atom(conn: &x11rb::rust_connection::RustConnection, name: &str) -> Result<u32
         .atom)
 }
 
-/// The X11 window id behind a GPUI window, if the platform exposes one.
+/// The X11 window id behind a GPUI window, if the platform exposes one. On
+/// non-X11 platforms (Windows) no GPUI window is an X11 toplevel, so callers
+/// treat `None` as "no platform window control" — which is the honest answer.
+#[cfg(target_os = "linux")]
 pub fn raw_window_id(window: &gpui::Window) -> Option<u32> {
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
@@ -227,40 +275,86 @@ pub fn raw_window_id(window: &gpui::Window) -> Option<u32> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn raw_window_id(_window: &gpui::Window) -> Option<u32> {
+    None
+}
+
+/// The Win32 HWND behind a GPUI window (Windows only).
+#[cfg(target_os = "windows")]
+pub fn raw_hwnd(window: &gpui::Window) -> Option<isize> {
+    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
 /// Hide the window passed directly to a close callback. Using the live
 /// `Window` reference avoids re-entering `AnyWindowHandle::update` while
 /// GPUI is already handling that window's close request.
 pub fn hide_current(window: &gpui::Window) -> bool {
-    if current_backend() == crate::platform::Backend::Wayland {
-        tracing::info!("bare Wayland cannot hide windows; keeping the console visible");
-        return false;
-    }
-    let raw = raw_window_id(window);
-    let result = raw
-        .ok_or_else(|| anyhow!("no X11 window id"))
-        .and_then(hide_window);
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(%error, "cannot hide the console window");
-            false
+    #[cfg(target_os = "linux")]
+    {
+        if current_backend() == crate::platform::Backend::Wayland {
+            tracing::info!("bare Wayland cannot hide windows; keeping the console visible");
+            return false;
         }
+        let raw = raw_window_id(window);
+        let result = raw
+            .ok_or_else(|| anyhow!("no X11 window id"))
+            .and_then(hide_window);
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "cannot hide the console window");
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Windows closes-to-tray go through the native window path instead.
+        let _ = window;
+        tracing::debug!("hide_current is X11-only; keeping the window visible");
+        false
     }
 }
 
 /// Hide the window behind this GPUI handle. Returns `false` when the current
 /// backend cannot hide toplevels (bare Wayland) or the X11 call fails.
 pub fn hide(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
-    if current_backend() == crate::platform::Backend::Wayland {
-        tracing::info!("bare Wayland cannot hide windows; keeping the console visible");
-        return false;
+    #[cfg(target_os = "windows")]
+    {
+        return handle
+            .update(cx, |_, window, _| {
+                let Some(hwnd) = raw_hwnd(window) else {
+                    return false;
+                };
+                use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                unsafe { ShowWindow(hwnd as _, SW_HIDE) };
+                true
+            })
+            .unwrap_or(false);
     }
-    match handle.update(cx, |_, window, _| hide_current(window)) {
-        Ok(hidden) => hidden,
-        Err(error) => {
-            tracing::warn!(%error, "cannot update the window while hiding it");
-            false
+    #[cfg(target_os = "linux")]
+    {
+        if current_backend() == crate::platform::Backend::Wayland {
+            tracing::info!("bare Wayland cannot hide windows; keeping the console visible");
+            return false;
         }
+        return match handle.update(cx, |_, window, _| hide_current(window)) {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                tracing::warn!(%error, "cannot update the window while hiding it");
+                false
+            }
+        };
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (handle, cx);
+        false
     }
 }
 
@@ -268,6 +362,7 @@ pub fn hide(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
 /// when the handle no longer points to a live window (so callers can recreate
 /// it); mapping failure on X11 is logged but still counts as a live handle.
 pub fn show_and_focus(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
+    #[cfg(target_os = "linux")]
     if current_backend() != crate::platform::Backend::Wayland {
         handle
             .update(cx, |_, window, _| {
@@ -288,6 +383,7 @@ pub fn show_and_focus(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool
 
 /// Map the window without sending `_NET_ACTIVE_WINDOW`, so restoring the HUD
 /// never steals keyboard focus from the user's text field.
+#[cfg(target_os = "linux")]
 fn map_window_only(raw_window_id: u32) -> Result<()> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -306,6 +402,7 @@ pub fn hud_set_window_visible(handle: gpui::AnyWindowHandle, cx: &mut gpui::App,
     if visible {
         handle
             .update(cx, |_, window, _| {
+                #[cfg(target_os = "linux")]
                 if current_backend() != crate::platform::Backend::Wayland {
                     if let Some(id) = raw_window_id(window) {
                         if let Err(error) = map_window_only(id) {
@@ -313,6 +410,12 @@ pub fn hud_set_window_visible(handle: gpui::AnyWindowHandle, cx: &mut gpui::App,
                         }
                     }
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = raw_hwnd(window) {
+                    crate::platform::hud_window::win::show_no_activate(hwnd);
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                let _ = window;
             })
             .ok();
     } else {

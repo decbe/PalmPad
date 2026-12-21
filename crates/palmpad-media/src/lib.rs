@@ -79,6 +79,12 @@ pub trait VirtualMic: Send + Sync {
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(all(target_os = "windows", any(feature = "audio", feature = "video")))]
+pub(crate) mod windows;
+
+#[cfg(all(target_os = "macos", any(feature = "audio", feature = "video")))]
+pub(crate) mod macos;
+
 pub mod audio_source;
 #[cfg(feature = "audio")]
 pub mod opus;
@@ -94,15 +100,29 @@ pub use opus::{OpusDecoder, OpusEncoder, MAX_OPUS_PACKET};
 
 pub use resample::{rms, Resampler};
 
-/// Audio factory for the media lane. Requires the `audio` feature; the Linux
-/// backend shells out to `pw-record` (PipeWire) or `parec` (PulseAudio), so no
-/// ALSA development package is needed to build or run it.
+/// Audio factory for the media lane. Requires the `audio` feature. Linux
+/// shells out to `pw-record`/`parec`, Windows uses WASAPI loopback and macOS
+/// captures system audio through ScreenCaptureKit.
 #[cfg(all(target_os = "linux", feature = "audio"))]
 pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
     std::sync::Arc::new(linux::CommandAudioFactory::detect())
 }
 
-#[cfg(not(all(target_os = "linux", feature = "audio")))]
+#[cfg(all(target_os = "windows", feature = "audio"))]
+pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
+    std::sync::Arc::new(windows::WindowsAudioFactory)
+}
+
+#[cfg(all(target_os = "macos", feature = "audio"))]
+pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
+    std::sync::Arc::new(macos::MacAudioFactory)
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "audio"),
+    all(target_os = "windows", feature = "audio"),
+    all(target_os = "macos", feature = "audio")
+)))]
 pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
     std::sync::Arc::new(UnsupportedAudio)
 }

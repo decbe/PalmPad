@@ -11,17 +11,43 @@ tokio.workspace = true
 tracing = { workspace = true, optional = true }
 audiopus = { version = "0.2", optional = true }
 openh264 = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+cc = "1"
 
 [features]
 # Opus encoding and PipeWire/PulseAudio capture. Off by default so the CLI can
 # be built without it; `audiopus` vendors the Opus sources, and capture uses
 # the session's `pw-record`/`parec`, so no development packages are required.
 audio = ["dep:audiopus"]
-# Screen capture (xdg-desktop-portal + PipeWire) and software H.264 encoding.
-# Off by default; requires libpipewire-0.3 at build time on Linux.
+# Screen capture (portal/PipeWire on Linux, ScreenCaptureKit on macOS, DXGI on
+# Windows) plus H.264 encoding (OpenH264 fallback; hardware encoders where the
+# platform provides them). Off by default; Linux needs libpipewire-0.3.
 video = ["dep:openh264", "dep:ashpd", "dep:pipewire", "dep:tracing", "dep:futures-util"]

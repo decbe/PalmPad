@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
     decode_control, encode_control, Auth, AuthChallenge, ClientRole, ControlMessage, Hello,
-    MicStart, MicStop, PROTOCOL_VERSION, VideoError, VideoKeyframe, VideoStart, VideoStop,
+    MicStart, MicStop, VideoError, VideoKeyframe, VideoStart, VideoStop, PROTOCOL_VERSION,
 };
 use palmpad_crypto::{Direction, Handshake, LaneCipher, StaticKeypair};
 use palmpad_input::UnsupportedBackend;
@@ -119,7 +119,10 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-async fn start_server(video: Option<Arc<dyn VideoBackend>>, mic: Option<Arc<dyn VirtualMic>>) -> TestServer {
+async fn start_server(
+    video: Option<Arc<dyn VideoBackend>>,
+    mic: Option<Arc<dyn VirtualMic>>,
+) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = AppState::new(
@@ -137,10 +140,12 @@ async fn start_server(video: Option<Arc<dyn VideoBackend>>, mic: Option<Arc<dyn 
         state.configure_virtual_mic(mic);
     }
     let audit_dir = temp_dir("audit");
-    state.configure_audit(audit_dir.join("audit.jsonl")).unwrap();
+    state
+        .configure_audit(audit_dir.join("audit.jsonl"))
+        .unwrap();
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(listener, app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
     TestServer {
         control_url: format!("ws://{addr}/ws/control"),
@@ -409,7 +414,11 @@ async fn ws_mic_ticket_writes_pcm_to_virtual_source() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(samples.len(), 960, "PCM samples should reach the virtual mic");
+    assert_eq!(
+        samples.len(),
+        960,
+        "PCM samples should reach the virtual mic"
+    );
     assert_eq!(samples[0], 0);
     assert_eq!(samples[959], 959);
 
@@ -428,7 +437,10 @@ async fn ws_mic_ticket_writes_pcm_to_virtual_source() {
     while Instant::now() < deadline && !sinks[0].lock().unwrap().stopped {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(sinks[0].lock().unwrap().stopped, "stop must close the mic sink");
+    assert!(
+        sinks[0].lock().unwrap().stopped,
+        "stop must close the mic sink"
+    );
     let audit = std::fs::read_to_string(server.audit_dir.join("audit.jsonl")).unwrap();
     assert!(audit.contains("\"event\":\"ws_mic_stop\""), "{audit}");
     assert!(audit.contains("\"packets\":1"), "{audit}");
@@ -473,7 +485,9 @@ async fn ws_video_requires_scope_and_backend() {
     )
     .await;
     match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
-        ControlMessage::VideoError(VideoError { request_id, code, .. }) => {
+        ControlMessage::VideoError(VideoError {
+            request_id, code, ..
+        }) => {
             assert_eq!(request_id.as_deref(), Some("no-backend"));
             assert_eq!(code, "rtc_unavailable");
         }
@@ -558,7 +572,10 @@ async fn ws_mic_stream_stops_on_revoke() {
     while Instant::now() < deadline && !sinks[0].lock().unwrap().stopped {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(sinks[0].lock().unwrap().stopped, "revoke must stop the mic sink");
+    assert!(
+        sinks[0].lock().unwrap().stopped,
+        "revoke must stop the mic sink"
+    );
 }
 
 #[cfg(feature = "audio")]
@@ -598,13 +615,19 @@ async fn removing_mic_scope_stops_stream_without_deadlock() {
             .unwrap();
     })
     .await;
-    assert!(result.is_ok(), "set_scopes deadlocked with an active WS mic stream");
+    assert!(
+        result.is_ok(),
+        "set_scopes deadlocked with an active WS mic stream"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && !sinks[0].lock().unwrap().stopped {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(sinks[0].lock().unwrap().stopped, "removing scope must stop the mic sink");
+    assert!(
+        sinks[0].lock().unwrap().stopped,
+        "removing scope must stop the mic sink"
+    );
 }
 
 #[cfg(feature = "audio")]
@@ -632,14 +655,19 @@ async fn video_stop_does_not_cancel_mic_stream() {
     send_lane(
         &mut paired.ws,
         &mut paired.tx,
-        &ControlMessage::VideoStart(VideoStart { request_id: None, options: None }),
+        &ControlMessage::VideoStart(VideoStart {
+            request_id: None,
+            options: None,
+        }),
     )
     .await;
     let vt = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
         ControlMessage::VideoTicket(t) => t,
         other => panic!("expected video_ticket, got {other:?}"),
     };
-    let (_vmedia, _) = connect_async(media_url(&server.control_url, &vt.ticket)).await.unwrap();
+    let (_vmedia, _) = connect_async(media_url(&server.control_url, &vt.ticket))
+        .await
+        .unwrap();
 
     send_lane(
         &mut paired.ws,
@@ -651,7 +679,9 @@ async fn video_stop_does_not_cancel_mic_stream() {
         ControlMessage::MicTicket(t) => t,
         other => panic!("expected mic_ticket, got {other:?}"),
     };
-    let (_mmedia, _) = connect_async(media_url(&server.control_url, &mt.ticket)).await.unwrap();
+    let (_mmedia, _) = connect_async(media_url(&server.control_url, &mt.ticket))
+        .await
+        .unwrap();
     let sinks = fake.sinks();
     assert_eq!(sinks.len(), 1);
 
@@ -663,7 +693,10 @@ async fn video_stop_does_not_cancel_mic_stream() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!sinks[0].lock().unwrap().stopped, "video_stop must not stop the mic stream");
+    assert!(
+        !sinks[0].lock().unwrap().stopped,
+        "video_stop must not stop the mic stream"
+    );
 }
 
 #[tokio::test]
@@ -686,7 +719,10 @@ async fn video_stop_invalidates_its_ticket() {
     send_lane(
         &mut paired.ws,
         &mut paired.tx,
-        &ControlMessage::VideoStart(VideoStart { request_id: None, options: None }),
+        &ControlMessage::VideoStart(VideoStart {
+            request_id: None,
+            options: None,
+        }),
     )
     .await;
     let ticket = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
@@ -726,7 +762,10 @@ async fn closing_control_socket_cancels_ws_media_tickets() {
     send_lane(
         &mut paired.ws,
         &mut paired.tx,
-        &ControlMessage::VideoStart(VideoStart { request_id: None, options: None }),
+        &ControlMessage::VideoStart(VideoStart {
+            request_id: None,
+            options: None,
+        }),
     )
     .await;
     let ticket = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {

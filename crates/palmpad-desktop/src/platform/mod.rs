@@ -16,19 +16,28 @@ use std::sync::OnceLock;
 pub enum Backend {
     X11,
     Wayland,
+    #[cfg(target_os = "windows")]
+    Windows,
 }
 
 /// Resolve `PALMPAD_BACKEND=x11|wayland|auto`. `auto` picks X11 when a
 /// (usually XWayland) `DISPLAY` exists, else Wayland.
 pub fn selected_backend() -> Backend {
-    match std::env::var("PALMPAD_BACKEND").as_deref() {
-        Ok("x11") => Backend::X11,
-        Ok("wayland") => Backend::Wayland,
-        _ => {
-            if std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) {
-                Backend::X11
-            } else {
-                Backend::Wayland
+    #[cfg(target_os = "windows")]
+    {
+        Backend::Windows
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match std::env::var("PALMPAD_BACKEND").as_deref() {
+            Ok("x11") => Backend::X11,
+            Ok("wayland") => Backend::Wayland,
+            _ => {
+                if std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) {
+                    Backend::X11
+                } else {
+                    Backend::Wayland
+                }
             }
         }
     }

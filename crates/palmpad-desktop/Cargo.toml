@@ -15,7 +15,6 @@ palmpad-media = { path = "../palmpad-media", features = ["video"] }
 gpui-kit.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
-x11rb.workspace = true
 ksni = { workspace = true, features = ["blocking"] }
 interprocess.workspace = true
 raw-window-handle.workspace = true
@@ -31,6 +30,23 @@ anyhow = "1"
 async-channel = "2"
 axum.workspace = true
 tokio.workspace = true
+
+# Window-control X11 calls (window_ctl.rs) and the HUD XShape work. On Windows
+# x11rb's `allow-unsafe-code` feature emits `#[link(name = "xcb")]` even though
+# the code is never used there, so keep it off that target.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
+
+# Native HUD/window calls on Windows (drag, hide/show, card hit region,
+# transparent borderless style).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [[bin]]
 name = "palmpad-desktop"

@@ -261,8 +261,11 @@ fn is_executable(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        // Windows has no executable bit in the metadata; extension checks are
+        // the platform idiom, but any readable file is accepted here so the
+        // helper path works from the bundled layout too.
         true
     }
 }

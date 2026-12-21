@@ -76,7 +76,7 @@ async fn start(settings: Settings) -> (String, Arc<AppState>) {
     state.configure_settings(settings);
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(listener, app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
     (format!("ws://{addr}/ws/control"), state)
 }

@@ -12,6 +12,14 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+#[cfg(feature = "video")]
+pub(crate) mod bitstream;
+#[cfg(feature = "video")]
+pub(crate) mod convert;
+pub(crate) mod cursor;
+#[cfg(feature = "video")]
+pub(crate) mod encode;
+
 /// Encoder/capture limits chosen by the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoConfig {
@@ -308,8 +316,10 @@ impl SyntheticEncoder {
     fn new(config: &VideoConfig, bitrate_kbps: u32) -> Option<Self> {
         let width = config.max_width.max(2) & !1;
         let height = config.max_height.max(2) & !1;
+        // Reuse the platform-neutral encoder setup so tests and demos get the
+        // same SPS profile/level as the real capture path.
         let encoder =
-            crate::video::portal::build_encoder(config, bitrate_kbps, width, height).ok()?;
+            crate::video::encode::build_encoder(config, bitrate_kbps, width, height).ok()?;
         Some(Self {
             encoder,
             width,
@@ -326,9 +336,9 @@ impl SyntheticEncoder {
         bitrate_kbps: &AtomicU32,
     ) -> Option<EncodedVideoFrame> {
         let requested = bitrate_kbps.load(Ordering::Relaxed).clamp(200, 12_000);
-        if crate::video::portal::bitrate_changed(self.bitrate_kbps, requested) {
+        if crate::video::encode::bitrate_changed(self.bitrate_kbps, requested) {
             let rebuilt =
-                crate::video::portal::build_encoder(config, requested, self.width, self.height)
+                crate::video::encode::build_encoder(config, requested, self.width, self.height)
                     .ok()?;
             self.encoder = rebuilt;
             self.bitrate_kbps = requested;
@@ -452,7 +462,29 @@ fn platform_backend(
     ))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "video")))]
+#[cfg(all(target_os = "macos", feature = "video"))]
+fn platform_backend(
+    config: VideoConfig,
+    _runtime: tokio::runtime::Handle,
+    _restore_token_path: Option<std::path::PathBuf>,
+) -> Arc<dyn VideoBackend> {
+    Arc::new(crate::macos::MacVideoBackend::new(config))
+}
+
+#[cfg(all(target_os = "windows", feature = "video"))]
+fn platform_backend(
+    config: VideoConfig,
+    runtime: tokio::runtime::Handle,
+    _restore_token_path: Option<std::path::PathBuf>,
+) -> Arc<dyn VideoBackend> {
+    Arc::new(crate::windows::WindowsVideoBackend::new(config, runtime))
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "video"),
+    all(target_os = "macos", feature = "video"),
+    all(target_os = "windows", feature = "video")
+)))]
 fn platform_backend(
     _config: VideoConfig,
     _runtime: tokio::runtime::Handle,

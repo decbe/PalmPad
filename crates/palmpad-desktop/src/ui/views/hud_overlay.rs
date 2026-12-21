@@ -17,6 +17,8 @@ use gpui::{
 use gpui_kit::component::StyledExt as _;
 
 use crate::platform::hud_window::{HUD_CARD_BOTTOM_MARGIN, HUD_CARD_HEIGHT, HUD_CARD_WIDTH};
+#[cfg(target_os = "windows")]
+use crate::platform::hud_window::HUD_WIDTH;
 
 const AUTO_HIDE_AFTER: Duration = Duration::from_secs(15);
 /// After the pointer leaves an empty HUD, keep it expanded for this long
@@ -246,6 +248,23 @@ impl HudOverlayView {
         cx.notify();
     }
 
+    /// Hide the desktop HUD and persist the off switch. Runs after the
+    /// current event dispatch: disabling updates this same view (clear text,
+    /// collapse), which must not happen re-entrantly from its own listener.
+    fn close_hud(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |_view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            cx.update(|cx| {
+                if let Err(error) = crate::app::apply_input_hud_enabled(cx, false) {
+                    tracing::warn!(%error, "cannot disable the input HUD from its close button");
+                }
+            });
+        })
+        .detach();
+    }
+
     fn toggle_locked(&mut self, cx: &mut Context<Self>) {
         self.locked = !self.locked;
         let locked = self.locked;
@@ -271,8 +290,15 @@ impl HudOverlayView {
         let raw_id = crate::platform::window_ctl::raw_window_id(window);
         #[cfg(target_os = "linux")]
         let start_position = raw_id.and_then(crate::platform::hud_window::x11::window_position);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let hwnd = crate::platform::window_ctl::raw_hwnd(window);
+        #[cfg(target_os = "windows")]
+        let scale = window.scale_factor().max(0.01);
+        #[cfg(target_os = "windows")]
+        let start_position: Option<palmpad_server::HudPosition> = None;
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let start_position = None;
+        #[cfg(not(target_os = "windows"))]
         window.start_window_move();
         self.dragging = true;
         cx.notify();
@@ -281,9 +307,19 @@ impl HudOverlayView {
             // released. A timeout guarantees the state cannot stick if the
             // compositor moves the window through a different path.
             let deadline = Instant::now() + Duration::from_secs(60);
+            // Give the WM time to grab the pointer (X11), then wait until
+            // Button1 is released. A timeout guarantees the state cannot stick
+            // if the compositor moves the window through a different path.
+            #[cfg(target_os = "linux")]
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
+            #[cfg(target_os = "windows")]
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            #[cfg(target_os = "windows")]
+            let mut drag_anchor: Option<(palmpad_server::HudPosition, (i32, i32))> = None;
             loop {
                 let still_dragging = view.update(cx, |view, _| view.dragging).unwrap_or(false);
                 if !still_dragging {
@@ -292,15 +328,56 @@ impl HudOverlayView {
                 #[cfg(target_os = "linux")]
                 let held = raw_id.is_some()
                     && crate::platform::hud_window::x11::pointer_button1_down().unwrap_or(false);
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "windows")]
+                let held = {
+                    // GPUI's start_window_move is a no-op on Windows, so move
+                    // the window with the cursor while the button is held. The
+                    // anchor is taken after a possible compact->expanded
+                    // layout move so the first frame does not jump.
+                    if drag_anchor.is_none() {
+                        // Wait for a compact->expanded resize to finish so the
+                        // anchor is the expanded card origin, not the pill's.
+                        let expanded = hwnd
+                            .and_then(crate::platform::hud_window::win::client_geometry)
+                            .is_some_and(|(_, _, width, _)| {
+                                width as f32 + 2.0 >= HUD_WIDTH * scale
+                            });
+                        if expanded {
+                            let origin = hwnd.and_then(|handle| {
+                                crate::platform::hud_window::win::window_position(handle, scale)
+                            });
+                            let cursor = crate::platform::hud_window::win::cursor_position();
+                            if let (Some(origin), Some(cursor)) = (origin, cursor) {
+                                drag_anchor = Some((origin, cursor));
+                            }
+                        }
+                    }
+                    if let (Some(handle), Some((origin, cursor_start))) = (hwnd, drag_anchor) {
+                        if let Some((cursor_x, cursor_y)) =
+                            crate::platform::hud_window::win::cursor_position()
+                        {
+                            let px_x = (origin.x as f32 * scale).round() as i32
+                                + (cursor_x - cursor_start.0);
+                            let px_y = (origin.y as f32 * scale).round() as i32
+                                + (cursor_y - cursor_start.1);
+                            let _ = crate::platform::hud_window::win::move_window_client(
+                                handle, px_x, px_y,
+                            );
+                        }
+                    }
+                    crate::platform::hud_window::win::pointer_button_down()
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 let held = false;
                 if !held || Instant::now() >= deadline {
                     break;
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(60))
+                    .timer(Duration::from_millis(16))
                     .await;
             }
+            #[cfg(target_os = "windows")]
+            let start_position = drag_anchor.map(|(origin, _)| origin).or(start_position);
             view.update(cx, |view, cx| view.finish_drag(raw_id, start_position, cx))
                 .ok();
         })
@@ -324,11 +401,16 @@ impl HudOverlayView {
                 let hud = cx.global::<crate::app::DesktopApp>().hud.clone();
                 hud.and_then(|hud| hud.physical_position(&mut *cx))
             });
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
         let position = {
-            let hud = cx.global::<crate::app::DesktopApp>().hud.clone();
             let _ = raw_id;
+            let hud = cx.global::<crate::app::DesktopApp>().hud.clone();
             hud.and_then(|hud| hud.physical_position(&mut *cx))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let position = {
+            let _ = raw_id;
+            None
         };
         if let Some(pos) = position {
             // A click without movement must not turn the default position into
@@ -349,6 +431,13 @@ impl HudOverlayView {
         if let Some(id) = raw_id {
             let _ = crate::platform::hud_window::x11::ensure_topmost(id);
         }
+        #[cfg(target_os = "windows")]
+        {
+            let hud = cx.global::<crate::app::DesktopApp>().hud.clone();
+            if let Some(hud) = hud {
+                hud.assert_topmost(&mut *cx);
+            }
+        }
         if self.text.trim().is_empty() && !self.hovered {
             self.schedule_collapse(cx);
         }
@@ -363,6 +452,7 @@ impl Default for HudOverlayView {
 }
 
 impl Render for HudOverlayView {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.pointer_poll_started {
             self.pointer_poll_started = true;
@@ -540,6 +630,23 @@ impl Render for HudOverlayView {
                         cx.listener(|view, _, _, cx| view.toggle_locked(cx)),
                     )
                     .child(if locked { "解锁" } else { "锁定" }),
+            );
+            header = header.child(
+                div()
+                    .id("hud-close")
+                    .cursor_pointer()
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(7.))
+                    .bg(rgb(0xffffff).opacity(0.12))
+                    .text_color(rgb(0xe5e5ea))
+                    .text_size(px(10.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| view.close_hud(cx)),
+                    )
+                    .child("关闭"),
             );
         }
 

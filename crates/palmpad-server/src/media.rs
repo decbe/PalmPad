@@ -12,9 +12,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 #[cfg(feature = "audio")]
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -327,7 +327,9 @@ async fn stream_video(
     let frames_rx = backend.frames();
     let cursor_rx = backend.cursor();
     let (cancel, metrics) = state.begin_ws_media(&device.id, kind.clone(), generation, epoch);
-    metrics.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .connected
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.audit(
         "ws_video_start",
         Some(&device),
@@ -401,12 +403,14 @@ async fn stream_video(
     // Cursor moves at pointer speed; piggyback on the frame path (~33 ms at
     // 30 fps) and also run from the check tick so a paused capture still
     // follows the pointer.
-    let push_cursor = |last_cursor: &mut Option<(f32, f32, bool)>, last_at: &mut std::time::Instant| {
+    let push_cursor = |last_cursor: &mut Option<(f32, f32, bool)>,
+                       last_at: &mut std::time::Instant| {
         let Some(rx) = cursor_rx.as_ref() else { return };
         let Some(cursor) = *rx.borrow() else { return };
         let now = std::time::Instant::now();
         let triple = (cursor.x, cursor.y, cursor.visible);
-        if now.duration_since(*last_at) < Duration::from_millis(33) || *last_cursor == Some(triple) {
+        if now.duration_since(*last_at) < Duration::from_millis(33) || *last_cursor == Some(triple)
+        {
             return;
         }
         state.push_to_device(
@@ -533,7 +537,9 @@ async fn stream_video(
             }
         }
     }
-    metrics.connected.store(false, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .connected
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     state.finish_ws_media(&device.id, &kind, generation, epoch);
     state.broadcast_rtc_config();
     state.audit(
@@ -560,7 +566,11 @@ async fn stream_mic(
     let epoch = redeemed.epoch;
     #[cfg(not(feature = "audio"))]
     {
-        reject(&mut socket, "this build has no PCM decoder (rebuild with --features audio)").await;
+        reject(
+            &mut socket,
+            "this build has no PCM decoder (rebuild with --features audio)",
+        )
+        .await;
         let _ = (device, kind, generation, epoch, &mut rx, &state);
         return;
     }
@@ -570,28 +580,40 @@ async fn stream_mic(
     #[cfg(feature = "audio")]
     let mic = state.virtual_mic().filter(|mic| mic.available());
     #[cfg(feature = "audio")]
-    let Some(mic) = mic else {
+    let Some(mic) = mic
+    else {
         reject(&mut socket, "virtual microphone is not available").await;
         return;
     };
     let (cancel, metrics) = state.begin_ws_media(&device.id, kind.clone(), generation, epoch);
-    metrics.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .connected
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.audit("ws_mic_start", Some(&device), serde_json::json!({}));
     state.broadcast_rtc_config();
 
     #[cfg(feature = "audio")]
     let mut sink: Option<Box<dyn palmpad_media::AudioSink>> = {
         let mic = mic.clone();
-        match tokio::task::spawn_blocking(move || mic.open(palmpad_media::AudioFormat::VOICE)).await {
+        match tokio::task::spawn_blocking(move || mic.open(palmpad_media::AudioFormat::VOICE)).await
+        {
             Ok(Ok(sink)) => Some(sink),
             Ok(Err(error)) => {
-                reject(&mut socket, &format!("virtual microphone open failed: {error}")).await;
+                reject(
+                    &mut socket,
+                    &format!("virtual microphone open failed: {error}"),
+                )
+                .await;
                 state.finish_ws_media(&device.id, &kind, generation, epoch);
                 state.broadcast_rtc_config();
                 return;
             }
             Err(error) => {
-                reject(&mut socket, &format!("virtual microphone task failed: {error}")).await;
+                reject(
+                    &mut socket,
+                    &format!("virtual microphone task failed: {error}"),
+                )
+                .await;
                 state.finish_ws_media(&device.id, &kind, generation, epoch);
                 state.broadcast_rtc_config();
                 return;
@@ -685,7 +707,9 @@ async fn stream_mic(
     if let Some(sink) = sink.as_mut() {
         sink.stop();
     }
-    metrics.connected.store(false, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .connected
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     state.finish_ws_media(&device.id, &kind, generation, epoch);
     state.broadcast_rtc_config();
     state.audit(

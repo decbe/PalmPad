@@ -79,13 +79,22 @@ pub fn web_dir(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
     resolve_web_dir(explicit, resource_dir)
 }
 
-/// Resource directory next to an installed binary. Both the deb and the
-/// AppImage put the executable in `usr/bin` and the PWA in
-/// `usr/lib/PalmPad/web`, which is `/usr/lib/PalmPad` for a deb and
-/// `<AppDir>/usr/lib/PalmPad` inside an AppImage.
+/// Resource directory next to an installed binary. A portable Windows zip
+/// keeps `web/` directly next to the exe. Both the deb and the AppImage put
+/// the executable in `usr/bin` and the PWA in `usr/lib/PalmPad/web`, which is
+/// `/usr/lib/PalmPad` for a deb and `<AppDir>/usr/lib/PalmPad` inside an
+/// AppImage.
 pub fn installed_resource_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("../lib/PalmPad"))
+    Some(resource_dir_for(exe.parent()?))
+}
+
+fn resource_dir_for(exe_dir: &Path) -> PathBuf {
+    if has_index(&exe_dir.join("web")) {
+        exe_dir.to_path_buf()
+    } else {
+        exe_dir.join("../lib/PalmPad")
+    }
 }
 
 /// The lookup itself, split out so it can be tested without a running app.
@@ -273,8 +282,12 @@ fn configure_audio(state: &Arc<AppState>) {
         }
         _ => {
             let factory = palmpad_media::platform_audio();
-            tracing::info!(backend = factory.name(), "audio backend");
-            state.configure_audio(factory);
+            if factory.available() {
+                tracing::info!(backend = factory.name(), "audio backend");
+                state.configure_audio(factory);
+            } else {
+                tracing::info!(backend = factory.name(), "audio backend unavailable");
+            }
         }
     }
 }
@@ -639,6 +652,35 @@ mod tests {
             resolve_web_dir(None, Some(resources.clone())),
             Some(resources.join("web"))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_portable_sibling_web_dir_is_found() {
+        // The Windows zip keeps palmpad.exe and web/ side by side; launching
+        // the exe directly must still serve the PWA.
+        let root = temp_dir("portable");
+        let exe_dir = root.join("app");
+        with_index(&exe_dir.join("web"));
+        let resource = super::resource_dir_for(&exe_dir);
+        assert_eq!(resource, exe_dir);
+        assert_eq!(
+            resolve_web_dir(None, Some(resource)),
+            Some(exe_dir.join("web"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_installed_layout_still_falls_back_to_lib() {
+        let root = temp_dir("layout");
+        let exe_dir = root.join("usr/bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        with_index(&root.join("usr/lib/PalmPad/web"));
+        let resource = super::resource_dir_for(&exe_dir);
+        let found = resolve_web_dir(None, Some(resource)).expect("installed web dir");
+        assert!(found.ends_with("PalmPad/web"), "{}", found.display());
+        assert!(found.join("index.html").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 

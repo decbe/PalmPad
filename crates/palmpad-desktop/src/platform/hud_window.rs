@@ -72,6 +72,12 @@ impl HudCapabilities {
                 keep_above: false,
                 reposition: false,
             },
+            #[cfg(target_os = "windows")]
+            Backend::Windows => Self {
+                click_through: true,
+                keep_above: true,
+                reposition: true,
+            },
         }
     }
 }
@@ -219,7 +225,13 @@ impl HudWindow {
                     tracing::debug!(%error, "cannot reassert input HUD topmost state");
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = super::window_ctl::raw_hwnd(window) {
+                if let Err(error) = win::ensure_topmost(hwnd) {
+                    tracing::debug!(%error, "cannot reassert input HUD topmost state");
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             {
                 let _ = window;
             }
@@ -235,8 +247,11 @@ impl HudWindow {
     pub fn apply_collapsed(&self, cx: &mut App, collapsed: bool) {
         let (w_new, h_new) = window_size_logical(collapsed);
         let result = self.handle.update(cx, |_, window, _| {
+            #[cfg(target_os = "linux")]
             let scale = window.scale_factor();
+            #[cfg(target_os = "linux")]
             let off_x = (COMPACT_OFFSET_X * scale).round() as i32;
+            #[cfg(target_os = "linux")]
             let off_y = (COMPACT_OFFSET_Y * scale).round() as i32;
             #[cfg(target_os = "linux")]
             if let Some(id) = super::window_ctl::raw_window_id(window) {
@@ -264,6 +279,39 @@ impl HudWindow {
                     return;
                 }
             }
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = super::window_ctl::raw_hwnd(window) {
+                let scale = window.scale_factor().max(0.01);
+                let compact_w = (HUD_COMPACT_WIDTH * scale).round().max(1.) as u32;
+                let compact_h = (HUD_COMPACT_HEIGHT * scale).round().max(1.) as u32;
+                let expanded_w = (HUD_WIDTH * scale).round().max(1.) as u32;
+                let expanded_h = (HUD_HEIGHT * scale).round().max(1.) as u32;
+                if let Some((pos_x, pos_y, cur_w, cur_h)) = win::client_geometry(hwnd) {
+                    // The HWND client area can include GPUI's frame inset, so
+                    // compare against whichever of the two known sizes is
+                    // closer instead of an exact compact match.
+                    let currently_compact = cur_w.abs_diff(compact_w)
+                        < cur_w.abs_diff(expanded_w)
+                        && cur_h.abs_diff(compact_h) < cur_h.abs_diff(expanded_h);
+                    if currently_compact == collapsed {
+                        apply_startup_flags(window, collapsed);
+                        return;
+                    }
+                    let off_x = (COMPACT_OFFSET_X * scale).round() as i32;
+                    let off_y = (COMPACT_OFFSET_Y * scale).round() as i32;
+                    let (nx, ny) = if collapsed {
+                        (pos_x + off_x, pos_y + off_y)
+                    } else {
+                        (pos_x - off_x, pos_y - off_y)
+                    };
+                    window.resize(gpui::size(px(w_new), px(h_new)));
+                    if let Err(error) = win::move_window_client(hwnd, nx, ny) {
+                        tracing::warn!(%error, "cannot move the input HUD window");
+                    }
+                    apply_startup_flags(window, collapsed);
+                    return;
+                }
+            }
             window.resize(gpui::size(px(w_new), px(h_new)));
             apply_startup_flags(window, collapsed);
         });
@@ -276,13 +324,28 @@ impl HudWindow {
     pub fn physical_position(&self, cx: &mut App) -> Option<HudPosition> {
         self.handle
             .update(cx, |_, window, _| {
-                let scale = window.scale_factor();
-                match window.window_bounds() {
-                    WindowBounds::Windowed(bounds) => Some(HudPosition {
-                        x: (f32::from(bounds.origin.x) * scale) as i32,
-                        y: (f32::from(bounds.origin.y) * scale) as i32,
-                    }),
-                    _ => None,
+                #[cfg(target_os = "windows")]
+                {
+                    // On Windows HudPosition is stored in GPUI logical units so
+                    // it matches display bounds and `initial_bounds`.
+                    let scale = window.scale_factor().max(0.01);
+                    let hwnd = super::window_ctl::raw_hwnd(window)?;
+                    let (x, y) = win::client_position(hwnd)?;
+                    return Some(HudPosition {
+                        x: (x as f32 / scale).round() as i32,
+                        y: (y as f32 / scale).round() as i32,
+                    });
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let scale = window.scale_factor();
+                    match window.window_bounds() {
+                        WindowBounds::Windowed(bounds) => Some(HudPosition {
+                            x: (f32::from(bounds.origin.x) * scale) as i32,
+                            y: (f32::from(bounds.origin.y) * scale) as i32,
+                        }),
+                        _ => None,
+                    }
                 }
             })
             .ok()
@@ -358,8 +421,18 @@ impl HudWindow {
                                 tracing::debug!(%error, "cannot re-apply the input HUD position");
                             }
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(target_os = "windows")]
+                        if let Some(hwnd) = super::window_ctl::raw_hwnd(window) {
+                            let scale = window.scale_factor().max(0.01);
+                            let px_x = (tx as f32 * scale).round() as i32;
+                            let px_y = (ty as f32 * scale).round() as i32;
+                            if let Err(error) = win::move_window_client(hwnd, px_x, px_y) {
+                                tracing::debug!(%error, "cannot re-apply the input HUD position");
+                            }
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                         {
+                            let _ = window;
                             let _ = (tx, ty);
                         }
                     });
@@ -386,9 +459,22 @@ impl HudWindow {
                     }
                     tracing::debug!("input HUD position control unavailable on this backend");
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "windows")]
                 {
-                    let _ = (x, y);
+                    if let Some(hwnd) = super::window_ctl::raw_hwnd(window) {
+                        let scale = window.scale_factor().max(0.01);
+                        let px_x = (x as f32 * scale).round() as i32;
+                        let px_y = (y as f32 * scale).round() as i32;
+                        if let Err(error) = win::move_window_client(hwnd, px_x, px_y) {
+                            tracing::warn!(%error, "cannot move the input HUD");
+                        }
+                        return;
+                    }
+                    tracing::debug!("input HUD position control unavailable on this backend");
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                {
+                    let _ = (window, x, y);
                 }
             })
             .ok();
@@ -423,17 +509,20 @@ fn default_position_in(monitor: (i32, i32, i32, i32)) -> HudPosition {
 }
 
 /// One connected monitor in the X11 coordinate space (physical pixels).
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MonitorRect {
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    #[allow(dead_code)]
     pub primary: bool,
 }
 
 /// Whether a HUD anchor `(x, y)` falls inside any of the given monitor
 /// rectangles.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn anchor_in_monitors(anchor: (i32, i32), monitors: &[MonitorRect]) -> bool {
     monitors.iter().any(|m| {
         point_in_rect(
@@ -543,10 +632,12 @@ pub fn card_rect_physical(scale: f32, collapsed: bool) -> (i32, i32, u32, u32) {
 /// matching only the card (so hover/drag works while the surrounding window
 /// remains click-through), keep-above, and skip-taskbar.
 fn apply_startup_flags(window: &mut gpui::Window, collapsed: bool) {
+    #[cfg(target_os = "linux")]
     let scale = window.scale_factor();
     let card = card_bounds_logical(collapsed);
     // Wayland (and GPUI's own bookkeeping) use the logical card rectangle.
     window.set_input_region(Some(&[card]));
+    #[cfg(target_os = "linux")]
     let (rx, ry, rw, rh) = card_rect_physical(scale, collapsed);
     let raw = match raw_window_handle::HasWindowHandle::window_handle(&*window) {
         Ok(handle) => handle.as_raw(),
@@ -556,14 +647,26 @@ fn apply_startup_flags(window: &mut gpui::Window, collapsed: bool) {
         }
     };
     match raw {
+        #[cfg(target_os = "linux")]
         raw_window_handle::RawWindowHandle::Xcb(xcb) => {
             if let Err(error) = x11::apply_startup(xcb.window.get(), rx, ry, rw, rh) {
                 tracing::warn!(%error, "cannot apply HUD X11 flags");
             }
         }
+        #[cfg(target_os = "linux")]
         raw_window_handle::RawWindowHandle::Xlib(xlib) => {
             if let Err(error) = x11::apply_startup(xlib.window as u32, rx, ry, rw, rh) {
                 tracing::warn!(%error, "cannot apply HUD X11 flags");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        raw_window_handle::RawWindowHandle::Win32(win32) => {
+            let scale = window.scale_factor().max(0.01);
+            let (rx, ry, rw, rh) = card_rect_physical(scale, collapsed);
+            let radius = if collapsed { 16.0 } else { 18.0 };
+            let corner = (radius * 2.0 * scale).round().max(1.) as i32;
+            if let Err(error) = win::apply_startup(win32.hwnd.get(), (rx, ry, rw, rh), corner) {
+                tracing::warn!(%error, "cannot apply HUD Windows flags");
             }
         }
         // Wayland: no keep-above/reposition for plain toplevels; the input
@@ -572,6 +675,7 @@ fn apply_startup_flags(window: &mut gpui::Window, collapsed: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) mod x11 {
     use anyhow::{anyhow, Result};
     use x11rb::connection::Connection;
@@ -829,6 +933,243 @@ pub(crate) mod x11 {
             .map_err(|e| anyhow!("{e}"))?;
         conn.flush().map_err(|e| anyhow!("{e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) mod win {
+    use anyhow::{anyhow, Result};
+    use palmpad_server::HudPosition;
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED, DWM_WINDOW_CORNER_PREFERENCE,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, SetWindowPos,
+        SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WS_BORDER,
+        WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
+    };
+
+    fn hwnd(value: isize) -> HWND {
+        value as HWND
+    }
+
+    /// Client-area top-left in physical screen pixels.
+    pub fn client_position(window: isize) -> Option<(i32, i32)> {
+        let mut point = POINT { x: 0, y: 0 };
+        let ok = unsafe { ClientToScreen(hwnd(window), &mut point) };
+        (ok != 0).then_some((point.x, point.y))
+    }
+
+    /// Client origin + client size in physical pixels.
+    pub fn client_geometry(window: isize) -> Option<(i32, i32, u32, u32)> {
+        let (x, y) = client_position(window)?;
+        let mut rect = RECT::default();
+        let ok = unsafe { GetClientRect(hwnd(window), &mut rect) };
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            x,
+            y,
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        ))
+    }
+
+    /// Client-area top-left converted back to logical units (what GPUI
+    /// display bounds and HudPosition use on Windows).
+    pub fn window_position(window: isize, scale: f32) -> Option<HudPosition> {
+        let scale = scale.max(0.01);
+        let (x, y) = client_position(window)?;
+        Some(HudPosition {
+            x: (x as f32 / scale).round() as i32,
+            y: (y as f32 / scale).round() as i32,
+        })
+    }
+
+    /// Move the window so its client-area top-left lands at `(x, y)` in
+    /// physical screen pixels.
+    pub fn move_window_client(window: isize, x: i32, y: i32) -> Result<()> {
+        let w = hwnd(window);
+        let mut rect = RECT::default();
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe {
+            if GetWindowRect(w, &mut rect) == 0 {
+                return Err(anyhow!("GetWindowRect failed"));
+            }
+            if ClientToScreen(w, &mut origin) == 0 {
+                return Err(anyhow!("ClientToScreen failed"));
+            }
+            let off_x = origin.x - rect.left;
+            let off_y = origin.y - rect.top;
+            let ok = SetWindowPos(
+                w,
+                HWND_TOPMOST,
+                x - off_x,
+                y - off_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if ok == 0 {
+                return Err(anyhow!("SetWindowPos failed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Clip the window (rendering, shadow and hit testing) to the card's
+    /// rounded rectangle so the rest of the transparent window is truly
+    /// click-through and no outer frame is painted.
+    fn set_card_region(window: isize, card: (i32, i32, u32, u32), corner: i32) -> Result<()> {
+        let (cx, cy, cw, ch) = card;
+        if cw == 0 || ch == 0 {
+            return Err(anyhow!("empty HUD card region"));
+        }
+        let w = hwnd(window);
+        let mut wrect = RECT::default();
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe {
+            if GetWindowRect(w, &mut wrect) == 0 {
+                return Err(anyhow!("GetWindowRect failed"));
+            }
+            if ClientToScreen(w, &mut origin) == 0 {
+                return Err(anyhow!("ClientToScreen failed"));
+            }
+            let off_x = origin.x - wrect.left;
+            let off_y = origin.y - wrect.top;
+            let left = off_x + cx;
+            let top = off_y + cy;
+            let right = left + cw as i32;
+            let bottom = top + ch as i32;
+            let rgn = CreateRoundRectRgn(left, top, right, bottom, corner.max(1), corner.max(1));
+            if rgn.is_null() {
+                return Err(anyhow!("CreateRoundRectRgn failed"));
+            }
+            if SetWindowRgn(w, rgn, 1) == 0 {
+                DeleteObject(rgn as _);
+                return Err(anyhow!("SetWindowRgn failed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Borderless, transparent, no-activate tool window clipped to the card.
+    pub fn apply_startup(window: isize, card: (i32, i32, u32, u32), corner: i32) -> Result<()> {
+        let w = hwnd(window);
+        unsafe {
+            let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
+            let style = (style
+                & !(WS_CAPTION
+                    | WS_THICKFRAME
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX
+                    | WS_BORDER
+                    | WS_DLGFRAME))
+                | WS_POPUP;
+            SetWindowLongPtrW(w, GWL_STYLE, style as isize);
+            let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+            let ex = (ex & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE))
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE;
+            SetWindowLongPtrW(w, GWL_EXSTYLE, ex as isize);
+            SetWindowPos(
+                w,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            // DWM otherwise draws a frame/shadow around the full transparent
+            // 760x170 window, which looks like an extra translucent window.
+            let nc = DWMNCRP_DISABLED;
+            DwmSetWindowAttribute(
+                w,
+                DWMWA_NCRENDERING_POLICY as u32,
+                &nc as *const _ as *const _,
+                4,
+            );
+            let no_border: u32 = 0xFFFF_FFFE;
+            DwmSetWindowAttribute(
+                w,
+                DWMWA_BORDER_COLOR as u32,
+                &no_border as *const _ as *const _,
+                4,
+            );
+            // Windows 11 would otherwise round the popup's own frame corners,
+            // leaving faint corner arcs outside the card region.
+            let no_round: DWM_WINDOW_CORNER_PREFERENCE = 1; // DWMWCP_DONOTROUND
+            DwmSetWindowAttribute(
+                w,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &no_round as *const _ as *const _,
+                4,
+            );
+        }
+        set_card_region(window, card, corner)
+    }
+
+    pub fn ensure_topmost(window: isize) -> Result<()> {
+        let w = hwnd(window);
+        unsafe {
+            let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+            let ex = ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            SetWindowLongPtrW(w, GWL_EXSTYLE, ex as isize);
+            let ok = SetWindowPos(
+                w,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if ok == 0 {
+                return Err(anyhow!("SetWindowPos failed"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn show_no_activate(window: isize) {
+        let w = hwnd(window);
+        unsafe {
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                w,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Primary mouse button held, read globally so dragging keeps working
+    /// even when the pointer leaves the HUD card.
+    pub fn pointer_button_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        let mut point = POINT { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut point) };
+        (ok != 0).then_some((point.x, point.y))
     }
 }
 

@@ -200,22 +200,22 @@ export function fmp4InitSegment(avcC: Uint8Array, width: number, height: number)
       return out;
     })(),
   ]));
-  const stbl = concat([
+  const stbl = box("stbl", concat([
     stsd,
     fullBox("stts", 0, 0, u32(0)),
     fullBox("stsc", 0, 0, u32(0)),
     fullBox("stsz", 0, 0, concat([u32(0), u32(0)])),
     fullBox("stco", 0, 0, u32(0)),
-  ]);
+  ]));
   const dref = fullBox("dref", 0, 0, concat([
     u32(1),
     fullBox("url ", 0, 1, new Uint8Array(0)), // self-contained
   ]));
-  const minf = concat([
+  const minf = box("minf", concat([
     fullBox("vmhd", 0, 1, concat([u16(0), u16(0), u16(0), u16(0)])),
     box("dinf", dref),
     stbl,
-  ]);
+  ]));
   const mdhd = fullBox("mdhd", 0, 0, concat([
     u32(0), u32(0), u32(TIMESCALE), u32(0), u16(0x55c4), u16(0),
   ]));
@@ -223,7 +223,7 @@ export function fmp4InitSegment(avcC: Uint8Array, width: number, height: number)
     u32(0), new Uint8Array([0x76, 0x69, 0x64, 0x65]), new Uint8Array(12),
     new TextEncoder().encode("VideoHandler\0"),
   ]));
-  const mdia = concat([mdhd, hdlr, minf]);
+  const mdia = box("mdia", concat([mdhd, hdlr, minf]));
   const tkhd = fullBox("tkhd", 0, 3, concat([
     u32(0), u32(0), u32(1), u32(0), u32(0), new Uint8Array(8),
     u16(0), u16(0), u16(0), u16(0), UNITY_MATRIX,
@@ -242,20 +242,25 @@ export function fmp4MediaSegment(
   dts: number,
   duration: number,
   sequence = 1,
+  keyframe = true,
 ): Uint8Array {
   const mfhd = fullBox("mfhd", 0, 0, u32(sequence));
   const tfhd = fullBox("tfhd", 0, 0x020000, u32(1)); // default-base-is-moof
   const tfdt = fullBox("tfdt", 1, 0, u64(dts)); // version 1: 64-bit baseMediaDecodeTime
   // trun flags: data-offset-present (0x1) | sample-duration-present (0x100)
-  // | sample-size-present (0x200). data_offset is relative to the moof start;
-  // it points at the mdat payload, i.e. moof.size + 8 (the mdat box header).
+  // | sample-size-present (0x200) | sample-flags-present (0x400). data_offset
+  // is relative to the moof start; it points at the mdat payload, i.e.
+  // moof.size + 8 (the mdat box header). Sample flags mirror the H.264 frame
+  // type: an IDR is a sync sample, a P slice depends on earlier frames and is
+  // non-sync (MSE demuxers use this to decide whether a new range can start).
   // Build a placeholder trun first, then patch data_offset once the real moof
   // length is known so a layout change cannot make the value drift.
-  const trun = fullBox("trun", 0, 0x000301, concat([
-    u32(1), u32(0), u32(Math.max(1, duration)), u32(avcc.length),
+  const sampleFlags = keyframe ? 0x02000000 : 0x01010000;
+  const trun = fullBox("trun", 0, 0x000701, concat([
+    u32(1), u32(0), u32(Math.max(1, duration)), u32(avcc.length), u32(sampleFlags),
   ]));
-  // trun payload layout: sampleCount(4) + dataOffset(4) + duration(4) + size(4).
-  // dataOffset is the second u32 inside the trun payload.
+  // trun payload layout: sampleCount(4) + dataOffset(4) + duration(4) +
+  // size(4) + sampleFlags(4). dataOffset is the second u32 inside the payload.
   const trafPayload = concat([tfhd, tfdt, trun]);
   const traf = box("traf", trafPayload);
   const moof = box("moof", concat([mfhd, traf]));

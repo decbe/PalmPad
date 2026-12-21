@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowsWsVideo, isIosWebKit } from "../src/lib/platform";
+import { allowsWsVideo, allowsWsVideoRace, hasMseSupport, isIosWebKit, prefersWsMse } from "../src/lib/platform";
 
 const IPHONE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
@@ -31,8 +31,28 @@ describe("isIosWebKit", () => {
 });
 
 describe("allowsWsVideo", () => {
-  it("disables WS video on iOS and keeps it elsewhere", () => {
-    expect(allowsWsVideo(true)).toBe(false);
+  it("allows the WS fallback on iOS as well as other platforms", () => {
+    expect(allowsWsVideo(true)).toBe(true);
     expect(allowsWsVideo(false)).toBe(true);
+  });
+
+  it("keeps the speculative WS video race disabled on iOS", () => {
+    expect(allowsWsVideoRace(true)).toBe(false);
+    expect(allowsWsVideoRace(false)).toBe(true);
+  });
+
+  it("forces the MSE surface on iOS only when MSE is available", () => {
+    expect(prefersWsMse(true, true)).toBe(true);
+    expect(prefersWsMse(true, false)).toBe(false);
+    expect(prefersWsMse(false, true)).toBe(false);
+    expect(prefersWsMse(false, false)).toBe(false);
+  });
+
+  it("detects the accessible MSE constructors", () => {
+    expect(hasMseSupport({ ManagedMediaSource: class {} })).toBe(true);
+    expect(hasMseSupport({ MediaSource: class {} })).toBe(true);
+    expect(hasMseSupport({ ManagedMediaSource: undefined, MediaSource: undefined })).toBe(false);
+    expect(hasMseSupport(null)).toBe(false);
+    expect(hasMseSupport(undefined)).toBe(false);
   });
 });

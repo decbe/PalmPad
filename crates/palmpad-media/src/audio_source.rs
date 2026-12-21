@@ -13,6 +13,12 @@ pub trait AudioSourceFactory: Send + Sync {
     /// Human-readable name for logs and the startup banner.
     fn name(&self) -> &'static str;
 
+    /// Whether this factory can actually open a capture device. Callers use
+    /// this to avoid advertising an audio button the host cannot service.
+    fn available(&self) -> bool {
+        true
+    }
+
     fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSource>, MediaError>;
 }
 
@@ -78,6 +84,10 @@ pub struct UnsupportedAudio;
 impl AudioSourceFactory for UnsupportedAudio {
     fn name(&self) -> &'static str {
         "unsupported"
+    }
+
+    fn available(&self) -> bool {
+        false
     }
 
     fn open(&self, _format: AudioFormat) -> Result<Box<dyn AudioSource>, MediaError> {

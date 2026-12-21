@@ -82,6 +82,29 @@ build does not need the download.
   microphone also fall back to the same `/ws/media` lane; the phone detects this
   from the host's `ws_media` capability.
 
+### macOS / Windows host media notes
+
+- **macOS**: video capture uses ScreenCaptureKit (macOS 12.3+) and VideoToolbox
+  H.264; system audio uses a separate ScreenCaptureKit audio stream (macOS
+  13+). Both require the user to grant **Screen Recording** in System Settings →
+  Privacy & Security. The bundle needs `NSScreenCaptureUsageDescription`; merge
+  `crates/palmpad-desktop/macos/Info.plist` into the app's Info.plist. Running the
+  unpackaged binary from Terminal inherits Terminal's Screen Recording grant.
+  `build.rs` compiles `media/native/macos_capture.m` with `cc` and links the
+  ScreenCaptureKit/VideoToolbox/CoreMedia/CoreVideo/CoreGraphics/CoreAudio
+  frameworks; OpenH264 remains the software fallback.
+- **Windows**: screen video uses DXGI Desktop Duplication (GDI BitBlt fallback)
+  and Media Foundation H.264 (hardware MFT preferred, OpenH264 fallback); system
+  audio uses WASAPI loopback on the default render endpoint. It needs an
+  interactive desktop session (not session 0 / a service) and no extra runtime
+  DLLs beyond the system libraries. `PALMPAD_VIDEO_DISPLAY` selects a monitor
+  index or `\\.\DISPLAYn`; `PALMPAD_VIDEO` / `PALMPAD_AUDIO` keep their
+  `off|synthetic` overrides.
+- Both platforms can be probed without a phone using
+  `cargo run -p palmpad-media --features video,audio --example capture_probe`
+  (prints backend status, a few audio frames' peak level, and writes captured
+  Annex-B H.264 to `palmpad_capture_probe.h264`).
+
 ## Build
 
 One reproducible command builds the PWA first, then both installers:

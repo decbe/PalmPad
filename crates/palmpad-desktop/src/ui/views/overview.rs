@@ -490,15 +490,45 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
     } else if !enabled {
         "已关闭".to_string()
     } else if !capturing {
-        detail.unwrap_or_else(|| "等待选择要共享的屏幕…".to_string())
+        detail
+            .clone()
+            .unwrap_or_else(|| "正在启动屏幕采集…".to_string())
     } else {
         format!(
             "共享中 · {}×{} @ {}fps · {} kbps",
             status.width, status.height, status.fps, status.bitrate_kbps
         )
     };
+    let unavailable_hint = {
+        #[cfg(target_os = "linux")]
+        {
+            "需要 Linux xdg-desktop-portal ScreenCast + PipeWire，且以 video 特性构建"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "需要 macOS 12.3 或更高版本并授予屏幕录制权限"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "需要交互式 Windows 桌面会话（服务会话无法采集屏幕）"
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            "当前平台不支持屏幕共享"
+        }
+    };
+    let idle_hint = {
+        #[cfg(target_os = "linux")]
+        {
+            "手机点「查看屏幕」会弹出系统共享授权；也可在此手动开启"
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "手机点「查看屏幕」会自动开始屏幕共享；也可在此手动开启"
+        }
+    };
     let subline = if !available {
-        "需要 Linux xdg-desktop-portal ScreenCast + PipeWire，且以 video 特性构建".to_string()
+        unavailable_hint.to_string()
     } else if active {
         match viewer {
             Some(name) => format!("有设备正在观看：{name}"),
@@ -507,9 +537,9 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
     } else if enabled && capturing {
         "等待手机端「查看屏幕」连接".to_string()
     } else if enabled {
-        "请在系统弹出的对话框中选择要共享的屏幕".to_string()
+        detail.unwrap_or_else(|| "等待系统授权或开始采集屏幕…".to_string())
     } else {
-        "手机点「查看屏幕」会弹出系统共享授权；也可在此手动开启".to_string()
+        idle_hint.to_string()
     };
 
     let button = if available {

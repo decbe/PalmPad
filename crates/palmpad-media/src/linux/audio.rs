@@ -347,6 +347,10 @@ impl AudioSourceFactory for CommandAudioFactory {
         self.backend.name()
     }
 
+    fn available(&self) -> bool {
+        self.backend != Backend::None
+    }
+
     fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSourceTrait>, MediaError> {
         Ok(Box::new(CommandSource::open(format)?))
     }

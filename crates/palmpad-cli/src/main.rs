@@ -193,15 +193,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Ok("off") | Ok("0") => "off (PALMPAD_AUDIO=off)".to_string(),
         explicit => {
             let factory = palmpad_media::platform_audio();
-            let name = factory.name();
-            state.configure_audio(factory);
-            format!(
-                "{name} ({})",
-                match explicit {
-                    Ok(value) => format!("PALMPAD_AUDIO={value}"),
-                    Err(_) => "default; PALMPAD_AUDIO=off disables".to_string(),
-                }
-            )
+            if factory.available() {
+                let name = factory.name();
+                state.configure_audio(factory);
+                format!(
+                    "{name} ({})",
+                    match explicit {
+                        Ok(value) => format!("PALMPAD_AUDIO={value}"),
+                        Err(_) => "default; PALMPAD_AUDIO=off disables".to_string(),
+                    }
+                )
+            } else {
+                format!("unavailable ({})", factory.name())
+            }
         }
     };
 
@@ -254,11 +258,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let label = match std::env::var("PALMPAD_VIDEO").as_deref() {
             Ok("synthetic") => "synthetic frames (PALMPAD_VIDEO=synthetic)".to_string(),
             Ok("off") | Ok("0") => "off (PALMPAD_VIDEO=off)".to_string(),
-            _ if status.available => format!(
-                "ScreenCast portal + PipeWire + H.264 ({}x{}@{} {} kbps)",
-                status.width, status.height, status.fps, status.bitrate_kbps
-            ),
-            _ => "unavailable (build with --features video on Linux)".to_string(),
+            _ if status.available => {
+                #[cfg(target_os = "linux")]
+                let backend = "ScreenCast portal + PipeWire + H.264";
+                #[cfg(target_os = "macos")]
+                let backend = "ScreenCaptureKit + VideoToolbox";
+                #[cfg(target_os = "windows")]
+                let backend = "DXGI + Media Foundation/OpenH264";
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+                let backend = "screen capture";
+                format!(
+                    "{backend} ({}x{}@{} {} kbps)",
+                    status.width, status.height, status.fps, status.bitrate_kbps
+                )
+            }
+            _ => "unavailable (rebuild with --features video)".to_string(),
         };
         let share_on_start = matches!(
             std::env::var("PALMPAD_VIDEO_SHARE").as_deref(),

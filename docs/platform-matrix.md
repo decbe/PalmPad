@@ -25,8 +25,8 @@ hardware".
 | Clipboard text | ✅ | ✅ | ✅ | ✅ wl-clipboard | ✅ | ✅ | ⚠️ secure context |
 | Clipboard image | ❌ not implemented | ❌ | ❌ | ❌ | n/a | n/a | n/a |
 | Window preview | ❌ removed | ❌ removed | ❌ removed | ❌ removed | n/a | n/a | was frames |
-| System audio | ✅ WASAPI loopback | ⚠️ ScreenCaptureKit 13+ | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | RTC Opus (WS fallback) |
-| Screen video (RTC/WS fallback) | ❌ not wired | ❌ not wired | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 (WS: WebCodecs/MSE → canvas) |
+| System audio | ⚠️ WASAPI loopback (implemented, needs Windows run) | ⚠️ ScreenCaptureKit 13+ (implemented, needs macOS run) | ✅ PipeWire/Pulse monitor | ✅ PipeWire | n/a | n/a | RTC Opus (WS fallback) |
+| Screen video (RTC/WS fallback) | ⚠️ DXGI + Media Foundation/OpenH264 (implemented, needs Windows run) | ⚠️ ScreenCaptureKit + VideoToolbox/OpenH264 (implemented, needs macOS run) | ⚠️ portal + PipeWire if available | ✅ GNOME portal ScreenCast + PipeWire + H.264 | n/a | n/a | ✅ `<video>` H.264 (WS: WebCodecs/MSE → canvas) |
 | Microphone capture (PC) | ✅ WASAPI | ✅ CoreAudio | ✅ PipeWire/Pulse | ✅ | n/a | n/a | n/a |
 | Microphone capture (phone) | n/a | n/a | n/a | n/a | ⚠️ WebView `getUserMedia` (mic permission) | ⚠️ WebView `getUserMedia` (RECORD_AUDIO) | ⚠️ HTTPS `getUserMedia` |
 | Phone mic as PC virtual microphone | ❌ backend unsupported | ❌ backend unsupported | ✅ PipeWire `pw-loopback`/`pw-cat` | ✅ PipeWire `pw-loopback`/`pw-cat` | n/a (phone is sender) | n/a | ⚠️ HTTPS + Linux PipeWire host |
@@ -47,10 +47,24 @@ supported.
 
 - Input: `SendInput` with `KEYEVENTF_UNICODE`; UIPI blocks injection into
   elevated windows unless PalmPad also runs elevated.
-- Audio: WASAPI loopback captures system audio; some DRM-protected audio is
-  excluded by the OS.
-- Capture: Windows Graphics Capture is the primary path; fall back to
-  `PrintWindow`/BitBlt only if needed.
+- Audio: WASAPI loopback on the default render endpoint captures system audio
+  (48 kHz mono PCM for the Opus lane); some DRM-protected audio is excluded by
+  the OS. Endpoint switches and `AUDCLNT_E_DEVICE_INVALIDATED` reopen the new
+  default device. Implemented in `palmpad-media/src/windows/audio.rs`.
+- Capture: DXGI Desktop Duplication (primary monitor by default;
+  `PALMPAD_VIDEO_DISPLAY=<index|\\.\DISPLAYn>` selects another) with a GDI
+  BitBlt fallback when duplication is unavailable (remote/virtual adapters).
+  H.264 uses a Media Foundation MFT first (hardware async MFT preferred, then
+  software MFT) and falls back to OpenH264. The mouse cursor is composited into
+  each captured frame (DXGI textures and GDI BitBlt exclude the hardware
+  cursor; the capture worker draws it with `GetCursorInfo`/`DrawIconEx` and
+  skips drawing in DWM software-cursor modes to avoid a double cursor), while
+  its position is also sent as metadata for the phone's pointer-following
+  magnifier. A monitor bounds change rebuilds the capture. Requires an
+  interactive desktop session;
+  service/session-0 capture is not supported. Implemented in
+  `palmpad-media/src/windows/`; cross-compiles for
+  `x86_64-pc-windows-gnu` and still needs a live Windows desktop run.
 - Packaging: MSI or NSIS; WebView2 is required for the Tauri shell.
 - Tray: the shell uses Tauri's cross-platform tray API (notification area);
   closing/minimising hides the window while the server keeps running. This
@@ -64,9 +78,16 @@ supported.
 
 - Input: CGEvent requires the **Accessibility** permission; re-prompt if the
   user revokes it.
-- System audio and window capture require **Screen recording** permission and
-  ScreenCaptureKit (macOS 13+). On older macOS, system audio needs a virtual
-  device; document this instead of pretending it works.
+- System audio and screen video require **Screen recording** permission.
+  Video uses ScreenCaptureKit (macOS 12.3+) with VideoToolbox H.264; system
+  audio uses a dedicated ScreenCaptureKit audio stream on macOS 13+ and is
+  resampled to 48 kHz mono PCM. A missing permission is reported through
+  `status.detail` (never by calling `SCShareableContent` before preflight). The
+  app bundle needs `NSScreenCaptureUsageDescription` (see
+  `crates/palmpad-desktop/macos/Info.plist`); an unpackaged terminal run inherits
+  Terminal's Screen Recording permission. Implemented in
+  `palmpad-media/src/macos/` plus `native/macos_capture.m`; the Rust side
+  type-checks, while the Objective-C bridge still needs a real macOS build.
 - Mic requires `NSMicrophoneUsageDescription`.
 - Packaging: signed and notarized DMG; TestFlight/Ad Hoc for the phone app.
 - Tray: a menu-bar item using the same Tauri tray API; close/minimise hides

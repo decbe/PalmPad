@@ -202,6 +202,7 @@ pub struct WsMedia {
 
 /// Warning text for an input backend name and session type. Extracted from
 /// `AppState::input_warning` so the Wayland fallback rules can be tested.
+#[cfg(any(target_os = "linux", test))]
 fn input_warning_for(name: &str, wayland: bool) -> Option<String> {
     if name == "unsupported" {
         return None;

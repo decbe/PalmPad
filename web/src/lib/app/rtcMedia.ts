@@ -22,8 +22,6 @@ export function checkRtcVideoReady(): void {
 
 export function enterMediaFallback(current: PalmpadClient, message: string): void {
   app.rtcFallbackClient = current;
-  // iOS never moves video to the WS lane (it can wedge the WebKit renderer),
-  // so only the capabilities that may use WS are handed to the fallback.
   const wsVideoWanted = app.videoOpen && wsMedia.wsVideoAllowed();
   if (app.videoOpen && !wsVideoWanted) {
     app.videoPhase = "failed";
@@ -173,7 +171,7 @@ export async function reconcileRtc(): Promise<void> {
     wsMedia.supportsWsMedia(),
     app.videoFallback,
     current === app.rtcFallbackClient,
-    wsMedia.wsVideoAllowed(),
+    wsMedia.wsVideoRaceAllowed(),
   );
   app.rtcSessionKey = key;
   app.rtcActiveClient = current;

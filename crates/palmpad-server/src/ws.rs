@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::response::Response;
@@ -46,14 +48,23 @@ pub enum SessionError {
 pub async fn ws_control(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let token = params.get("token").cloned();
-    ws.on_upgrade(move |socket| handle_socket(socket, state, token))
+    // The peer address identifies which local interface the phone reached
+    // (e.g. its Wi-Fi address rather than a virtual bridge); RTC media binds
+    // and advertises that interface so ICE checks are routable back to us.
+    ws.on_upgrade(move |socket| handle_socket(socket, state, token, Some(peer)))
 }
 
-pub async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, token: Option<String>) {
-    let result = run(&mut socket, state.clone(), token).await;
+pub async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    token: Option<String>,
+    peer: Option<SocketAddr>,
+) {
+    let result = run(&mut socket, state.clone(), token, peer).await;
     // A phone can vanish between a key-down and its key-up. Modifiers are
     // global to the seat, so release everything this session may have pressed
     // before the next session (or the user's own keyboard) sees a stuck Ctrl.
@@ -73,6 +84,7 @@ async fn run(
     socket: &mut WebSocket,
     state: Arc<AppState>,
     token: Option<String>,
+    peer: Option<SocketAddr>,
 ) -> Result<(), SessionError> {
     let hello = match recv_plain(socket).await? {
         ControlMessage::Hello(hello) => hello,
@@ -151,7 +163,7 @@ async fn run(
         if remote != device.public_key {
             return reject_lane(socket, &handshake, "device_mismatch", "device key mismatch").await;
         }
-        return finish_session(socket, &state, device, handshake, None).await;
+        return finish_session(socket, &state, device, handshake, None, peer).await;
     }
 
     // First pairing: XX + human SAS approval. The one-time token from the QR
@@ -209,7 +221,7 @@ async fn run(
     );
     tracing::info!(device = %device.id, name = %device.name, sas, reused, "device paired");
 
-    finish_session(socket, &state, device, handshake, token.as_deref()).await
+    finish_session(socket, &state, device, handshake, token.as_deref(), peer).await
 }
 
 async fn run_responder(
@@ -248,6 +260,7 @@ async fn finish_session(
     device: Device,
     handshake: Handshake,
     pairing_token: Option<&str>,
+    peer: Option<SocketAddr>,
 ) -> Result<(), SessionError> {
     let hash = handshake.handshake_hash()?;
     let (mut tx, mut rx) =
@@ -323,7 +336,7 @@ async fn finish_session(
                     Err(SessionError::Closed) => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                for response in handle_frame(&frame, state, &device, generation).await? {
+                for response in handle_frame(&frame, state, &device, generation, peer).await? {
                     send_lane(socket, &mut tx, &response).await?;
                 }
             }
@@ -342,6 +355,7 @@ async fn handle_frame(
     state: &Arc<AppState>,
     device: &Device,
     session_generation: u64,
+    peer: Option<SocketAddr>,
 ) -> Result<Vec<ControlMessage>, SessionError> {
     // Scope edits in the desktop device page take effect on the next frame,
     // not only after a reconnect: reload the record so a checkbox change
@@ -692,7 +706,7 @@ async fn handle_frame(
             Ok(Vec::new())
         }
         ControlMessage::RtcOffer(offer) => Ok(vec![
-            crate::rtc::handle_offer(state.clone(), device, session_generation, offer).await,
+            crate::rtc::handle_offer(state.clone(), device, session_generation, offer, peer).await,
         ]),
         ControlMessage::RtcStop(stop) => Ok(vec![crate::rtc::handle_stop(state, device, &stop)]),
         ControlMessage::AsrStart(start) => {

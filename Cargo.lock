@@ -6034,6 +6034,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -6080,12 +6081,14 @@ version = "0.1.0"
 dependencies = [
  "ashpd 0.12.3",
  "audiopus",
+ "cc",
  "futures-util",
  "openh264",
  "pipewire",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]
