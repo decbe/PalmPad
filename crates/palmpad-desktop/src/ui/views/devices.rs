@@ -10,10 +10,10 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::components::{
-    card, card_hint, card_title, modal_overlay, modal_title, pill, segmented, stat_tile,
+    card, card_title, help_disclosure, modal_overlay, modal_title, pill, segmented, stat_tile,
 };
 use crate::ui::theme::mono_font_family;
-use crate::ui::theme::Palette;
+use crate::ui::theme::{Palette, RADIUS_MD, TEXT_BODY, TEXT_HINT, TEXT_TITLE};
 
 /// The nine scopes a phone can hold, in display order (server contract).
 const SCOPES: [&str; 9] = [
@@ -65,11 +65,23 @@ pub fn render(
     if devices.is_empty() {
         list = list.child(
             div()
-                .py(px(28.))
-                .text_center()
-                .text_color(p.muted)
-                .text_size(px(13.))
-                .child("还没有配对设备；到「概览与配对」扫码添加"),
+                .py(px(32.))
+                .v_flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_color(p.muted)
+                        .text_size(px(TEXT_BODY))
+                        .child("还没有配对的手机"),
+                )
+                .child(
+                    Button::new("empty-go-pairing")
+                        .label("去扫码配对")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.set_tab(super::shell::Tab::Overview, cx);
+                        })),
+                ),
         );
     }
 
@@ -113,9 +125,17 @@ pub fn render(
                 .v_flex()
                 .gap_3()
                 .child(card_title("设备列表", p))
-                .child(card_hint(
-                    "权限改动即时生效，无需手机重连；撤销会立刻断开会话",
+                .child(help_disclosure(
+                    "device-list-hint",
+                    "点权限标签即时生效",
+                    &[
+                        "改动立即生效，手机无需重新连接",
+                        "撤销会立刻断开该手机的会话，并按保留期限删除记录",
+                    ],
+                    shell.help_is_open("device-list-hint"),
                     p,
+                    cx,
+                    ShellView::toggle_help,
                 ))
                 .child(
                     Input::new(shell.device_search.as_ref().unwrap())
@@ -131,7 +151,7 @@ pub fn render(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_HINT))
                                 .text_color(p.muted)
                                 .child("已撤销记录保留"),
                         )
@@ -243,7 +263,7 @@ fn device_card(
                     // Avatar: first letter, orange for online.
                     div()
                         .size(px(38.))
-                        .rounded(px(11.))
+                        .rounded(px(RADIUS_MD))
                         .bg(if online { p.accent_soft } else { p.fill })
                         .text_color(if online { p.accent } else { p.muted })
                         .flex()
@@ -260,14 +280,14 @@ fn device_card(
                         .min_w(px(140.))
                         .child(
                             div()
-                                .text_size(px(14.))
+                                .text_size(px(TEXT_TITLE))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .overflow_hidden()
                                 .child(device.name.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_HINT))
                                 .text_color(p.muted)
                                 .font_family(mono_font_family(cx))
                                 .overflow_hidden()
@@ -281,7 +301,7 @@ fn device_card(
                 .child(
                     div()
                         .ml_auto()
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_HINT))
                         .text_color(p.muted)
                         .child(format!("最近活跃 {}", last_seen_text(device.last_seen))),
                 ),

@@ -9,9 +9,13 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::assets::qr_canvas;
-use crate::ui::components::{card, card_hint, card_title, icon_text, pill, segmented, stat_tile};
+use crate::ui::components::{
+    card, card_title, help_disclosure, icon_text, pill, segmented, stat_tile,
+};
 use crate::ui::theme::mono_font_family;
-use crate::ui::theme::Palette;
+use crate::ui::theme::{
+    Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_HINT, TEXT_TITLE,
+};
 
 pub fn render(
     shell: &mut ShellView,
@@ -76,9 +80,9 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
     let ca_url = shell.pairing_ca_url().map(str::to_owned);
     let ca_copied = shell.ca_copied();
     let hint = if tls_selected {
-        "扫码或粘贴链接；语音输入推荐 HTTPS，首次需在手机安装并信任 PalmPad CA"
+        "扫码打开控制页，语音输入推荐 HTTPS"
     } else {
-        "手机浏览器 / PWA 扫码，令牌 120 秒有效"
+        "手机浏览器扫码打开，2 分钟内有效"
     };
     let address_count = shell.pairing_addresses.len();
     let selected = shell.pairing_selected;
@@ -112,7 +116,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                 .w_full()
                 .px(px(10.))
                 .py(px(6.))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(if is_selected {
                     p.accent.opacity(0.35)
@@ -156,7 +160,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     row.child(
                         div()
                             .flex_none()
-                            .text_size(px(10.))
+                            .text_size(px(TEXT_BADGE))
                             .text_color(if is_selected { p.accent } else { p.muted })
                             .child(interface),
                     )
@@ -183,7 +187,22 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     row.child(pill("HTTPS 已启用", p.accent_soft, p.accent))
                 }),
         )
-        .child(card_hint(hint, p))
+        .child(help_disclosure(
+            "pair-hint",
+            hint,
+            if tls_available {
+                &[
+                    "首次使用 HTTPS 语音输入，需在手机安装并信任 PalmPad 证书（见下方引导）",
+                    "HTTP 仅用于兼容旧系统或排查连接问题",
+                ]
+            } else {
+                &["令牌 2 分钟有效，过期后点「刷新二维码」更换"]
+            },
+            shell.help_is_open("pair-hint"),
+            p,
+            cx,
+            ShellView::toggle_help,
+        ))
         .when(tls_available, |card| {
             card.child(segmented(
                 "pair-scheme",
@@ -201,7 +220,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                 .flex()
                 .justify_center()
                 .p(px(10.))
-                .rounded(px(14.))
+                .rounded(px(RADIUS_LG))
                 .bg(gpui::white())
                 .child(qr_child),
         )
@@ -227,9 +246,6 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                                         .text_color(if expired { p.danger } else { p.ink_2 })
                                         .child(ttl_text),
                                 )
-                                .when(!expired, |row| {
-                                    row.child(pill("令牌有效", p.accent_soft, p.accent))
-                                }),
                         )
                         .child(refresh),
                 )
@@ -256,14 +272,14 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_HINT))
                                     .text_color(p.muted)
                                     .child("配对地址"),
                             )
                             .when(address_count > 1, |row| {
                                 row.child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(TEXT_BADGE))
                                         .text_color(p.muted)
                                         .child(format!("{address_count} 个可选 · 点击切换")),
                                 )
@@ -282,13 +298,13 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                 .gap_2()
                 .px(px(12.))
                 .py(px(8.))
-                .rounded(px(12.))
+                .rounded(px(RADIUS_MD))
                 .bg(p.fill)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_HINT))
                         .text_color(p.muted)
                         .child(if copied {
                             "链接已复制到剪贴板"
@@ -303,11 +319,11 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                         .flex_none()
                         .px(px(10.))
                         .py(px(5.))
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS_SM))
                         .bg(p.surface)
                         .border_1()
                         .border_color(p.line)
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_HINT))
                         .text_color(if copied { p.accent } else { p.ink_2 })
                         .hover(|s| s.bg(p.surface_3))
                         .on_mouse_down(
@@ -337,9 +353,9 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     .bg(p.fill)
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_HINT))
                             .text_color(p.ink_2)
-                            .child("iPhone 语音输入：先安装并信任根证书"),
+                            .child("iPhone 语音输入，先安装并信任证书"),
                     )
                     .child(
                         div()
@@ -353,7 +369,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                                     .flex_1()
                                     .min_w_0()
                                     .font_family(mono_font_family(cx))
-                                    .text_size(px(10.))
+                                    .text_size(px(TEXT_HINT))
                                     .text_color(p.muted)
                                     .overflow_hidden()
                                     .child(ca_url),
@@ -365,11 +381,11 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                                     .flex_none()
                                     .px(px(10.))
                                     .py(px(5.))
-                                    .rounded(px(8.))
+                                    .rounded(px(RADIUS_SM))
                                     .bg(p.surface)
                                     .border_1()
                                     .border_color(p.line)
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_HINT))
                                     .text_color(if ca_copied { p.accent } else { p.ink_2 })
                                     .hover(|s| s.bg(p.surface_3))
                                     .on_mouse_down(
@@ -390,8 +406,8 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .line_height(px(15.))
+                            .text_size(px(TEXT_HINT))
+                            .line_height(px(17.))
                             .text_color(p.muted)
                             .child("Safari 打开后：设置 → 已下载描述文件 → 安装；再到 通用 → 关于本机 → 证书信任设置 打开完全信任"),
                     ),
@@ -606,7 +622,7 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
         )
         .child(
             div()
-                .text_size(px(14.))
+                .text_size(px(TEXT_TITLE))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(p.ink)
                 .child(headline),
