@@ -64,6 +64,7 @@ impl SqliteDeviceStore {
         )?;
         ensure_revoked_at(&conn)?;
         migrate_legacy_scopes(&conn)?;
+        grant_mic_video_to_existing_devices(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             has_revoked_at: true,
@@ -256,6 +257,50 @@ fn ensure_revoked_at(conn: &Connection) -> rusqlite::Result<()> {
 /// undoes exactly that damage — and only that: records without `fields` are
 /// left alone, so a deliberate revoke of `apps` (possible in the new UI)
 /// survives a restart.
+/// One-time migration (`PRAGMA user_version` 0 → 1): mic and video used to
+/// be off by default for paired devices. Grant both to every non-revoked
+/// device so the new all-open pairing default also covers phones paired
+/// before the change. The version gate keeps later user edits untouched.
+fn grant_mic_video_to_existing_devices(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let mut statement = conn.prepare("SELECT id, scopes FROM devices WHERE revoked = 0")?;
+    let mut rows = statement.query([])?;
+    let mut updates: Vec<(String, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let scopes: String = row.get(1)?;
+        let Ok(mut list) = serde_json::from_str::<Vec<String>>(&scopes) else {
+            continue;
+        };
+        let mut changed = false;
+        for scope in ["mic", "video"] {
+            if !list.iter().any(|s| s == scope) {
+                list.push(scope.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(encoded) = serde_json::to_string(&list) {
+                updates.push((id, encoded));
+            }
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for (id, scopes) in updates {
+        conn.execute(
+            "UPDATE devices SET scopes = ?1 WHERE id = ?2",
+            params![scopes, id],
+        )?;
+        tracing::info!(device = %id, "migrated scopes: granted mic and video");
+    }
+    conn.pragma_update(None, "user_version", 1)?;
+    Ok(())
+}
+
 fn migrate_legacy_scopes(conn: &Connection) -> rusqlite::Result<()> {
     let mut statement = conn.prepare("SELECT id, scopes FROM devices")?;
     let mut rows = statement.query([])?;

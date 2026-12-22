@@ -809,11 +809,17 @@ fn open_main_window(
         // from this; GPUI otherwise falls back to the primary monitor and
         // drops a saved rectangle from a secondary one.
         display_id,
+        // Client decorations: the shell draws its own title bar (drag region
+        // + min/max/close via gpui-component TitleBar), so no system toolbar
+        // strip is shown. Without a compositor the X11 backend falls back to
+        // server decorations and the shell renders the classic top bar again.
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("PalmPad".into()),
-            appears_transparent: false,
+            appears_transparent: true,
             traffic_light_position: None,
         }),
+        app_owns_titlebar_drag: true,
+        window_decorations: Some(gpui::WindowDecorations::Client),
         window_min_size: Some(gpui::size(
             gpui::px(CONSOLE_MIN_WIDTH),
             gpui::px(CONSOLE_MIN_HEIGHT),

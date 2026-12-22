@@ -6,11 +6,11 @@ pub const ALLOWED_SCOPES: &[&str] = &[
     "text", "pointer", "files", "audio", "mic", "asr", "video", "apps", "commands",
 ];
 
-/// Scopes a newly paired phone gets. The file scope is retained for the
-/// hidden file-transfer feature; the phone UI does not expose it yet.
-pub const DEFAULT_SCOPES: &[&str] = &[
-    "text", "pointer", "files", "audio", "asr", "apps", "commands",
-];
+/// Scopes a newly paired phone gets: everything is open by default (the
+/// desktop's device page can tighten per device at any time). The file scope
+/// is retained for the hidden file-transfer feature; the phone UI does not
+/// expose it yet.
+pub const DEFAULT_SCOPES: &[&str] = ALLOWED_SCOPES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -276,10 +276,12 @@ mod tests {
     }
 
     #[test]
-    fn mic_scope_is_explicitly_grantable_but_not_default() {
-        assert!(ALLOWED_SCOPES.contains(&"mic"));
-        assert!(!DEFAULT_SCOPES.contains(&"mic"));
-        assert!(!Device::new("phone", vec![9u8; 32]).has_scope("mic"));
+    fn new_devices_start_with_every_allowed_scope() {
+        assert_eq!(DEFAULT_SCOPES.len(), ALLOWED_SCOPES.len());
+        let device = Device::new("phone", vec![9u8; 32]);
+        for scope in ALLOWED_SCOPES {
+            assert!(device.has_scope(scope), "scope not default: {scope}");
+        }
     }
 
     #[test]
