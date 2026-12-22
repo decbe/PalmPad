@@ -191,7 +191,6 @@ pub fn help_disclosure<T: 'static>(
                 .child(div().text_color(p.muted).child("·"))
                 .child(div().min_w_0().child(line.to_string()))
         })
-        .rev()
         .fold(div().v_flex().gap_1(), |col, item| col.child(item));
     help_disclosure_custom(
         id,
