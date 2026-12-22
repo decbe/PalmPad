@@ -9,7 +9,9 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
+use crate::ui::components::{
+    card, card_hint, card_title, modal_overlay, modal_title, pill, segmented, stat_tile,
+};
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
@@ -474,69 +476,39 @@ pub fn revoke_overlay(
         format!("撤销「{name}」后，它需要重新扫码配对才能连接。")
     };
 
-    Some(
+    Some(modal_overlay(
+        "revoke",
+        p,
         div()
-            .absolute()
-            .inset_0()
-            .bg(gpui::black().opacity(0.35))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {
-                // Swallow clicks so the page behind is not hit.
-            })
+            .child(modal_title("撤销设备"))
+            .child(div().text_size(px(13.)).text_color(p.ink_2).child(body))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(440.))
-                    .mx(px(24.))
-                    .v_flex()
-                    .gap_3()
-                    .rounded(px(22.))
-                    .bg(p.surface)
-                    .p(px(24.))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::black().opacity(0.18),
-                        offset: gpui::point(gpui::px(0.), gpui::px(12.)),
-                        blur_radius: gpui::px(32.),
-                        spread_radius: gpui::px(0.),
-                        inset: false,
-                    }])
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
                     .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("撤销设备"),
+                        Button::new("cancel-revoke")
+                            .label("取消")
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.pending_revoke = None;
+                                cx.notify();
+                            })),
                     )
-                    .child(div().text_size(px(13.)).text_color(p.ink_2).child(body))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(Button::new("cancel-revoke").label("取消").on_click(
-                                cx.listener(|shell, _, _, cx| {
-                                    shell.pending_revoke = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                Button::new("confirm-revoke")
-                                    .danger()
-                                    .label("确认撤销")
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        let desktop = cx.global::<crate::app::DesktopApp>();
-                                        desktop.shell.app_state.revoke_device(&id);
-                                        shell.pending_revoke = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                        Button::new("confirm-revoke")
+                            .danger()
+                            .label("确认撤销")
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                let desktop = cx.global::<crate::app::DesktopApp>();
+                                desktop.shell.app_state.revoke_device(&id);
+                                shell.pending_revoke = None;
+                                cx.notify();
+                            })),
                     ),
-            )
-            .into_any_element(),
-    )
+            ),
+    ))
 }
 
 #[allow(unused)]

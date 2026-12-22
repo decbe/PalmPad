@@ -8,7 +8,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title};
+use crate::ui::components::{card, card_hint, card_title, modal_overlay, modal_title};
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
@@ -337,74 +337,46 @@ fn audit_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
 }
 
 fn clear_history_modal(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
-    div()
-        .absolute()
-        .inset_0()
-        .bg(gpui::black().opacity(0.35))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
-        .child(
-            div()
-                .w_full()
-                .max_w(px(440.))
-                .mx(px(24.))
-                .v_flex()
-                .gap_3()
-                .rounded(px(22.))
-                .bg(p.surface)
-                .p(px(24.))
-                .shadow(vec![gpui::BoxShadow {
-                    color: gpui::black().opacity(0.18),
-                    offset: gpui::point(px(0.), px(12.)),
-                    blur_radius: px(32.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("清空发送历史"),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(p.ink_2)
-                        .child("将删除全部已保存的发送记录，手机端历史也会变空。此操作不可撤销。"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("cancel-clear")
-                                .label("取消")
-                                .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.history_clear_pending = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("confirm-clear")
-                                .danger()
-                                .label("确认清空")
-                                .on_click(cx.listener(|shell, _, _, cx| {
-                                    let desktop = cx.global::<crate::app::DesktopApp>();
-                                    if let Some(store) = desktop.shell.app_state.history() {
-                                        store.clear();
-                                    }
-                                    shell.history_clear_pending = false;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .into_any_element()
+    modal_overlay(
+        "clear-history",
+        p,
+        div()
+            .child(modal_title("清空发送历史"))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(p.ink_2)
+                    .child("将删除全部已保存的发送记录，手机端历史也会变空。此操作不可撤销。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-clear")
+                            .label("取消")
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.history_clear_pending = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-clear")
+                            .danger()
+                            .label("确认清空")
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                let desktop = cx.global::<crate::app::DesktopApp>();
+                                if let Some(store) = desktop.shell.app_state.history() {
+                                    store.clear();
+                                }
+                                shell.history_clear_pending = false;
+                                cx.notify();
+                            })),
+                    ),
+            ),
+    )
 }
 
 fn row(label: &str, value: &str, p: &Palette, mono: &str) -> gpui::Div {

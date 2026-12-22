@@ -3,15 +3,21 @@
 //! status pill, theme cycling) with the same Apple-minimal visual language.
 
 use gpui::prelude::*;
-use gpui::{div, px, Context, Render, Window};
+use gpui::{div, px, Anchor, Context, Render, Window};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::slider::SliderState;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
-use crate::ui::components::card_hint;
+use crate::ui::components::{
+    card_hint, compact_nav_chip, icon_button, label_button, modal_overlay, modal_title, nav_row,
+};
 use crate::ui::layout::{Layout, MAX_CONTENT};
-use crate::ui::theme::{mono_font_family, palette, Palette};
+use crate::ui::motion::fade_in;
+use crate::ui::theme::{mono_font_family, palette, Palette, RADIUS_MD, TEXT_BADGE};
 
 /// How long the "已复制" feedback stays before reverting.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -108,11 +114,13 @@ impl ThemePref {
         }
     }
 
+    /// Short menu label for the appearance picker (no "主题" prefix; the
+    /// menu title carries the context).
     pub fn label(self) -> &'static str {
         match self {
-            ThemePref::Auto => "主题：自动",
-            ThemePref::Light => "主题：浅色",
-            ThemePref::Dark => "主题：深色",
+            ThemePref::Auto => "跟随系统",
+            ThemePref::Light => "浅色",
+            ThemePref::Dark => "深色",
         }
     }
 
@@ -712,10 +720,14 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Cycle auto → light → dark and persist through the app state.
+    /// Cycle auto → light → dark, for the sidebar shortcut.
     pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_pref = self.theme_pref.next();
-        let pref = self.theme_pref;
+        self.set_theme_pref(self.theme_pref.next(), cx);
+    }
+
+    /// Switch the appearance preference, persist it and re-apply the theme.
+    pub fn set_theme_pref(&mut self, pref: ThemePref, cx: &mut Context<Self>) {
+        self.theme_pref = pref;
         {
             let desktop = cx.global_mut::<crate::app::DesktopApp>();
             desktop.persist_theme(pref);
@@ -820,80 +832,41 @@ impl Render for ShellView {
 impl ShellView {
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut nav = div().v_flex().gap_1().px(px(12.));
-        for tab in Tab::ALL {
-            let active = tab == self.tab;
-            nav = nav.child(
-                div()
-                    .id(gpui::ElementId::Name(format!("nav-{}", tab.title()).into()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(38.))
-                    .px(px(12.))
-                    .rounded(px(10.))
-                    .text_size(px(13.))
-                    .cursor_pointer()
-                    .when(active, |item| {
-                        item.bg(p.accent_soft)
-                            .text_color(p.accent)
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                    })
-                    .when(!active, |item| {
-                        item.hover(|s| s.bg(p.fill)).text_color(p.ink_2)
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |shell, _, _, cx| shell.set_tab(tab, cx)),
-                    )
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                gpui_kit::component::Icon::new(tab.icon())
-                                    .size(px(16.))
-                                    .text_color(if active { p.accent } else { p.ink_2 }),
-                            ),
-                    )
-                    .child(tab.title())
-                    .when(tab == Tab::Devices && self.online_count > 0, |item| {
-                        item.child(
-                            div()
-                                .ml_auto()
-                                .px(px(7.))
-                                .rounded_full()
-                                .bg(p.accent_soft)
-                                .text_color(p.accent)
-                                .text_size(px(11.))
-                                .child(format!("{}", self.online_count)),
-                        )
-                    })
-                    .when(tab == Tab::Apps, |item| {
-                        let count = crate::app::selected_apps(cx).len();
-                        item.when(count > 0, |item| {
-                            item.child(
-                                div()
-                                    .ml_auto()
-                                    .text_color(p.muted)
-                                    .text_size(px(11.))
-                                    .child(format!("{count}/12")),
-                            )
-                        })
-                    })
-                    .when(tab == Tab::Shortcuts, |item| {
-                        let count = crate::app::shortcut_count(cx);
-                        item.child(
-                            div()
-                                .ml_auto()
-                                .text_color(p.muted)
-                                .text_size(px(11.))
-                                .child(format!("{count}/12")),
-                        )
-                    }),
-            );
+        for (index, tab) in Tab::ALL.iter().enumerate() {
+            let active = *tab == self.tab;
+            let badge = match *tab {
+                Tab::Devices if self.online_count > 0 => Some(
+                    div()
+                        .ml_auto()
+                        .px(px(7.))
+                        .rounded_full()
+                        .bg(p.accent_soft)
+                        .text_color(p.accent)
+                        .text_size(px(TEXT_BADGE))
+                        .child(format!("{}", self.online_count))
+                        .into_any_element(),
+                ),
+                Tab::Apps => {
+                    let count = crate::app::selected_apps(cx).len();
+                    (count > 0).then(|| nav_count(&format!("{count}/12"), p))
+                }
+                Tab::Shortcuts => {
+                    let count = crate::app::shortcut_count(cx);
+                    Some(nav_count(&format!("{count}/12"), p))
+                }
+                _ => None,
+            };
+            nav = nav.child(nav_row(
+                tab.title(),
+                tab.icon(),
+                tab.title(),
+                index,
+                active,
+                badge,
+                p,
+                cx,
+                ShellView::nav_select,
+            ));
         }
 
         div()
@@ -983,32 +956,7 @@ impl ShellView {
                                     .child(self.bind.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("theme-toggle")
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .bg(p.fill)
-                            .text_size(px(12.))
-                            .text_color(p.ink_2)
-                            .hover(|s| s.bg(p.surface_3))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|shell, _, _, cx| shell.cycle_theme(cx)),
-                            )
-                            .child(
-                                gpui_kit::component::Icon::new(self.theme_pref.icon())
-                                    .size(px(14.))
-                                    .text_color(p.ink_2),
-                            )
-                            .child(self.theme_pref.label()),
-                    ),
+                    .child(self.render_theme_picker(p, cx)),
             )
             .into_any_element()
     }
@@ -1024,28 +972,17 @@ impl ShellView {
             .py(px(8.))
             .border_b_1()
             .border_color(p.line);
-        for tab in Tab::ALL {
-            let active = tab == self.tab;
-            bar = bar.child(
-                div()
-                    .id(gpui::ElementId::Name(
-                        format!("ctab-{}", tab.title()).into(),
-                    ))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .when(active, |item| item.bg(p.accent_soft).text_color(p.accent))
-                    .when(!active, |item| item.hover(|s| s.bg(p.fill)))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |shell, _, _, cx| shell.set_tab(tab, cx)),
-                    )
-                    .child(tab.title()),
-            );
+        for (index, tab) in Tab::ALL.iter().enumerate() {
+            let active = *tab == self.tab;
+            bar = bar.child(compact_nav_chip(
+                tab.title(),
+                index,
+                active,
+                p,
+                cx,
+                ShellView::nav_select,
+            ));
         }
-        let _ = cx;
         bar.into_any_element()
     }
 
@@ -1069,7 +1006,77 @@ impl ShellView {
         cx: &mut Context<Self>,
         layout: &Layout,
     ) -> gpui::AnyElement {
-        let _ = cx;
+        use palmpad_server::state::ControlOwner;
+        let owner = cx
+            .global::<crate::app::DesktopApp>()
+            .shell
+            .app_state
+            .control_state();
+        let owner_text = format!(
+            "控制权 · {}",
+            cx.global::<crate::app::DesktopApp>()
+                .shell
+                .app_state
+                .control_owner_display()
+        );
+        let dot = match &owner {
+            ControlOwner::Free => p.muted,
+            ControlOwner::Desktop => p.ok,
+            ControlOwner::Device(_) => p.accent,
+        };
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded_full()
+                    .bg(p.fill)
+                    .text_size(px(TEXT_BADGE))
+                    .text_color(p.ink_2)
+                    .child(div().size(px(7.)).rounded_full().bg(dot))
+                    .child(owner_text),
+            );
+        if matches!(owner, ControlOwner::Device(_)) {
+            actions = actions.child(
+                label_button(
+                    "reclaim-control",
+                    "收回控制权",
+                    IconName::Lock,
+                    "把键盘鼠标控制权收回电脑",
+                )
+                .primary()
+                .on_click(cx.listener(|shell, _, _, cx| shell.reclaim_control(cx))),
+            );
+        }
+        if self.tab == Tab::Overview {
+            actions = actions.child(
+                label_button(
+                    "open-browser",
+                    "在浏览器打开",
+                    IconName::ExternalLink,
+                    "在本机浏览器打开配对页",
+                )
+                .on_click(cx.listener(|shell, _, _, cx| shell.open_pairing_in_browser(cx))),
+            );
+        }
+        actions = actions.child(
+            Popover::new("topbar-more")
+                .anchor(Anchor::TopRight)
+                .trigger(icon_button("more-actions", IconName::Ellipsis, "更多操作").ghost())
+                .content(|_, _, cx| topbar_menu(cx)),
+        );
+
         div()
             .flex()
             .flex_row()
@@ -1087,7 +1094,7 @@ impl ShellView {
                     .min_w(px(if layout.narrow { 140. } else { 180. }))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(px(crate::ui::theme::TEXT_PAGE))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(self.tab.title()),
                     )
@@ -1098,107 +1105,17 @@ impl ShellView {
                             .child(self.tab_subtitle(cx)),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_none()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded_full()
-                            .bg(p.fill)
-                            .text_size(px(11.))
-                            .text_color(p.ink_2)
-                            .child(format!(
-                                "控制权：{}",
-                                cx.global::<crate::app::DesktopApp>()
-                                    .shell
-                                    .app_state
-                                    .control_owner_display()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("reclaim-control")
-                            .cursor_pointer()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(10.))
-                            .bg(p.accent)
-                            .text_color(p.accent_ink)
-                            .text_size(px(12.))
-                            .hover(|s| s.bg(p.accent_hover))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|shell, _, _, cx| shell.reclaim_control(cx)),
-                            )
-                            .child("收回控制权"),
-                    )
-                    .child(
-                        div()
-                            .id("release-control")
-                            .cursor_pointer()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(10.))
-                            .bg(p.fill)
-                            .text_color(p.ink_2)
-                            .text_size(px(12.))
-                            .hover(|s| s.bg(p.surface_3))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|shell, _, _, cx| shell.release_desktop_control(cx)),
-                            )
-                            .child("释放桌面控制"),
-                    )
-                    .child(
-                        div()
-                            .id("restart-app")
-                            .cursor_pointer()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(10.))
-                            .bg(p.fill)
-                            .text_color(p.ink_2)
-                            .text_size(px(12.))
-                            .hover(|s| s.bg(p.surface_3))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|shell, _, _, cx| {
-                                    crate::app::save_console_now(cx);
-                                    if let Err(error) = crate::restart::restart() {
-                                        shell.error = Some(error);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child("重启应用"),
-                    )
-                    .child(
-                        div()
-                            .id("open-browser")
-                            .cursor_pointer()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(10.))
-                            .bg(p.accent)
-                            .text_color(p.accent_ink)
-                            .text_size(px(12.))
-                            .hover(|s| s.bg(p.accent_hover))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|shell, _, _, cx| {
-                                    shell.open_pairing_in_browser(cx);
-                                }),
-                            )
-                            .child("在浏览器打开"),
-                    ),
-            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// Sidebar footer appearance picker: icon trigger + a three-way menu,
+    /// replacing the old text button that cycled on every click.
+    fn render_theme_picker(&self, _p: &Palette, _cx: &mut Context<Self>) -> gpui::AnyElement {
+        Popover::new("theme-menu")
+            .anchor(Anchor::TopRight)
+            .trigger(icon_button("theme-toggle", self.theme_pref.icon(), "外观").ghost())
+            .content(|_, _, cx| theme_menu(cx))
             .into_any_element()
     }
 
@@ -1206,88 +1123,63 @@ impl ShellView {
     /// dimmed overlay. Rendered whenever a pairing request is pending.
     fn sas_overlay(&self, p: &Palette, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let request = self.pending_pairing.as_ref()?;
-        Some(
+        let expired = self.pending_pairing_expired();
+        let bridge = cx.global::<crate::app::DesktopApp>().bridge.clone();
+        Some(modal_overlay(
+            "sas",
+            p,
             div()
-                .absolute()
-                .inset_0()
-                .bg(gpui::black().opacity(0.35))
-                .flex()
+                .v_flex()
+                .gap_4()
                 .items_center()
-                .justify_center()
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
+                .child(modal_title("配对请求"))
                 .child(
                     div()
-                        .w_full()
-                        .max_w(px(440.))
-                        .mx(px(24.))
-                        .v_flex()
-                        .gap_4()
-                        .items_center()
-                        .rounded(px(22.))
-                        .bg(p.surface)
-                        .p(px(24.))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::black().opacity(0.18),
-                            offset: gpui::point(gpui::px(0.), gpui::px(12.)),
-                            blur_radius: gpui::px(32.),
-                            spread_radius: gpui::px(0.),
-                            inset: false,
-                        }])
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(p.muted)
-                                .child(format!("「{}」请求配对到这台电脑", request.name)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(40.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .font_family(mono_font_family(cx))
-                                .text_color(p.accent)
-                                .child(request.sas.clone()),
-                        )
-                        .child(card_hint(
-                            "请在手机上核对相同的 6 位验证码，120 秒内有效",
-                            p,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(
-                                    gpui_kit::component::button::Button::new("deny-pairing")
-                                        .label("拒绝")
-                                        .on_click(cx.listener(|shell, _, _, cx| {
-                                            let bridge = cx
-                                                .global::<crate::app::DesktopApp>()
-                                                .bridge
-                                                .clone();
-                                            bridge.decide(false);
-                                            shell.pending_pairing = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    gpui_kit::component::button::Button::new("approve-pairing")
-                                        .primary()
-                                        .label("确认并允许")
-                                        .on_click(cx.listener(|shell, _, _, cx| {
-                                            let bridge = cx
-                                                .global::<crate::app::DesktopApp>()
-                                                .bridge
-                                                .clone();
-                                            bridge.decide(true);
-                                            shell.pending_pairing = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                        .text_size(px(13.))
+                        .text_color(p.ink_2)
+                        .child(format!("「{}」想与这台电脑配对", request.name)),
                 )
-                .into_any_element(),
-        )
+                .child(
+                    div()
+                        .text_size(px(crate::ui::theme::TEXT_SAS))
+                        .line_height(px(crate::ui::theme::TEXT_SAS + 8.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_family(mono_font_family(cx))
+                        .text_color(p.accent)
+                        .child(request.sas.clone()),
+                )
+                .child(card_hint("在手机上确认同一组验证码，2 分钟内有效", p))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            gpui_kit::component::button::Button::new("deny-pairing")
+                                .label(if expired { "已过期" } else { "拒绝" })
+                                .disabled(expired)
+                                .on_click({
+                                    let bridge = bridge.clone();
+                                    cx.listener(move |shell, _, _, cx| {
+                                        bridge.decide(false);
+                                        shell.pending_pairing = None;
+                                        cx.notify();
+                                    })
+                                }),
+                        )
+                        .child(
+                            gpui_kit::component::button::Button::new("approve-pairing")
+                                .primary()
+                                .label("确认并允许")
+                                .disabled(expired)
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    bridge.decide(true);
+                                    shell.pending_pairing = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        ))
     }
 
     fn render_banner(&self, text: String, kind: Banner, p: &Palette) -> gpui::AnyElement {
@@ -1295,18 +1187,38 @@ impl ShellView {
             Banner::Warn => (p.warn_soft, p.warn_line, p.warn),
             Banner::Error => (p.danger_soft, p.danger_line, p.danger),
         };
+        let (kind_id, icon) = match kind {
+            Banner::Warn => ("banner-warn", IconName::CircleAlert),
+            Banner::Error => ("banner-error", IconName::CircleAlert),
+        };
         div()
             .mx(px(28.))
             .mt(px(4.))
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(12.))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .text_color(fg)
-            .text_size(px(12.))
-            .child(text)
+            .child(fade_in(
+                gpui::ElementId::Name(kind_id.into()),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .child(
+                        gpui_kit::component::Icon::new(icon)
+                            .size(px(14.))
+                            .flex_none()
+                            .mt(px(1.5))
+                            .text_color(fg),
+                    )
+                    .child(text),
+            ))
             .into_any_element()
     }
 }
@@ -1314,6 +1226,92 @@ impl ShellView {
 enum Banner {
     Warn,
     Error,
+}
+
+/// Trailing count badge for sidebar rows (`n/12` style), muted.
+fn nav_count(text: &str, p: &Palette) -> gpui::AnyElement {
+    div()
+        .ml_auto()
+        .text_color(p.muted)
+        .text_size(px(TEXT_BADGE))
+        .child(text.to_string())
+        .into_any_element()
+}
+
+/// The ⋯ topbar menu: low-frequency maintenance actions kept off the main
+/// bar. Items act through the ShellView entity, so they work from the
+/// popover's own context.
+fn topbar_menu(cx: &mut gpui::Context<gpui_kit::component::popover::PopoverState>) -> gpui::Div {
+    use palmpad_server::state::ControlOwner;
+    let desktop_owns = cx
+        .global::<crate::app::DesktopApp>()
+        .shell
+        .app_state
+        .control_state()
+        == ControlOwner::Desktop;
+    let view = cx
+        .try_global::<crate::app::DesktopApp>()
+        .and_then(|d| d.shell_view.clone());
+    let mut menu = div().v_flex().gap(px(2.)).p(px(6.)).w(px(200.));
+    menu = menu.child(
+        gpui_kit::component::button::Button::new("menu-release-control")
+            .label("释放桌面控制")
+            .ghost()
+            .disabled(!desktop_owns)
+            .on_click(move |_, _, cx| {
+                if let Some(view) = view.clone() {
+                    view.update(cx, |shell, cx| shell.release_desktop_control(cx));
+                }
+            }),
+    );
+    menu = menu.child(
+        gpui_kit::component::button::Button::new("menu-restart")
+            .label("重启应用")
+            .icon(IconName::RotateCw)
+            .ghost()
+            .on_click(|_, _, cx| {
+                crate::app::save_console_now(cx);
+                if let Err(error) = crate::restart::restart() {
+                    tracing::warn!("restart failed: {error}");
+                }
+            }),
+    );
+    menu
+}
+
+/// The appearance menu: one entry per ThemePref with a check on the active
+/// one; picking a row persists through ShellView::set_theme_pref.
+fn theme_menu(cx: &mut gpui::Context<gpui_kit::component::popover::PopoverState>) -> gpui::Div {
+    let view = cx
+        .try_global::<crate::app::DesktopApp>()
+        .and_then(|d| d.shell_view.clone());
+    let active = view.as_ref().map(|v| v.read(cx).theme_pref);
+    let mut menu = div().v_flex().gap(px(2.)).p(px(6.)).w(px(160.));
+    for (pref, icon) in [
+        (ThemePref::Auto, IconName::Monitor),
+        (ThemePref::Light, IconName::Sun),
+        (ThemePref::Dark, IconName::Moon),
+    ] {
+        let is_active = active == Some(pref);
+        menu = menu.child(
+            gpui_kit::component::button::Button::new(gpui::ElementId::Name(
+                format!("theme-{}", pref.as_str()).into(),
+            ))
+            .label(pref.label())
+            .icon(icon)
+            .ghost()
+            .when(is_active, |btn| btn.primary())
+            .on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    if let Some(view) = &view {
+                        view.update(cx, |shell, cx| shell.set_theme_pref(pref, cx));
+                    }
+                }
+            }),
+        );
+    }
+    menu
 }
 
 #[cfg(test)]

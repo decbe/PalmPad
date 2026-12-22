@@ -28,6 +28,7 @@ gpui_kit::assets::icon_assets!(
         Ellipsis,
         ExternalLink,
         Info,
+        Lock,
         RotateCw,
         Trash,
     ]
@@ -275,6 +276,7 @@ mod tests {
             gpui_kit::assets::IconName::Ellipsis,
             gpui_kit::assets::IconName::ExternalLink,
             gpui_kit::assets::IconName::Info,
+            gpui_kit::assets::IconName::Lock,
             gpui_kit::assets::IconName::RotateCw,
             gpui_kit::assets::IconName::Trash,
         ];
