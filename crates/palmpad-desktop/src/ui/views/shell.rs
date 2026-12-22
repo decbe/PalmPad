@@ -199,6 +199,8 @@ pub struct ShellView {
     pub apps_error: Option<String>,
     /// Shortcuts page inline add/edit form; `None` means the list is showing.
     pub shortcut_editor: Option<crate::ui::views::shortcuts::ShortcutEditorState>,
+    /// Which ⓘ help disclosures are expanded, keyed by their static id.
+    pub help_open: std::collections::HashMap<&'static str, bool>,
 }
 
 /// What the apps page works on between rescans.
@@ -327,6 +329,7 @@ impl ShellView {
             copied_ca_until: None,
             device_search: None,
             pending_revoke: None,
+            help_open: std::collections::HashMap::new(),
             sensitivity,
             acceleration,
             inertia,
@@ -612,6 +615,25 @@ impl ShellView {
             self.tab = tab;
             cx.notify();
         }
+    }
+
+    /// Select a tab by sidebar index (used by the shared nav row components).
+    pub fn nav_select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(&tab) = Tab::ALL.get(index) {
+            self.set_tab(tab, cx);
+        }
+    }
+
+    /// Whether the ⓘ disclosure with this id is expanded.
+    pub fn help_is_open(&self, id: &str) -> bool {
+        self.help_open.get(id).copied().unwrap_or(false)
+    }
+
+    /// Flip an ⓘ disclosure and remember it for the session.
+    pub fn toggle_help(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let open = self.help_open.entry(id).or_insert(false);
+        *open = !*open;
+        cx.notify();
     }
 
     /// A phone wants to pair; the SAS dialog renders from this state.

@@ -14,7 +14,7 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, icon_text, segmented};
+use crate::ui::components::{card, card_hint, card_title, icon_text, segmented, setting_row};
 use crate::ui::theme::Palette;
 
 const PRECISION: (f32, f32, f32) = (1.15, 0.15, 0.);
@@ -138,47 +138,6 @@ fn text_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
                     p,
                 )),
         )
-        .into_any_element()
-}
-
-/// A full-width settings row: label + explanation on the left, control on the
-/// right. Wraps the control onto its own line on narrow windows.
-fn setting_row(
-    title: &'static str,
-    hint: &'static str,
-    control: gpui::AnyElement,
-    p: &Palette,
-) -> gpui::AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(16.))
-        .flex_wrap()
-        .py(px(2.))
-        .child(
-            div()
-                .v_flex()
-                .gap(px(3.))
-                .flex_1()
-                .min_w(px(180.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(p.ink)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(p.muted)
-                        .child(hint),
-                ),
-        )
-        .child(control)
         .into_any_element()
 }
 

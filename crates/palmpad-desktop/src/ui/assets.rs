@@ -22,6 +22,14 @@ gpui_kit::assets::icon_assets!(
         Keyboard,
         ClipboardList,
         Monitor,
+        CircleAlert,
+        ChevronDown,
+        Copy,
+        Ellipsis,
+        ExternalLink,
+        Info,
+        RotateCw,
+        Trash,
     ]
 );
 
@@ -261,6 +269,14 @@ mod tests {
             gpui_kit::assets::IconName::Keyboard,
             gpui_kit::assets::IconName::ClipboardList,
             gpui_kit::assets::IconName::Monitor,
+            gpui_kit::assets::IconName::CircleAlert,
+            gpui_kit::assets::IconName::ChevronDown,
+            gpui_kit::assets::IconName::Copy,
+            gpui_kit::assets::IconName::Ellipsis,
+            gpui_kit::assets::IconName::ExternalLink,
+            gpui_kit::assets::IconName::Info,
+            gpui_kit::assets::IconName::RotateCw,
+            gpui_kit::assets::IconName::Trash,
         ];
         for icon in bundled {
             let path = icon.path();
