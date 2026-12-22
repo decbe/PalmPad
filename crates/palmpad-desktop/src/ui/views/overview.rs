@@ -10,6 +10,7 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::ShellView;
 use crate::ui::assets::qr_canvas;
 use crate::ui::components::{card, card_hint, card_title, icon_text, pill, segmented, stat_tile};
+use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
 pub fn render(
@@ -147,7 +148,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family("Noto Sans Mono")
+                        .font_family(mono_font_family(cx))
                         .overflow_hidden()
                         .child(host),
                 )
@@ -351,7 +352,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family("Noto Sans Mono")
+                                    .font_family(mono_font_family(cx))
                                     .text_size(px(10.))
                                     .text_color(p.muted)
                                     .overflow_hidden()

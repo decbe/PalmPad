@@ -10,6 +10,7 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::ShellView;
 use crate::ui::assets::{app_icon, letter_badge};
 use crate::ui::components::{card, card_hint, card_title};
+use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
 pub fn render(
@@ -253,7 +254,7 @@ fn app_tile(
                     div()
                         .text_size(px(10.))
                         .text_color(p.muted)
-                        .font_family("Noto Sans Mono")
+                        .font_family(mono_font_family(cx))
                         .overflow_hidden()
                         .child(app.id.clone()),
                 ),

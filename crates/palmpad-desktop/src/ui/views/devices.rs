@@ -10,6 +10,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::components::{card, card_hint, card_title, pill, segmented, stat_tile};
+use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
 /// The nine scopes a phone can hold, in display order (server contract).
@@ -266,7 +267,7 @@ fn device_card(
                             div()
                                 .text_size(px(11.))
                                 .text_color(p.muted)
-                                .font_family("Noto Sans Mono")
+                                .font_family(mono_font_family(cx))
                                 .overflow_hidden()
                                 .child(device.id.clone()),
                         ),

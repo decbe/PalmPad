@@ -112,6 +112,19 @@ impl Palette {
     }
 }
 
+/// The UI font family: bundled Inter for Latin glyphs and digits (see
+/// `register_bundled_fonts`), with CJK falling through to the platform's
+/// system fonts. Switch to `".SystemUIFont"` here to drop the bundled font.
+pub const UI_FONT_FAMILY: &str = "Inter";
+
+/// The resolved monospace family picked by gpui-component's probe (Noto Sans
+/// Mono / Liberation Mono / DejaVu Sans Mono on Linux; Menlo / Consolas
+/// elsewhere). Use this everywhere mono text is rendered instead of naming a
+/// font the machine may not have.
+pub fn mono_font_family(cx: &App) -> gpui::SharedString {
+    Theme::global(cx).mono_font_family.clone()
+}
+
 /// Map the PalmPad palette onto the global gpui-component theme, so stock
 /// Buttons / Inputs / Switches / Dialogs all render Apple-minimal orange.
 pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
@@ -120,6 +133,7 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
     Theme::change(mode, None, cx);
     let theme = Theme::global_mut(cx);
     let colors = &mut theme.colors;
+    theme.font_family = UI_FONT_FAMILY.into();
     colors.background = p.bg;
     colors.foreground = p.ink;
     colors.popover = p.surface;

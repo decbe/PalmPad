@@ -2,6 +2,7 @@
 //! HUD window, the tray commands and the console window handle, and pumps
 //! the bridge's event channel into the UI.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -377,6 +378,7 @@ pub fn run() -> anyhow::Result<()> {
     let app = build_application();
 
     app.run(move |cx| {
+        register_bundled_fonts(cx);
         gpui_kit::init(cx);
         apply_theme(
             match theme_pref {
@@ -619,6 +621,21 @@ fn build_application() -> Application {
     #[cfg(not(target_os = "linux"))]
     {
         gpui_kit::application().with_assets(crate::ui::assets::AppAssets)
+    }
+}
+
+/// Load the bundled Inter weights (SIL OFL 1.1, see assets/fonts) so Latin
+/// text and digits render identically on every OS; CJK keeps falling through
+/// to the platform's system fonts. Must run before `apply_theme` so the
+/// family is resolvable when the theme names it.
+fn register_bundled_fonts(cx: &mut App) {
+    let fonts = vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice()),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!("bundled fonts failed to load, falling back to system fonts: {err}");
     }
 }
 

@@ -12,6 +12,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::{store_shortcuts, ShellView};
 use crate::ui::components::{card, card_hint, card_title, icon_text};
+use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
 const SAVED_FOR: Duration = Duration::from_millis(1800);
@@ -510,7 +511,7 @@ fn shortcut_row(
                     col.child(
                         div()
                             .text_size(px(11.))
-                            .font_family("Noto Sans Mono")
+                            .font_family(mono_font_family(cx))
                             .text_color(p.muted)
                             .child(combo_element(&combo, p.muted, 12.)),
                     )

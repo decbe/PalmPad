@@ -9,6 +9,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::components::{card, card_hint, card_title};
+use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
 const HISTORY_LIMITS: [i64; 7] = [0, 20, 50, 100, 200, 500, 1000];
@@ -35,6 +36,7 @@ pub fn render(
 fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
     let desktop = cx.global::<crate::app::DesktopApp>();
     let state = &desktop.shell.app_state;
+    let mono = mono_font_family(cx);
     let input_name = state.input_name().to_string();
     let input_detail = state.input_detail().unwrap_or_else(|| "—".to_string());
     let paths = format!(
@@ -48,8 +50,8 @@ fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
         .v_flex()
         .gap_3()
         .child(card_title("系统运行环境", p))
-        .child(row("注入引擎", &input_name, p))
-        .child(row("引擎详情", &input_detail, p))
+        .child(row("注入引擎", &input_name, p, &mono))
+        .child(row("引擎详情", &input_detail, p, &mono))
         .child(row(
             "指针统计",
             &format!(
@@ -57,6 +59,7 @@ fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
                 shell.pointer_frames, shell.pointer_errors
             ),
             p,
+            &mono,
         ))
         .child(
             div()
@@ -72,7 +75,7 @@ fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
                     div()
                         .text_size(px(12.))
                         .text_color(p.ink_2)
-                        .font_family("Noto Sans Mono")
+                        .font_family(mono_font_family(cx))
                         .child(paths),
                 ),
         )
@@ -152,7 +155,7 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
                         .child(
                             div()
                                 .ml_auto()
-                                .font_family("Noto Sans Mono")
+                                .font_family(mono_font_family(cx))
                                 .child(history_time(entry.at)),
                         ),
                 )
@@ -249,7 +252,7 @@ fn audit_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
             div()
                 .text_size(px(12.))
                 .text_color(p.ink_2)
-                .font_family("Noto Sans Mono")
+                .font_family(mono_font_family(cx))
                 .child(summary),
         )
         .when(audit_note.is_some(), |card| {
@@ -404,7 +407,7 @@ fn clear_history_modal(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyEle
         .into_any_element()
 }
 
-fn row(label: &str, value: &str, p: &Palette) -> gpui::Div {
+fn row(label: &str, value: &str, p: &Palette, mono: &str) -> gpui::Div {
     div()
         .flex()
         .flex_row()
@@ -421,7 +424,7 @@ fn row(label: &str, value: &str, p: &Palette) -> gpui::Div {
                 .flex_1()
                 .min_w_0()
                 .text_color(p.ink_2)
-                .font_family("Noto Sans Mono")
+                .font_family(mono.to_string())
                 .child(value.to_string()),
         )
 }

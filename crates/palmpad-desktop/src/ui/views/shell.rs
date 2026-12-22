@@ -11,7 +11,7 @@ use gpui_kit::component::StyledExt as _;
 
 use crate::ui::components::card_hint;
 use crate::ui::layout::{Layout, MAX_CONTENT};
-use crate::ui::theme::{palette, Palette};
+use crate::ui::theme::{mono_font_family, palette, Palette};
 
 /// How long the "已复制" feedback stays before reverting.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -957,7 +957,7 @@ impl ShellView {
                                 div()
                                     .text_color(p.muted)
                                     .text_size(px(11.))
-                                    .font_family("Noto Sans Mono")
+                                    .font_family(mono_font_family(cx))
                                     .child(self.bind.clone()),
                             ),
                     )
@@ -1222,7 +1222,7 @@ impl ShellView {
                             div()
                                 .text_size(px(40.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .font_family("Noto Sans Mono")
+                                .font_family(mono_font_family(cx))
                                 .text_color(p.accent)
                                 .child(request.sas.clone()),
                         )
