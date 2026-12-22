@@ -75,7 +75,7 @@ The phone client is a PWA — nothing to install from an app store. Native mobil
 |---|---|---|---|---|
 | Linux (X11/XWayland) | ✅ | XTEST | ✅ PipeWire | ✅ portal |
 | Linux (Wayland) | ✅ | uinput | ✅ PipeWire | ✅ portal |
-| Windows | ✅ | SendInput | ⚠️ in progress | ⚠️ in progress |
+| Windows | ✅ | SendInput | ⚠️ in progress | ✅ DXGI + OpenH264 |
 | macOS | ✅ | CGEvent | ⚠️ in progress | ⚠️ in progress |
 
 Windows and macOS backends are compile-checked but need real-device acceptance. See [platform-matrix.md](docs/platform-matrix.md).

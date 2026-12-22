@@ -74,7 +74,7 @@ Windows/macOS 状态与安装包校验见 [packaging.md](docs/packaging.md)。
 |---|---|---|---|---|
 | Linux（X11/XWayland） | ✅ | XTEST | ✅ PipeWire | ✅ portal |
 | Linux（Wayland） | ✅ | uinput | ✅ PipeWire | ✅ portal |
-| Windows | ✅ | SendInput | ⚠️ 进行中 | ⚠️ 进行中 |
+| Windows | ✅ | SendInput | ⚠️ 进行中 | ✅ DXGI + OpenH264 |
 | macOS | ✅ | CGEvent | ⚠️ 进行中 | ⚠️ 进行中 |
 
 Windows 与 macOS 后端已通过目标平台编译检查，但仍需真机验收。参见 [platform-matrix.md](docs/platform-matrix.md)。
