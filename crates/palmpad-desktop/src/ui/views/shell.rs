@@ -200,8 +200,6 @@ pub struct ShellView {
     pub apps: Option<AppPageState>,
     /// Audit page: pending "clear history" confirmation.
     pub history_clear_pending: bool,
-    /// Audit page: transient note after export / rotate.
-    pub audit_note: Option<String>,
     pub apps_search: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub apps_view: crate::ui::views::apps::AppsView,
     pub apps_error: Option<String>,
@@ -352,7 +350,6 @@ impl ShellView {
             magnifier_size: settings.magnifier.size,
             apps: None,
             history_clear_pending: false,
-            audit_note: None,
             apps_search: None,
             apps_view: crate::ui::views::apps::AppsView::All,
             apps_error: None,

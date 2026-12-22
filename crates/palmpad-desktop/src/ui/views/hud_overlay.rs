@@ -567,7 +567,7 @@ impl Render for HudOverlayView {
         } else if self.hovered {
             "按住卡片拖动调整位置"
         } else {
-            "PalmPad 实时输入预览"
+            "实时输入预览"
         };
         let body = if !empty {
             self.text.clone()

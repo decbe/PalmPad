@@ -54,7 +54,12 @@ async fn start() -> TestServer {
 
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     TestServer {
@@ -364,7 +369,12 @@ async fn rejected_pairing_reports_the_code() {
         Arc::new(RejectApprover),
     );
     tokio::spawn(async move {
-        axum::serve(listener, app(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws/control"))

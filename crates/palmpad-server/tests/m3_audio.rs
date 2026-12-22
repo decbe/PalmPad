@@ -48,7 +48,12 @@ async fn start_with(factory: Arc<dyn palmpad_media::AudioSourceFactory>) -> Test
     state.configure_audio(factory);
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     TestServer {
         control_url: format!("ws://{addr}/ws/control"),

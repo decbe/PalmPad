@@ -8,7 +8,12 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, modal_overlay, modal_title};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt as _;
+
+use crate::ui::components::{
+    card, card_hint, card_title, help_disclosure_custom, modal_overlay, modal_title,
+};
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
@@ -26,7 +31,7 @@ pub fn render(
         .gap(px(18.))
         .child(diag_card(shell, cx, p))
         .child(history_card(cx, p))
-        .child(audit_card(shell, cx, p))
+        .child(audit_card(cx, p))
         .when(shell.history_clear_pending, |page| {
             page.child(clear_history_modal(cx, p))
         })
@@ -45,6 +50,7 @@ fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
         desktop.shell.downloads.join("share").display(),
         desktop.shell.audit.display(),
     );
+    let paths_open = shell.help_is_open("diag-paths");
 
     card(p)
         .v_flex()
@@ -61,24 +67,21 @@ fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
             p,
             &mono,
         ))
-        .child(
+        .child(help_disclosure_custom(
+            "diag-paths",
+            "下载、共享与审计文件保存在本机用户目录",
+            paths_open,
+            p,
+            cx,
+            ShellView::toggle_help,
             div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child("存储路径"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.ink_2)
-                        .font_family(mono_font_family(cx))
-                        .child(paths),
-                ),
-        )
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(p.ink_2)
+                .font_family(mono_font_family(cx))
+                .child(paths)
+                .into_any_element(),
+        ))
         .into_any_element()
 }
 
@@ -186,36 +189,24 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
         .v_flex()
         .gap_3()
         .child(card_title("发送历史", p))
-        .child(card_hint("0 关闭并清空历史；最多保留 1000 条", p))
+        .child(card_hint("选择保留条数，「关闭」会清空已有记录", p))
         .child(limit_row)
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    Button::new("clear-history")
-                        .label("清空全部…")
-                        .disabled(!enabled)
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.history_clear_pending = true;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("refresh-history")
-                        .label("刷新")
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.notify();
-                        })),
-                ),
+            div().flex().flex_row().gap_2().flex_wrap().child(
+                Button::new("clear-history")
+                    .label("清空全部…")
+                    .disabled(!enabled)
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.history_clear_pending = true;
+                        cx.notify();
+                    })),
+            ),
         )
         .child(list)
         .into_any_element()
 }
 
-fn audit_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
+fn audit_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
     let desktop = cx.global::<crate::app::DesktopApp>();
     let state = &desktop.shell.app_state;
     let policy = state.audit_policy();
@@ -229,40 +220,26 @@ fn audit_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
         })
         .sum();
     let summary = format!(
-        "{} 个文件 · 共 {} 字节\n轮转策略：{}",
+        "{} 个日志文件 · 共 {}",
         segments.len(),
-        total_bytes,
-        match policy {
-            Some(policy) => format!(
-                "单文件 {} MiB，保留 {} 份",
-                policy.max_bytes.unwrap_or(0) / 1024 / 1024,
-                policy.keep
-            ),
-            None => "仅手动轮转".to_string(),
-        }
+        human_bytes(total_bytes)
     );
-    let audit_note = shell.audit_note.clone();
+    let policy_hint = match policy {
+        Some(policy) => format!(
+            "超过 {} 自动轮转，保留 {} 份",
+            human_bytes(policy.max_bytes.unwrap_or(0)),
+            policy.keep
+        ),
+        None => "日志仅在手动轮转时归档".to_string(),
+    };
 
     card(p)
         .v_flex()
         .gap_3()
         .child(card_title("审计日志", p))
         .child(card_hint("配对、权限改动与文件传输都会记录在案", p))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(p.ink_2)
-                .font_family(mono_font_family(cx))
-                .child(summary),
-        )
-        .when(audit_note.is_some(), |card| {
-            card.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.accent)
-                    .child(audit_note.unwrap_or_default()),
-            )
-        })
+        .child(div().text_size(px(12.)).text_color(p.ink_2).child(summary))
+        .child(card_hint(&policy_hint, p))
         .child(
             div()
                 .flex()
@@ -271,66 +248,53 @@ fn audit_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
                 .flex_wrap()
                 .child(
                     Button::new("export-audit")
-                        .label("导出 JSONL")
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            let result = {
-                                let desktop = cx.global::<crate::app::DesktopApp>();
-                                let target =
-                                    desktop.shell.audit.with_file_name("audit-export.jsonl");
-                                desktop.shell.app_state.export_audit(&target)
-                            };
-                            match result {
+                        .label("导出记录")
+                        .on_click(|_, window, cx| {
+                            let desktop = cx.global::<crate::app::DesktopApp>();
+                            let target = desktop.shell.audit.with_file_name("audit-export.jsonl");
+                            match desktop.shell.app_state.export_audit(&target) {
                                 Ok(export) => {
-                                    shell.audit_note = Some(format!(
-                                        "已导出 {} 行 / {} 字节 / {} 个文件 → {}",
-                                        export.lines,
-                                        export.bytes,
-                                        export.files,
-                                        {
-                                            let desktop = cx.global::<crate::app::DesktopApp>();
-                                            desktop
-                                                .shell
-                                                .audit
-                                                .with_file_name("audit-export.jsonl")
-                                                .display()
-                                                .to_string()
-                                        }
-                                    ));
+                                    let detail = format!(
+                                        "{} · {} 条",
+                                        human_bytes(export.bytes),
+                                        export.lines
+                                    );
+                                    window.push_notification(
+                                        Notification::success(format!("已导出到 {target:?}"))
+                                            .title("审计日志")
+                                            .message(detail),
+                                        cx,
+                                    );
                                 }
-                                Err(error) => shell.error = Some(error.to_string()),
+                                Err(error) => window.push_notification(
+                                    Notification::error(error.to_string()).title("导出失败"),
+                                    cx,
+                                ),
                             }
-                            cx.notify();
-                        })),
+                        }),
                 )
                 .child(
                     Button::new("rotate-audit")
-                        .label("立即轮转")
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            let result = {
-                                let desktop = cx.global::<crate::app::DesktopApp>();
-                                desktop.shell.app_state.rotate_audit()
-                            };
-                            match result {
-                                Ok(rotated) => {
-                                    shell.audit_note = Some(match rotated {
-                                        Some(path) => {
-                                            format!("已轮转 → {}", path.display())
-                                        }
-                                        None => "当前日志为空，未轮转".to_string(),
-                                    });
-                                }
-                                Err(error) => shell.error = Some(error.to_string()),
+                        .label("立即归档")
+                        .on_click(|_, window, cx| {
+                            let desktop = cx.global::<crate::app::DesktopApp>();
+                            match desktop.shell.app_state.rotate_audit() {
+                                Ok(Some(path)) => window.push_notification(
+                                    Notification::success(format!("已归档到 {path:?}"))
+                                        .title("审计日志"),
+                                    cx,
+                                ),
+                                Ok(None) => window.push_notification(
+                                    Notification::info("日志为空，没有需要归档的内容")
+                                        .title("审计日志"),
+                                    cx,
+                                ),
+                                Err(error) => window.push_notification(
+                                    Notification::error(error.to_string()).title("归档失败"),
+                                    cx,
+                                ),
                             }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("refresh-audit")
-                        .label("刷新")
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.audit_note = None;
-                            cx.notify();
-                        })),
+                        }),
                 ),
         )
         .into_any_element()
@@ -377,6 +341,23 @@ fn clear_history_modal(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyEle
                     ),
             ),
     )
+}
+
+/// Bytes in human units (KB / MB / GB, one decimal) — the audit page never
+/// shows raw byte counts.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 fn row(label: &str, value: &str, p: &Palette, mono: &str) -> gpui::Div {

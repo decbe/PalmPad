@@ -1192,7 +1192,6 @@ pub fn select_rtc_ip(advertised_host: &str) -> Ipv4Addr {
     Ipv4Addr::LOCALHOST
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,7 +1208,11 @@ mod tests {
         ];
         // A phone on Wi-Fi must get the Wi-Fi address, not the VM bridge.
         assert_eq!(
-            select_interface_ip(v4(192, 168, 110, 77), &interfaces, Some(v4(192, 168, 122, 40))),
+            select_interface_ip(
+                v4(192, 168, 110, 77),
+                &interfaces,
+                Some(v4(192, 168, 122, 40))
+            ),
             Some(v4(192, 168, 110, 193))
         );
         // The advertised interface wins when both match (e.g. /16 overlaps).
@@ -1222,7 +1225,10 @@ mod tests {
             Some(v4(10, 0, 2, 6))
         );
         // No matching subnet falls back to None (caller uses select_rtc_ip).
-        assert_eq!(select_interface_ip(v4(203, 0, 113, 5), &interfaces, None), None);
+        assert_eq!(
+            select_interface_ip(v4(203, 0, 113, 5), &interfaces, None),
+            None
+        );
     }
 
     #[test]

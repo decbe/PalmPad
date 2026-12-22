@@ -208,12 +208,15 @@ fn input_warning_for(name: &str, wayland: bool) -> Option<String> {
         return None;
     }
     if name == "linux-none" {
-        return Some("输入注入不可用：没有可用的 X11 或 uinput 后端".into());
+        return Some(
+            "手机暂时无法控制电脑：没有可用的输入后端。安装并授予 /dev/uinput 权限即可（见 docs/linux-input.md）"
+                .into(),
+        );
     }
     if wayland && name != "linux-uinput" {
         return Some(
-            "Wayland 会话正在使用 X11 注入，只有 XWayland 窗口能收到输入；\
-             原生 Wayland 窗口需要 /dev/uinput 权限（见 docs/linux-input.md）"
+            "当前经 XWayland 注入：原生 Wayland 窗口收不到键盘鼠标。\
+             授予 uinput 权限可覆盖全部窗口（见 docs/linux-input.md）"
                 .into(),
         );
     }

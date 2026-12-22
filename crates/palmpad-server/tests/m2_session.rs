@@ -106,7 +106,12 @@ async fn start() -> TestServer {
 
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     TestServer {

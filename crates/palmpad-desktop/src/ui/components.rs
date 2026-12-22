@@ -170,12 +170,50 @@ pub fn stat_tile(value: impl Into<String>, caption: impl Into<String>, p: &Palet
 /// read as a single short line; everything longer belongs in `details`.
 pub fn help_disclosure<T: 'static>(
     id: &'static str,
-    hint: &'static str,
-    details: &[&'static str],
+    hint: &str,
+    details: &[&str],
     open: bool,
     p: &Palette,
     cx: &mut Context<T>,
     on_toggle: fn(&mut T, &'static str, &mut Context<T>),
+) -> gpui::Div {
+    let details_list = details
+        .iter()
+        .map(|line| {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(6.))
+                .text_size(px(TEXT_HINT))
+                .line_height(px(17.))
+                .text_color(p.ink_2)
+                .child(div().text_color(p.muted).child("·"))
+                .child(div().min_w_0().child(line.to_string()))
+        })
+        .rev()
+        .fold(div().v_flex().gap_1(), |col, item| col.child(item));
+    help_disclosure_custom(
+        id,
+        hint,
+        open,
+        p,
+        cx,
+        on_toggle,
+        details_list.into_any_element(),
+    )
+}
+
+/// [`help_disclosure`] with an arbitrary expandable payload — for content
+/// that isn't a plain bullet list (monospace paths, dynamic values).
+pub fn help_disclosure_custom<T: 'static>(
+    id: &'static str,
+    hint: &str,
+    open: bool,
+    p: &Palette,
+    cx: &mut Context<T>,
+    on_toggle: fn(&mut T, &'static str, &mut Context<T>),
+    content: AnyElement,
 ) -> gpui::Div {
     let icon_color = if open { p.accent } else { p.muted };
     let head = div()
@@ -208,27 +246,11 @@ pub fn help_disclosure<T: 'static>(
                         .text_color(icon_color),
                 ),
         );
-    let details_list = details
-        .iter()
-        .map(|line| {
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(6.))
-                .text_size(px(TEXT_HINT))
-                .line_height(px(17.))
-                .text_color(p.ink_2)
-                .child(div().text_color(p.muted).child("·"))
-                .child(div().min_w_0().child(line.to_string()))
-        })
-        .rev()
-        .fold(div().v_flex().gap_1(), |col, item| col.child(item));
     div().v_flex().gap_1().child(head).child(
         Collapsible::new()
             .open(open)
             .motion_id(ElementId::Name(format!("{id}-details").into()))
-            .content(details_list),
+            .content(content),
     )
 }
 
