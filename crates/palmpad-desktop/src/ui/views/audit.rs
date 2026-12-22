@@ -108,7 +108,7 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
                 .cursor_pointer()
                 .px(px(12.))
                 .py(px(6.))
-                .rounded(px(10.))
+                .rounded(px(crate::ui::theme::RADIUS_MD))
                 .text_size(px(12.))
                 .when(active, |tab| tab.bg(p.accent_soft).text_color(p.accent))
                 .when(!active, |tab| {
@@ -138,7 +138,7 @@ fn history_card(cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
                 .gap(px(2.))
                 .px(px(12.))
                 .py(px(8.))
-                .rounded(px(10.))
+                .rounded(px(crate::ui::theme::RADIUS_MD))
                 .bg(p.fill)
                 .child(
                     div()

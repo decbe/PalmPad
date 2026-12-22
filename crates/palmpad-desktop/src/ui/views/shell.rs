@@ -17,7 +17,7 @@ use crate::ui::components::{
 };
 use crate::ui::layout::{Layout, MAX_CONTENT};
 use crate::ui::motion::fade_in;
-use crate::ui::theme::{mono_font_family, palette, Palette, RADIUS_MD, TEXT_BADGE};
+use crate::ui::theme::{mono_font_family, palette, Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE};
 
 /// How long the "已复制" feedback stays before reverting.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -893,7 +893,7 @@ impl ShellView {
                                     .child(
                                         div()
                                             .size(px(28.))
-                                            .rounded(px(9.))
+                                            .rounded(px(RADIUS_SM))
                                             .bg(p.accent)
                                             .text_color(p.accent_ink)
                                             .flex()

@@ -349,7 +349,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     .gap_1()
                     .px(px(12.))
                     .py(px(9.))
-                    .rounded(px(12.))
+                    .rounded(px(RADIUS_MD))
                     .bg(p.fill)
                     .child(
                         div()

@@ -227,7 +227,7 @@ fn app_tile(
         .map(|image| {
             div()
                 .size(px(28.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
                 .child(
                     gpui::img(image)
                         .size(px(28.))
@@ -245,7 +245,7 @@ fn app_tile(
         .items_center()
         .gap_2()
         .p(px(10.))
-        .rounded(px(12.))
+        .rounded(px(crate::ui::theme::RADIUS_MD))
         .when(selected, |tile| tile.bg(p.accent_soft))
         .when(!selected, |tile| tile.bg(p.surface).hover(|s| s.bg(p.fill)))
         .on_mouse_down(
@@ -269,7 +269,7 @@ fn app_tile(
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(crate::ui::theme::TEXT_BADGE))
                         .text_color(p.muted)
                         .font_family(mono_font_family(cx))
                         .overflow_hidden()
