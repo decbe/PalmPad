@@ -50,6 +50,7 @@ pub fn render(
         .gap(px(10.))
         .max_h(px(560.))
         .overflow_y_scroll();
+    let mut shown = 0usize;
     let (discovered, selected_ids) = shell
         .apps
         .as_ref()
@@ -67,8 +68,24 @@ pub fn render(
             {
                 continue;
             }
+            shown += 1;
             grid = grid.child(app_tile(app, selected, quota, cx, p));
         }
+    }
+    if shown == 0 {
+        grid = grid.child(
+            div()
+                .col_span_full()
+                .py(px(28.))
+                .text_center()
+                .text_color(p.muted)
+                .text_size(px(crate::ui::theme::TEXT_BODY))
+                .child(if search.is_empty() && shell.apps_view == AppsView::All {
+                    "没有找到应用"
+                } else {
+                    "没有匹配的应用"
+                }),
+        );
     }
 
     card(p)
@@ -112,7 +129,7 @@ pub fn render(
                         ),
                 ),
         )
-        .child(card_hint("改动立即推送到手机快捷栏；图标在后台异步加载", p))
+        .child(card_hint("改动立即推送到手机快捷栏", p))
         .when(shell.apps_error.is_some(), |card| {
             card.child(
                 div()
@@ -139,7 +156,7 @@ pub fn render(
                                 .cursor_pointer()
                                 .px(px(12.))
                                 .py(px(6.))
-                                .rounded(px(10.))
+                                .rounded(px(crate::ui::theme::RADIUS_MD))
                                 .text_size(px(12.))
                                 .when(shell.apps_view == AppsView::All, |tab| {
                                     tab.bg(p.accent_soft).text_color(p.accent)
@@ -162,7 +179,7 @@ pub fn render(
                                 .cursor_pointer()
                                 .px(px(12.))
                                 .py(px(6.))
-                                .rounded(px(10.))
+                                .rounded(px(crate::ui::theme::RADIUS_MD))
                                 .text_size(px(12.))
                                 .when(shell.apps_view == AppsView::Selected, |tab| {
                                     tab.bg(p.accent_soft).text_color(p.accent)

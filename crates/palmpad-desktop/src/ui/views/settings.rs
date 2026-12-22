@@ -14,7 +14,11 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, icon_text, segmented, setting_row};
+use crate::ui::components::{
+    card, card_hint, card_title, help_disclosure, icon_text, segmented, setting_row,
+    setting_row_help,
+};
+use crate::ui::motion::fade_in;
 use crate::ui::theme::Palette;
 
 const PRECISION: (f32, f32, f32) = (1.15, 0.15, 0.);
@@ -95,7 +99,8 @@ fn text_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
         .gap_2()
         .child(card_title("文本上屏与发送", p));
     if shell.saved_recently() {
-        header = header.child(
+        header = header.child(fade_in(
+            "saved-sync-header",
             div()
                 .px(px(10.))
                 .py(px(4.))
@@ -109,33 +114,55 @@ fn text_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
                     p.accent,
                     12.,
                 )),
-        );
+        ));
     }
 
     card(p)
         .v_flex()
         .gap(px(12.))
         .child(header)
-        .child(card_hint(
-            "上屏方式即时切换；发送模式会推送到所有在线手机",
+        .child(help_disclosure(
+            "text-card-hint",
+            "两种模式切换立即生效",
+            &["发送模式的改动会推送到所有在线手机"],
+            shell.help_is_open("text-card-hint"),
             p,
+            cx,
+            ShellView::toggle_help,
         ))
         .child(
             div()
                 .v_flex()
                 .gap(px(12.))
-                .child(setting_row(
+                .child(setting_row_help(
+                    "insert-mode-help",
                     "上屏方式",
-                    "文字写入电脑当前焦点窗口的方式，切换后立即生效",
+                    "文字进入电脑窗口的方式",
+                    &[
+                        "粘贴：整段写入当前焦点窗口，最快",
+                        "逐键输入：模拟按键逐字上屏，兼容性最好",
+                        "直接注入：不经剪贴板直接写入",
+                    ],
+                    shell.help_is_open("insert-mode-help"),
                     insert_control,
                     p,
+                    cx,
+                    ShellView::toggle_help,
                 ))
                 .child(div().h(px(1.)).w_full().bg(p.line))
-                .child(setting_row(
+                .child(setting_row_help(
+                    "send-mode-help",
                     "手机默认发送",
-                    "决定手机发送文字时立即上屏，还是留在输入框等待确认",
+                    "发送后立即上屏，还是先等确认",
+                    &[
+                        "自动发送：手机端回车后文字立即上屏",
+                        "手动确认：文字留在手机输入框，确认后再上屏",
+                    ],
+                    shell.help_is_open("send-mode-help"),
                     send_control,
                     p,
+                    cx,
+                    ShellView::toggle_help,
                 )),
         )
         .into_any_element()
@@ -171,8 +198,6 @@ fn touchpad_card(
                       label: &'static str,
                       value: f32,
                       state: &gpui::Entity<SliderState>,
-                      min: f32,
-                      max: f32,
                       p: &Palette| {
         // Two rows instead of three fixed-width columns: the label/value line
         // can shrink and the track always fills the card, so nothing is
@@ -193,7 +218,7 @@ fn touchpad_card(
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child(format!("{value:.2} · {min:.2}–{max:.2}")),
+                            .child(format!("{value:.2}")),
                     ),
             )
             .child(Slider::new(state).w_full())
@@ -204,15 +229,21 @@ fn touchpad_card(
         .v_flex()
         .gap_3()
         .child(card_title("触控板手感", p))
-        .child(card_hint("拖动实时生效，松手保存并同步到在线手机", p))
+        .child(help_disclosure(
+            "touchpad-hint",
+            "拖动即时生效",
+            &["松手后自动保存，并同步到在线手机"],
+            shell.help_is_open("touchpad-hint"),
+            p,
+            cx,
+            ShellView::toggle_help,
+        ))
         .child(preset_row)
         .child(slider_row(
             "sensitivity",
             "灵敏度",
             shell.pointer_sensitivity,
             &shell.sensitivity.clone(),
-            0.5,
-            3.0,
             p,
         ))
         .child(slider_row(
@@ -220,8 +251,6 @@ fn touchpad_card(
             "加速度",
             shell.pointer_acceleration,
             &shell.acceleration.clone(),
-            0.,
-            2.0,
             p,
         ))
         .child(slider_row(
@@ -229,8 +258,6 @@ fn touchpad_card(
             "惯性",
             shell.pointer_inertia,
             &shell.inertia.clone(),
-            0.,
-            1.5,
             p,
         ))
         .child(
@@ -240,7 +267,11 @@ fn touchpad_card(
                 .items_center()
                 .flex_wrap()
                 .gap_3()
-                .child(div().text_size(px(13.)).child("边缘手势"))
+                .child(
+                    div()
+                        .text_size(px(crate::ui::theme::TEXT_BODY))
+                        .child("边缘手势"),
+                )
                 .child(
                     Switch::new("pointer-gestures")
                         .checked(shell.pointer_gestures)
@@ -271,7 +302,8 @@ fn touchpad_card(
                         })),
                 )
                 .when(shell.saved_recently(), |row| {
-                    row.child(
+                    row.child(fade_in(
+                        "saved-sync-gesture",
                         div()
                             .text_size(px(12.))
                             .text_color(p.accent)
@@ -281,7 +313,7 @@ fn touchpad_card(
                                 p.accent,
                                 13.,
                             )),
-                    )
+                    ))
                 }),
         )
         .into_any_element()
@@ -312,13 +344,10 @@ fn magnifier_card(
         .v_flex()
         .gap(px(12.))
         .child(card_title("屏幕放大镜", p))
-        .child(card_hint(
-            "手机查看电脑屏幕时的放大镜尺寸，默认“中”；改动即时同步到在线设备",
-            p,
-        ))
+        .child(card_hint("改动即时同步到在线手机", p))
         .child(setting_row(
             "放大镜尺寸",
-            "同时影响手指放大镜与跟随电脑鼠标指针的放大镜",
+            "手指放大镜与鼠标跟随放大镜共用此尺寸",
             control,
             p,
         ))
@@ -326,7 +355,7 @@ fn magnifier_card(
 }
 
 fn input_hud_card(
-    _shell: &mut ShellView,
+    shell: &mut ShellView,
     cx: &mut Context<ShellView>,
     p: &Palette,
 ) -> gpui::AnyElement {
@@ -354,9 +383,17 @@ fn input_hud_card(
         .v_flex()
         .gap_3()
         .child(card_title("桌面输入 HUD", p))
-        .child(card_hint(
-            "始终半透明悬浮；鼠标移入浮层即可拖动位置，并点击“锁定/解锁”固定或释放位置",
+        .child(help_disclosure(
+            "input-hud-hint",
+            "桌面上的半透明输入预览浮层",
+            &[
+                "鼠标移入浮层即可拖动位置",
+                "点「锁定 / 解锁」固定或释放位置",
+            ],
+            shell.help_is_open("input-hud-hint"),
             p,
+            cx,
+            ShellView::toggle_help,
         ))
         .when(!capabilities.keep_above, |card| {
             card.child(
@@ -437,10 +474,7 @@ fn phone_hud_card(
         .v_flex()
         .gap_3()
         .child(card_title("手机端遥测 HUD", p))
-        .child(card_hint(
-            "手机屏幕上的鼠标位置提示；改动无需重连即刻生效",
-            p,
-        ))
+        .child(card_hint("手机屏幕上的鼠标位置提示，改动即刻生效", p))
         .child(
             div()
                 .flex()

@@ -11,7 +11,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::{store_shortcuts, ShellView};
-use crate::ui::components::{card, card_hint, card_title, icon_text};
+use crate::ui::components::{card, card_title, help_disclosure, icon_text};
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
@@ -377,7 +377,8 @@ pub fn render(
                     ),
                 )
                 .when(shell.saved_recently(), |row| {
-                    row.child(
+                    row.child(crate::ui::motion::fade_in(
+                        "saved-sync-shortcuts",
                         div()
                             .px(px(10.))
                             .py(px(4.))
@@ -391,14 +392,23 @@ pub fn render(
                                 p.accent,
                                 12.,
                             )),
-                    )
+                    ))
                 }),
         );
 
-    let mut body = card(p).v_flex().gap_3().child(header).child(card_hint(
-        "这里配置的按钮会同步到手机键盘抽屉；手机端也能另行添加本机快捷键",
-        p,
-    ));
+    let mut body = card(p)
+        .v_flex()
+        .gap_3()
+        .child(header)
+        .child(help_disclosure(
+            "shortcuts-hint",
+            "这里的按钮会出现在手机键盘抽屉",
+            &["手机端也能另行添加只作用于手机的本机快捷键"],
+            shell.help_is_open("shortcuts-hint"),
+            p,
+            cx,
+            ShellView::toggle_help,
+        ));
 
     if let Some(editor) = shell.shortcut_editor.as_ref() {
         body = body.child(editor_form(
@@ -414,20 +424,20 @@ pub fn render(
                 div()
                     .v_flex()
                     .gap_1()
-                    .rounded(px(14.))
+                    .rounded(px(crate::ui::theme::RADIUS_LG))
                     .bg(p.fill)
                     .p(px(16.))
                     .child(
                         div()
                             .text_size(px(13.))
                             .text_color(p.ink)
-                            .child("还没有快捷键映射"),
+                            .child("还没有快捷键"),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child("点击「＋ 添加」配置一个组合键，例如 Orca 语音 / Ctrl + E。"),
+                            .child("点「＋ 添加」配置一个组合键，例如 Orca 语音 / Ctrl + E"),
                     ),
             );
         } else {
