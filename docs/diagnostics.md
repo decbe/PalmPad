@@ -78,7 +78,8 @@ Each line is one JSON object, oldest last:
 `ts` is Unix seconds; `diagnose` renders it as `YYYY-MM-DD HH:MM:SS UTC` using
 a small days-from-civil conversion (no date dependency). Events are names like
 `pair`, `text_commit`, `command_run`, `file_offer`, `preview_start`,
-`audio_start`, `asr_start`, `device_revoked`, `permission`.
+`audio_start`, `asr_start`, `asr_stop`, `asr_result`, `asr_error`,
+`asr_cancel`, `device_revoked`, `permission`.
 
 For very large logs (over 8 MiB) only the last 256 KiB is read, so the total
 line count is reported as the file size instead of an exact count. The tail is

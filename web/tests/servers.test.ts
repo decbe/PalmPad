@@ -3,14 +3,20 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { sha256 } from "@noble/hashes/sha256";
 
 import { hex, toBase64Url } from "../src/lib/bytes";
+import { mediaUrl } from "../src/lib/media";
 import {
+  controlUrlFor,
+  DEFAULT_PORT,
+  DEFAULT_TLS_PORT,
   formatAddress,
   loadServers,
   migrateLegacy,
+  parsePairingLink,
   removeServer,
   shortFingerprint,
   splitHostPort,
   upsertServer,
+  websocketScheme,
   type KnownServer,
 } from "../src/lib/servers";
 
@@ -63,6 +69,103 @@ describe("host:port parsing", () => {
   });
 });
 
+describe("pairing links and HTTPS", () => {
+  it("parses palmpad pair URIs with and without tls", () => {
+    const plain = parsePairingLink(
+      "palmpad://pair?v=1&host=192.168.1.20&port=12000&pk=PK&fp=FP&token=tok",
+    );
+    expect(plain).toEqual({
+      host: "192.168.1.20",
+      port: 12000,
+      tls: false,
+      token: "tok",
+      pk: "PK",
+      fp: "FP",
+    });
+
+    const tls = parsePairingLink(
+      "palmpad://pair?v=1&host=192.168.1.20&port=12000&pk=PK&fp=FP&token=tok&tls=1&tls_port=12443",
+    );
+    expect(tls.host).toBe("192.168.1.20");
+    expect(tls.port).toBe(12443);
+    expect(tls.tls).toBe(true);
+    expect(tls.token).toBe("tok");
+
+    const query = new URLSearchParams({
+      v: "1",
+      host: "192.168.1.20",
+      port: "12443",
+      token: "t2",
+    });
+    query.set("scheme", "https");
+    const scheme = parsePairingLink(`palmpad://pair?${query.toString()}`);
+    expect(scheme.tls).toBe(true);
+    expect(scheme.port).toBe(12443);
+    expect(scheme.token).toBe("t2");
+  });
+
+  it("parses https URLs, tokens, and bare hosts", () => {
+    expect(parsePairingLink("https://192.168.1.20:12443/#token=abc")).toEqual({
+      host: "192.168.1.20",
+      port: 12443,
+      tls: true,
+      token: "abc",
+    });
+    expect(parsePairingLink("https://192.168.1.20/#token=abc")).toEqual({
+      host: "192.168.1.20",
+      port: DEFAULT_TLS_PORT,
+      tls: true,
+      token: "abc",
+    });
+    expect(parsePairingLink("http://192.168.1.20:12000/#token=abc")).toEqual({
+      host: "192.168.1.20",
+      port: 12000,
+      tls: false,
+      token: "abc",
+    });
+    expect(parsePairingLink("192.168.1.20:12007")).toEqual({
+      host: "192.168.1.20",
+      port: 12007,
+      tls: false,
+    });
+    // On an HTTPS page the page's own bare host uses TLS and port 12443.
+    expect(parsePairingLink("192.168.1.20:12443", true)).toEqual({
+      host: "192.168.1.20",
+      port: 12443,
+      tls: true,
+    });
+    expect(parsePairingLink("192.168.1.20", true)).toEqual({
+      host: "192.168.1.20",
+      port: 12443,
+      tls: true,
+    });
+    expect(parsePairingLink("[fe80::1]:12443?#token=x", true).tls).toBe(true);
+  });
+
+  it("chooses wss for TLS targets and never ws on an HTTPS page", () => {
+    expect(websocketScheme(false, "http:")).toBe("ws");
+    expect(websocketScheme(true, "http:")).toBe("wss");
+    expect(websocketScheme(false, "https:")).toBe("wss");
+    expect(websocketScheme(true, "https:")).toBe("wss");
+
+    expect(controlUrlFor("192.168.1.20", 12000, false, "http:")).toBe(
+      "ws://192.168.1.20:12000/ws/control",
+    );
+    expect(controlUrlFor("192.168.1.20", 12443, true, "http:")).toBe(
+      "wss://192.168.1.20:12443/ws/control",
+    );
+    expect(controlUrlFor("192.168.1.20", 12000, false, "https:")).toBe(
+      "wss://192.168.1.20:12000/ws/control",
+    );
+    // The media fallback derives from the control URL and keeps wss.
+    expect(mediaUrl(controlUrlFor("192.168.1.20", 12443, true, "http:"))).toBe(
+      "wss://192.168.1.20:12443/ws/media",
+    );
+    expect(DEFAULT_TLS_PORT).toBe(12443);
+    expect(DEFAULT_PORT).toBe(12000);
+  });
+});
+
 describe("saved servers", () => {
   let storage = new Map<string, string>();
 
@@ -104,6 +207,20 @@ describe("saved servers", () => {
     expect(loadServers().filter((server) => server.pk === latest.pk)).toHaveLength(1);
 
     expect(removeServer(latest.pk).some((server) => server.pk === latest.pk)).toBe(false);
+  });
+
+  it("stores the tls flag and keeps legacy entries HTTP-compatible", () => {
+    upsertServer({ ...saved(1), port: 12443, tls: true });
+    expect(loadServers()[0].tls).toBe(true);
+    expect(loadServers()[0].port).toBe(12443);
+
+    // An old record without `tls` loads as HTTP (falsy).
+    const key = [...storage.keys()][0] ?? "";
+    storage.set(key, JSON.stringify({ version: 1, servers: [saved(2)] }));
+    const loaded = loadServers();
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0].tls).toBeUndefined();
+    expect(loaded[0].port).toBe(12000);
   });
 
   it("drops corrupt entries instead of throwing", () => {

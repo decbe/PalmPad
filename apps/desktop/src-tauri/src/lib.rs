@@ -116,7 +116,7 @@ struct DesktopState {
     /// The input HUD window, so the settings card can hide it or put it into
     /// the drag-to-position mode without recreating the window.
     input_hud: InputHud,
-    /// The live text sink, so the settings page can switch insertion mode
+    /// The text sink, so the settings page can switch insertion mode
     /// without restarting the shell.
     text_sink: Arc<BackendTextSink>,
 }
@@ -145,27 +145,24 @@ fn pairing_info(state: State<'_, DesktopState>) -> Value {
         .map(|share| share.root().display().to_string())
         .unwrap_or_default();
     let info = state.app_state.rotate_pairing_token();
-    let qr_svg = qrcode::QrCode::new(info.web_url.as_bytes())
-        .ok()
-        .map(|code| {
-            code.render::<qrcode::render::svg::Color>()
-                .min_dimensions(220, 220)
-                .quiet_zone(true)
-                .build()
-        })
-        .unwrap_or_default();
-    // One URL per non-loopback IPv4 address. `info.web_url` uses the address
-    // the OS would route through, which a multi-homed machine (VM NAT, USB
-    // Wi-Fi, wired) may not share with the phone; the card lists the rest.
+    // Build every URL from the current interfaces rather than the host cached
+    // at startup, which goes stale when the default route changes (Wi-Fi to
+    // wired, VPN toggled). Each address gets its own QR for the same one-time
+    // token, so switching addresses does not burn the token.
     let port = state.bind.rsplit(':').next().unwrap_or("12000").to_owned();
     let token = info.token.clone();
-    let addresses: Vec<String> = advertised_hosts()
-        .into_iter()
-        .map(|host| format!("http://{host}:{port}/#token={token}"))
-        .collect();
+    let addresses = pairing_addresses(&advertised_hosts(), &port, &token);
+    let (url, qr_svg) = addresses
+        .first()
+        .map(|address| (address.url.clone(), address.qr_svg.clone()))
+        .unwrap_or_else(|| {
+            let url = info.web_url.clone();
+            let qr_svg = render_pairing_qr(&url);
+            (url, qr_svg)
+        });
     json!({
         "uri": info.uri,
-        "url": info.web_url,
+        "url": url,
         "addresses": addresses,
         "token": info.token,
         "fingerprint": info.fingerprint,
@@ -370,7 +367,7 @@ fn ui_settings(state: State<'_, DesktopState>) -> Value {
     })
 }
 
-/// Persist the insertion mode and switch the live text sink immediately, so
+/// Persist the insertion mode and switch the text sink immediately, so
 /// the user does not have to restart the shell after changing it.
 #[tauri::command]
 fn set_insert_mode(state: State<'_, DesktopState>, mode: String) -> Result<Value, String> {
@@ -859,21 +856,6 @@ impl InputHud {
         }
     }
 
-    /// Update the small label above the draft: bound target or pause reason.
-    fn set_meta(&self, meta: &str) {
-        if !self.enabled.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(window) = self.window() else {
-            return;
-        };
-        if let Ok(json) = serde_json::to_string(meta) {
-            let _ = window.eval(format!(
-                "window.__setHudMeta && window.__setHudMeta({json});"
-            ));
-        }
-    }
-
     /// Show or hide the overlay. Enabling maps the window the same way startup
     /// does, so the compositor's focus grab happens while the shell owns the
     /// focus and is handed straight back.
@@ -888,7 +870,6 @@ impl InputHud {
             map_input_hud(&self.app, &window)?;
             // A draft from before the HUD was hidden should not reappear.
             let _ = window.eval("window.__setHudText && window.__setHudText('');");
-            let _ = window.eval("window.__setHudMeta && window.__setHudMeta('');");
             Ok(())
         } else {
             window
@@ -1004,17 +985,8 @@ impl TextSink for HudTextSink {
         let outcome = self.inner.commit(device, text);
         if !matches!(outcome, TextOutcome::Failed(_)) {
             self.hud.set("");
-            self.hud.set_meta("");
         }
         outcome
-    }
-
-    fn reset_live_memory(&self, device: &Device) {
-        self.inner.reset_live_memory(device);
-    }
-
-    fn live_meta(&self, _device_id: &str, meta: &str) {
-        self.hud.set_meta(meta);
     }
 
     fn insert_mode(&self) -> Option<TextMode> {
@@ -1534,6 +1506,45 @@ fn has_index(dir: &Path) -> bool {
     dir.join("index.html").is_file()
 }
 
+#[derive(Clone, Serialize)]
+struct PairingAddress {
+    host: String,
+    port: String,
+    url: String,
+    qr_svg: String,
+}
+
+fn pairing_url(host: &str, port: &str, token: &str) -> String {
+    format!("http://{host}:{port}/#token={token}")
+}
+
+fn render_pairing_qr(url: &str) -> String {
+    qrcode::QrCode::new(url.as_bytes())
+        .ok()
+        .map(|code| {
+            code.render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build()
+        })
+        .unwrap_or_default()
+}
+
+fn pairing_addresses(hosts: &[String], port: &str, token: &str) -> Vec<PairingAddress> {
+    hosts
+        .iter()
+        .map(|host| {
+            let url = pairing_url(host, port, token);
+            PairingAddress {
+                host: host.clone(),
+                port: port.to_owned(),
+                qr_svg: render_pairing_qr(&url),
+                url,
+            }
+        })
+        .collect()
+}
+
 fn advertised_host() -> String {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0");
     if let Ok(socket) = socket {
@@ -1572,7 +1583,7 @@ fn advertised_hosts() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_web_dir, sort_devices_for_ui};
+    use super::{pairing_addresses, resolve_web_dir, sort_devices_for_ui};
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
@@ -1712,6 +1723,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pairing_addresses_share_token_and_change_qr_per_host() {
+        let hosts = vec!["192.168.1.10".to_owned(), "10.0.0.5".to_owned()];
+        let addresses = pairing_addresses(&hosts, "12000", "one-time-token");
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(addresses[0].host, "192.168.1.10");
+        assert_eq!(addresses[0].port, "12000");
+        assert_eq!(
+            addresses[0].url,
+            "http://192.168.1.10:12000/#token=one-time-token"
+        );
+        assert_eq!(
+            addresses[1].url,
+            "http://10.0.0.5:12000/#token=one-time-token"
+        );
+        assert!(
+            addresses
+                .iter()
+                .all(|address| address.qr_svg.contains("<svg "))
+        );
+        assert_ne!(addresses[0].qr_svg, addresses[1].qr_svg);
+    }
+
     /// The shell window UI is a set of static files compiled into the binary by
     /// `tauri::generate_context!`. They are brotli-compressed, so `grep` on the
     /// binary finds nothing even when they are there; this reads them through
@@ -1724,7 +1758,13 @@ mod tests {
         let checks: [(&str, &[&str]); 3] = [
             (
                 "/index.html",
-                &["device-filter", "confirm-yes", "设备管理", "export-audit"],
+                &[
+                    "device-filter",
+                    "confirm-yes",
+                    "设备管理",
+                    "export-audit",
+                    "pair-address",
+                ],
             ),
             (
                 "/main.js",
@@ -1734,6 +1774,7 @@ mod tests {
                     "revoke_device",
                     "export_audit",
                     "rotate_audit",
+                    "renderPairingAddresses",
                 ],
             ),
             (
@@ -1754,5 +1795,12 @@ mod tests {
                 );
             }
         }
+        let key = tauri::utils::assets::AssetKey::from("/index.html");
+        let bytes = assets
+            .get(&key)
+            .expect("index.html is embedded in the shell");
+        let index = String::from_utf8_lossy(&bytes);
+        assert!(!index.contains("pair-urls"));
+        assert!(!index.contains("copy-main-url"));
     }
 }

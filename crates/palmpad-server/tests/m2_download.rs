@@ -50,7 +50,12 @@ async fn start() -> TestServer {
     state.configure_share(&share).unwrap();
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     TestServer {
         url: format!("ws://{addr}/ws/control"),
@@ -141,6 +146,10 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> (Ws, LaneCipher, Lan
     match recv_lane(&mut ws, &mut rx).await {
         ControlMessage::Config(config) => assert_eq!(config.key, "auto_send"),
         other => panic!("expected config, got {other:?}"),
+    }
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
     }
     (ws, tx, rx)
 }
@@ -429,9 +438,12 @@ async fn download_requires_the_files_scope() {
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
 
     send_lane(

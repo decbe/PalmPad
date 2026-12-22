@@ -98,7 +98,12 @@ async fn start(limit: i64) -> TestServer {
 
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     TestServer {
@@ -177,6 +182,10 @@ async fn connect(server: &TestServer) -> (Ws, LaneCipher, LaneCipher, String) {
         ControlMessage::Config(config) => assert_eq!(config.key, "auto_send"),
         other => panic!("expected config, got {other:?}"),
     }
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
+    }
     (ws, tx, rx, device_id)
 }
 
@@ -188,8 +197,7 @@ async fn commit(ws: &mut Ws, tx: &mut LaneCipher, rx: &mut LaneCipher, text: &st
             id: "commit-1".into(),
             text: text.into(),
             auto_send: true,
-            live_id: None,
-            force: false,
+            attachments: vec![],
         }),
     )
     .await;

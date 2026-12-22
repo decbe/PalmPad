@@ -8,18 +8,41 @@
     type ComboKey,
     type ModifierName,
   } from "../lib/keyboard";
+  import {
+    MAX_SHORTCUTS,
+    formatShortcut,
+    type ShortcutBinding,
+  } from "../lib/shortcuts";
 
   interface Props {
     ctrl: boolean;
     alt: boolean;
     shift: boolean;
+    /** Phone-local list, editable from the phone. */
+    shortcuts: ShortcutBinding[];
+    /** PC-configured list, read-only on the phone. */
+    computerShortcuts: ShortcutBinding[];
     onToggleMod: (key: ModifierName) => void;
     onPress: (key: string) => void;
     onCombo: (combo: ComboKey) => void;
+    onShortcut: (binding: ShortcutBinding) => void;
+    onEditShortcuts: () => void;
     onClose: () => void;
   }
 
-  let { ctrl, alt, shift, onToggleMod, onPress, onCombo, onClose }: Props = $props();
+  let {
+    ctrl,
+    alt,
+    shift,
+    shortcuts,
+    computerShortcuts,
+    onToggleMod,
+    onPress,
+    onCombo,
+    onShortcut,
+    onEditShortcuts,
+    onClose,
+  }: Props = $props();
 
   function pressed(key: ModifierName): boolean {
     if (key === "ctrl") return ctrl;
@@ -95,6 +118,81 @@
           <b>{combo.keyLabel}</b>
         </button>
       {/each}
+    </div>
+
+    <div class="kb-custom-area" aria-label="自定义快捷键">
+      {#if computerShortcuts.length > 0}
+        <div class="kb-custom-head">
+          <span>来自电脑</span>
+          <small>只读</small>
+        </div>
+        <div class="kb-row custom computer" aria-label="来自电脑的快捷键">
+          {#each computerShortcuts as binding (binding.id)}
+            <button
+              type="button"
+              class="kb-key custom-key"
+              aria-label={binding.label ?? formatShortcut(binding)}
+              title={formatShortcut(binding)}
+              onclick={() => onShortcut(binding)}
+            >
+              {#if binding.label}
+                <b>{binding.label}</b>
+                <span>{formatShortcut(binding)}</span>
+              {:else}
+                <b>{formatShortcut(binding)}</b>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="kb-custom-head">
+        <span>本机快捷键</span>
+        <small>{shortcuts.length}/{MAX_SHORTCUTS}</small>
+      </div>
+      <div
+        class="kb-row custom local"
+        class:empty={shortcuts.length === 0}
+        aria-label="本机自定义快捷键"
+      >
+        {#each shortcuts as binding (binding.id)}
+          <button
+            type="button"
+            class="kb-key custom-key"
+            aria-label={binding.label ?? formatShortcut(binding)}
+            title={formatShortcut(binding)}
+            onclick={() => onShortcut(binding)}
+          >
+            {#if binding.label}
+              <b>{binding.label}</b>
+              <span>{formatShortcut(binding)}</span>
+            {:else}
+              <b>{formatShortcut(binding)}</b>
+            {/if}
+          </button>
+        {/each}
+        {#if shortcuts.length === 0}
+          <button
+            type="button"
+            class="kb-key custom-edit"
+            aria-label="添加自定义快捷键"
+            onclick={onEditShortcuts}
+          >
+            <span>＋</span>
+            <b>自定义快捷键</b>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="kb-key custom-edit"
+            aria-label="编辑自定义快捷键"
+            onclick={onEditShortcuts}
+          >
+            <span>＋</span>
+            <b>自定义</b>
+          </button>
+        {/if}
+      </div>
     </div>
   </div>
 </section>

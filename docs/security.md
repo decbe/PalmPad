@@ -9,7 +9,7 @@ registry, scopes, and audit are M1/M2.
 
 **Goals**
 
-- Passive LAN observers cannot read text, keys, files or audio.
+- Passive LAN observers cannot read text, keys, files, audio or screen video.
 - An active attacker cannot impersonate the PC without the QR static key, and
   cannot MITM first pairing without the 6-digit SAS being noticed.
 - Every device is individually identified and revocable.
@@ -29,11 +29,11 @@ registry, scopes, and audit are M1/M2.
 
 | Threat | Mitigation |
 |---|---|
-| Same-Wi-Fi passive sniffing | Noise `IK`/`XX` + AEAD on every lane |
+| Same-Wi-Fi passive sniffing | Noise `IK`/`XX` + AEAD on every lane; RTC media is DTLS-SRTP |
 | Active LAN attacker without QR key | Noise `IK` authentication; `XX` + SAS for first pairing |
 | Attacker records and replays frames | Noise transport nonces + lane sequence numbers |
 | Stolen phone / device key | Device revoke, per-device scopes, control lease, audit |
-| Malicious paired device | Scope checks; commands are PC-defined IDs; no remote arbitrary exec |
+| Malicious paired device | Scope checks (including explicit `video` and `mic` scopes); commands are PC-defined IDs; no remote arbitrary exec; RTC offers validated and media-only |
 | Compromised PC | Out of scope; the PC is the trust anchor |
 | Malicious relay | Relay only forwards opaque ciphertext; E2EE terminates at the peer |
 | Tampered PWA page | Documented E2EE ceiling; native shell bundles its own UI; optional HTTPS |
@@ -113,17 +113,29 @@ Each paired phone has a static X25519 keypair and a device record:
 | `device_id` | random stable id |
 | `name` | user-editable label |
 | `public_key` | Noise static public key |
-| `scopes` | `text`, `fields`, `pointer`, `files`, `audio`, `apps`, `commands` |
+| `scopes` | `text`, `pointer`, `files`, `audio`, `asr`, `video`, `mic`, `apps`, `commands` |
 | `created_at`, `last_seen` | audit |
 | `revoked` | immediately rejected at handshake |
 
-- New devices get the scopes the single-screen phone uses. The `files` scope is
-  retained for the hidden transfer feature; the `apps` scope only allows
-  activating ids the PC user selected, so it grants no new capability on its own.
+- New devices get the scopes the single-screen phone uses; `video` and `mic`
+  are **not** granted by default and must be enabled explicitly per device.
+  `audio` gates PC system audio sent to the phone, while `mic` gates the
+  reverse direction (the phone microphone feeding the PC virtual microphone);
+  neither is implied by the other. The `files` scope gates uploads and the
+  attachment composer; the `apps` scope only allows activating ids the PC user
+  selected, so it grants no new capability on its own.
 - The phone never gets the ability to create or modify commands. It can execute
   a PC-defined command ID only.
 - The `commands` scope gates text-command matching; a device without it gets
   dictionary text insertion but no key/exec action.
+- The `asr` scope gates local speech-to-text (`asr_*` messages). A device
+  without it receives `error {code:"permission"}` and audit `denied {scope:
+  "asr"}`. Transcription stays on the PC (local transcribe-cpp + SenseVoice,
+  no cloud service); the server passes audio to the Node helper only through
+  a private (0600) temporary file that is removed after the request, and audit
+  records only byte/character counts and language, never recognised text.
+  Removing the scope, revoking the device or closing/replacing the control
+  session cancels the capture and kills the helper process.
 - `exec` actions are defined locally on the PC; the wire protocol has no
   arbitrary command payload.
 - The app registry is the boundary for `app_activate`: the phone sends an opaque
@@ -132,44 +144,28 @@ Each paired phone has a static X25519 keypair and a device record:
 - Transfer ids are client-chosen, so the server binds every upload and download
   to the device that created it: only that device may chunk, complete, cancel or
   ack, and `file_ack`/`file_cancel` also require the `files` scope.
+- Attachment commits (`text_commit.attachments`) require both `text` and
+  `files`. The host accepts at most 3 paths; each must be absolute, non-empty,
+  at most 4096 characters, single-line (no CR/LF/NUL), free of `.`/`..`
+  components and inside the host's own download root, so the field can only
+  reference files the host just received. The composed text is inserted into
+  the focused app exactly like ordinary text; a chat target therefore sees the
+  PC's absolute path (including the download directory), which is the
+  documented behavior of this feature. Attachment commits do not run
+  configured commands, and the dictionary rewrites only the typed text.
 
-### Live text fields (`fields` scope, default off)
+### Control ownership and desktop reclaim
 
-Mirroring a draft into the app the user is typing in needs to identify and read
-one concrete input field. That is a new privacy channel, so it is gated
-separately from typing:
-
-- `text_bind`, `text_field_list`, live previews and value pushes require the
-  `fields` scope **and** the `text` scope. New devices do not get `fields`;
-  the PC owner enables it per device in the console. Preview/commit without a
-  binding keep working with `text` alone.
-- The phone can only bind the field that currently has OS focus, or a field id
-  from a list the host just returned (opaque, short-lived handles; bus names
-  and object paths never cross the wire).
-- Password fields are never read, seeded or mirrored live: bind returns
-  `unsupported` with `secure: true`. Field-list values are truncated snippets
-  and omitted entirely for password fields. PalmPad's own windows cannot be
-  bound.
-- Field values are never written to disk. History still records only a
-  successful `text_commit`, and the audit log records `{chars, status}` for a
-  commit and `{state, role}` for live transitions, never field content.
-- Every write re-checks focus, field identity, selection and caret position,
-  then reads the value back. Any mismatch pauses the session and asks the user;
-  the host never silently overwrites a field the computer edited.
-- Accessibility is never enabled silently. If the desktop session has AT-SPI
-  disabled, binding fails with an explanation and the user must enable it (see
-  `docs/linux-input.md`).
-- Windows and macOS currently return `unsupported` for field access; the
-  preview/commit path is unchanged there.
-
-### Control lease
-
-Only one device may control the pointer/keyboard at a time. The first pointer,
-key or click acquires the lease; other devices get `code: "lease"` and a
-`config {key: "control", value: "take"}` message takes over explicitly (the
-first device is then refused, and can take back). The lease is released when the
-owning session ends. This prevents two phones fighting over the cursor during a
-demo.
+Every paired device with the `pointer` scope may control the pointer and
+keyboard concurrently; there is no exclusive per-device lease. The owner label
+tracks the latest active device for display and audit only, so adding a second
+phone does not require a takeover. The desktop can reclaim control at any
+time; it releases stuck input and pushes a structured `control` config with
+`owner: "desktop"`. While the desktop owns control, every phone silently drops
+input but keeps the session and non-control lanes alive. Any phone can take
+control back (`control=take`, acknowledged and audited), which re-enables input
+for all phones. Device authentication, the per-device `pointer` scope, revoke,
+and the desktop reclaim gate remain the access-control boundary.
 
 ### Panic and audit
 
@@ -177,14 +173,51 @@ demo.
   injection and audio capture immediately.
 - Device administration (`GET /devices`, scope replacement, revoke) is
   loopback-only; revoking a device drops its open session on the next frame.
+  Revoked records are kept for 3 or 7 days (default 7) and then purged from
+  `devices.db`; the console's device page exposes the same retention choice
+  (including "永久" to keep them). Legacy rows are backfilled with their revoke
+  time on the first start after upgrading, so an upgrade never deletes an old
+  record immediately.
 - Every pairing, permission denial, control takeover, scope change, revoke,
-  text commit, file offer/result, app activation and audio start/stop is appended
-  to `audit.jsonl` (JSON Lines,
+  text commit (including its attachment count), file offer/result, app
+  activation and audio start/stop is appended to `audit.jsonl` (JSON Lines,
   under the data dir). Entries carry a timestamp, device id/name and a small
   detail object; text and file bytes are never logged.
 - Media lanes are authorized by one-time tickets (60 s, single use, bound to the
-  session transcript); a revoked device is refused on its next frame, including
-  mid-stream audio.
+  session transcript and the per-kind media epoch); a revoked device is refused
+  on its next frame, including mid-stream audio, video or mic. WebSocket video
+  (`video_start`/`video_ticket`), audio (`audio_start`/`audio_ticket`) and phone
+  microphone (`mic_start`/`mic_ticket`) each carry their own epoch, so opening
+  one stream never supersedes another. Every media frame is sealed with a
+  Noise-transcript-derived `media` lane cipher; tickets are additive on v6 and
+  only sent to hosts advertising the `ws_media` capability. The mic fallback
+  still requires HTTPS and `getUserMedia`; WebSocket does not relax that rule.
+- WebRTC media is gated by the `video`/`audio`/`mic` scopes, the desktop
+  screen-share switch, the current control session, and the device's lease. A
+  paired phone with the `video` scope may open the share prompt by requesting
+  the screen, but capture only starts after the local user approves the system
+  portal dialog; the screen-share switch still stops any running video session.
+  SDP signaling travels on the Noise-encrypted control lane; RTC offers are
+  capped at 32 KiB, must be video/audio only (no `application`/DataChannel
+  m-lines), may contain at most one `audio sendonly` phone-microphone m-line in
+  addition to `recvonly` video/audio, and answers are `sendonly`/`recvonly`/
+  `inactive` as appropriate. A mic m-line requires the explicit `mic` scope and
+  an available local virtual-microphone backend (`mic_unavailable` otherwise);
+  a device without `mic` receives `rtc_error {code:"permission"}` and audit
+  `rtc_denied {scope:"mic"}`. Received Opus is decoded only on the PC and fed
+  to the local virtual source; it is not forwarded, recorded or logged. On
+  Linux the virtual source is a PipeWire `Audio/Source` (`palmpad_mic`, shown
+  as `PalmPad 手机麦克风`) whose per-session feed is killed when the session
+  stops, is replaced, or the scope/device is revoked, and whose helper
+  processes also die with the parent (`PR_SET_PDEATHSIG`). Browser capture
+  needs a secure context (HTTPS) and the OS/browser microphone permission.
+  Media uses DTLS-SRTP over UDP with host-only ICE candidates (no STUN/TURN, no
+  relay). Stopping sharing cancels video sessions without cancelling audio-only
+  or mic-only RTC sessions; revoking a device, removing the required scope, or
+  replacing/closing the control session cancels the RTC session on the next
+  500 ms lease check and via immediate cancellation. RTC start/stop (including
+  `"mic": true|false`), share prompts and denials are audited (`rtc_start`,
+  `rtc_stop`, `rtc_stop_request`, `rtc_share_requested`, `rtc_denied`).
 - The log is local-only; export is explicit. The panic hotkey/tray actions are
   part of the desktop shell (not yet built).
 
@@ -304,7 +337,8 @@ handshake.
 - Replay/sequence regression: drop and log; do not advance the sequence.
 - Unknown message type: `error(code:"malformed")`; do not execute.
 - Permission denied: `error(code:"permission")`; the phone shows which scope is
-  missing.
+  missing. Microphone backend failures (`mic_unavailable`) are reported without
+  affecting audio playback, video, touch/text or dictation.
 - Revoked device: reject at handshake with `auth`; do not reveal whether the
   device id exists.
 

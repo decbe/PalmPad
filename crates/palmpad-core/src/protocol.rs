@@ -90,16 +90,6 @@ pub struct AppActivate {
 pub struct TextPreview {
     pub id: String,
     pub text: String,
-    pub seq: u32,
-    /// Server-issued live session this preview belongs to. Absent for clients
-    /// that only update the HUD.
-    #[serde(default)]
-    #[ts(optional)]
-    pub live_id: Option<String>,
-    /// True while the phone IME is composing. The host keeps the text but
-    /// must not write it into the target field yet.
-    #[serde(default)]
-    pub composing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -107,154 +97,12 @@ pub struct TextCommit {
     pub id: String,
     pub text: String,
     pub auto_send: bool,
-    /// Live session being finalized, when the phone bound a field.
+    /// Absolute paths of files the phone uploaded for this commit, in order.
+    /// The host appends one path per line after `text` and inserts the result
+    /// through the normal text pipeline. Empty for a text-only commit and for
+    /// older clients that predate the field.
     #[serde(default)]
-    #[ts(optional)]
-    pub live_id: Option<String>,
-    /// Explicit user choice to overwrite a paused target with the phone text.
-    #[serde(default)]
-    pub force: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextCancel {
-    pub id: String,
-    /// Live session to end.
-    #[serde(default)]
-    #[ts(optional)]
-    pub live_id: Option<String>,
-    /// Restore the field to its bind-time value instead of keeping it.
-    #[serde(default)]
-    pub restore: bool,
-}
-
-/// Phone asks to bind a live text target. `field` comes from a recent
-/// `text_field_list_result`; `None` means "whatever has focus now".
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextBind {
-    pub request: String,
-    pub draft: String,
-    #[serde(default)]
-    #[ts(optional)]
-    pub field: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum TextTargetStatus {
-    Bound,
-    NeedsFocus,
-    Unsupported,
-    Busy,
-    Failed,
-}
-
-/// Everything the phone needs to describe and seed a bound field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextTargetInfo {
-    pub app: String,
-    #[serde(default)]
-    #[ts(optional)]
-    pub title: Option<String>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub role: Option<String>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub label: Option<String>,
-    /// Current field value, capped by the host. Password fields omit it.
-    #[serde(default)]
-    #[ts(optional)]
-    pub value: Option<String>,
-    pub secure: bool,
-    /// Live mirroring is safe (readable, caret at end, no selection).
-    pub live: bool,
-    pub readable: bool,
-    pub caret_at_end: bool,
-    pub has_selection: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextTarget {
-    pub request: String,
-    pub draft: String,
-    pub status: TextTargetStatus,
-    #[serde(default)]
-    #[ts(optional)]
-    pub live_id: Option<String>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub target: Option<TextTargetInfo>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextFieldListRequest {
-    pub request: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextFieldInfo {
-    /// Opaque server-issued handle; valid for a short time.
-    pub id: String,
-    pub role: String,
-    #[serde(default)]
-    #[ts(optional)]
-    pub label: Option<String>,
-    /// Short value snippet for identification. Password fields omit it.
-    #[serde(default)]
-    #[ts(optional)]
-    pub value: Option<String>,
-    pub focused: bool,
-    pub secure: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextFieldListResult {
-    pub request: String,
-    pub app: String,
-    #[serde(default)]
-    #[ts(optional)]
-    pub title: Option<String>,
-    pub fields: Vec<TextFieldInfo>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum TextSyncState {
-    Syncing,
-    PausedFocus,
-    PausedCaret,
-    PausedConflict,
-    PausedUnsupported,
-    TargetLost,
-    Ended,
-}
-
-/// Pushed by the host when a live session's health changes. Sent only on
-/// transitions, not for every preview.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextSync {
-    pub live_id: String,
-    pub state: TextSyncState,
-    #[serde(default)]
-    #[ts(optional)]
-    pub detail: Option<String>,
-}
-
-/// The computer edited the bound field and the phone is idle; the phone may
-/// adopt this value into its draft.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct TextTargetValue {
-    pub live_id: String,
-    pub text: String,
-    /// Unix milliseconds.
-    pub at: u64,
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -665,6 +513,215 @@ pub struct AudioLevel {
     pub rms: f32,
 }
 
+/// Phone → PC: start or replace the WebSocket H.264 video fallback stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoStart {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub options: Option<RtcOptions>,
+}
+
+/// PC → phone: one-shot ticket for `/ws/media?ticket=…` carrying video frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoTicket {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub ticket: String,
+    pub expires_ms: u64,
+    /// e.g. `avc1.42c028`, derived from the host capture cap.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoStop {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+/// Phone → PC: ask the encoder for an IDR as soon as possible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoKeyframe {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct VideoError {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Phone → PC: start the WebSocket microphone fallback (48 kHz mono s16le).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicStart {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicTicket {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub ticket: String,
+    pub expires_ms: u64,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicStop {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicError {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Optional request limits for a WebRTC media session. Values are clamped by
+/// the host to what its capture/encoder supports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcOptions {
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_fps: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_bitrate_kbps: Option<u32>,
+}
+
+/// Browser → PC: start or replace the WebRTC media session. The SDP is
+/// standard WebRTC offer SDP carried inside the Noise-encrypted control lane;
+/// the host answers with `rtc_answer` or `rtc_error`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcOffer {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub sdp: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub options: Option<RtcOptions>,
+}
+
+/// PC → browser: the host's sendonly answer SDP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcAnswer {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub sdp: String,
+}
+
+/// PC → browser: the offer was rejected. `code` is one of `permission`,
+/// `rtc_unavailable`, `audio_unavailable`, `mic_unavailable`,
+/// `capture_denied`, `bad_offer`, `not_ready`, or `superseded`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcError {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Stop the WebRTC media session. The phone sends this to close a viewer; the
+/// host pushes it with a `reason` when the desktop stops sharing, the control
+/// session is superseded, or the device is revoked/changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RtcStop {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// Phone → PC: begin buffering one voice utterance for local transcription.
+/// The phone resamples its microphone to 16 kHz mono s16le PCM and streams it
+/// with `asr_chunk`; one capture is active per device and a new start replaces
+/// the previous one. Needs the `asr` scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrStart {
+    pub id: String,
+}
+
+/// Phone → PC: append 16 kHz mono s16le PCM (`bin`, never base64).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrChunk {
+    pub id: String,
+    #[serde(with = "serde_bytes")]
+    #[ts(type = "Uint8Array")]
+    pub data: Vec<u8>,
+}
+
+/// Phone → PC: finish the capture and transcribe it on the PC. The answer is
+/// an asynchronous `asr_result` or `asr_error` carrying the same `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrStop {
+    pub id: String,
+}
+
+/// Phone → PC: drop the capture and cancel any transcription in flight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrCancel {
+    pub id: String,
+}
+
+/// PC → phone: recognised text for the matching `asr_start`/`asr_stop`.
+/// The phone appends it to the draft; it never sends it automatically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrResult {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub language: Option<String>,
+}
+
+/// PC → phone: voice transcription failed or was refused. `code` is one of
+/// `asr_unavailable`, `too_long`, `empty_audio`, `invalid_state`, `not_ready`,
+/// `engine_timeout`, `engine_error` (a missing scope is the control `error`
+/// with code `permission`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AsrError {
+    pub id: String,
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Ping {
     pub t: u64,
@@ -695,14 +752,7 @@ pub enum ControlMessage {
     AppActivate(AppActivate),
     TextPreview(TextPreview),
     TextCommit(TextCommit),
-    TextCancel(TextCancel),
     TextResult(TextResult),
-    TextBind(TextBind),
-    TextTarget(TextTarget),
-    TextFieldList(TextFieldListRequest),
-    TextFieldListResult(TextFieldListResult),
-    TextSync(TextSync),
-    TextTargetValue(TextTargetValue),
     HistoryList(HistoryList),
     Key(KeyEvent),
     Mouse(MouseEvent),
@@ -721,6 +771,25 @@ pub enum ControlMessage {
     AudioStop(AudioStop),
     AudioTicket(AudioTicket),
     AudioLevel(AudioLevel),
+    VideoStart(VideoStart),
+    VideoTicket(VideoTicket),
+    VideoStop(VideoStop),
+    VideoKeyframe(VideoKeyframe),
+    VideoError(VideoError),
+    MicStart(MicStart),
+    MicTicket(MicTicket),
+    MicStop(MicStop),
+    MicError(MicError),
+    RtcOffer(RtcOffer),
+    RtcAnswer(RtcAnswer),
+    RtcError(RtcError),
+    RtcStop(RtcStop),
+    AsrStart(AsrStart),
+    AsrChunk(AsrChunk),
+    AsrStop(AsrStop),
+    AsrCancel(AsrCancel),
+    AsrResult(AsrResult),
+    AsrError(AsrError),
     Ping(Ping),
     Pong(Pong),
     Error(ErrorMessage),

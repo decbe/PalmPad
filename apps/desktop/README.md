@@ -9,9 +9,11 @@ edits device scopes.
 
 - Starts the server on `0.0.0.0:${PALMPAD_PORT:-12000}` (same pairing, control,
   clipboard and file pipeline as `palmpad`).
-- Pairing card: fresh one-time token, QR (SVG), browser URL, "open in browser".
-  The token is optional for a native app that only knows the address; the SAS
-  approval below still gates the device.
+- Pairing card: fresh one-time token, one QR per non-loopback IPv4 address
+  (with a switcher when the machine has several, so the QR follows the selected
+  address), and "open in browser" for the selected address. The token is
+  optional for a native app that only knows the address; the SAS approval below
+  still gates the device.
 - Pairing approval: an incoming phone triggers a modal with the 6-digit SAS;
   approve/deny happens locally, with a 120 s timeout.
 - Device management page: every paired device with online/offline and

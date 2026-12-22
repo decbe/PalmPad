@@ -76,6 +76,7 @@ beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "palmpad-web-test-"));
   downloadDir = mkdtempSync(join(tmpdir(), "palmpad-web-files-"));
   shareDir = mkdtempSync(join(tmpdir(), "palmpad-web-share-"));
+  writeFileSync(join(dataDir, "settings.json"), JSON.stringify({ send_mode: "manual" }));
   server = spawn(BINARY, [`127.0.0.1:${port}`], {
     cwd: REPO,
     env: {
@@ -128,6 +129,8 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
 
   const identity = generateKeyPair();
   let sas = "";
+  let initialAutoSend: boolean | undefined;
+  let attachConfig: Record<string, unknown> | null = null;
   const client = new PalmpadClient();
   const info = await client.connect({
     url: `ws://127.0.0.1:${port}/ws/control`,
@@ -137,12 +140,35 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     socketFactory,
     handlers: {
       onSas: (code) => (sas = code),
+      onConfig: (key, value) => {
+        if (key === "auto_send" && typeof value === "boolean") {
+          initialAutoSend = value;
+        }
+        if (key === "attachments") {
+          attachConfig = value as Record<string, unknown>;
+        }
+      },
     },
   });
 
   expect(sas).toMatch(/^\d{6}$/);
   expect(info.deviceId).toHaveLength(16);
   expect(info.serverPublicKey).toHaveLength(32);
+  // The desktop setting must arrive in the first config; it used to be read
+  // and discarded before the client announced `connected`.
+  expect(initialAutoSend).toBe(false);
+  // The composer asks for the host's attachment policy after auth; the reply
+  // carries both availability and the limits the host enforces on the commit.
+  await waitFor(
+    () => (attachConfig?.available === true ? true : undefined),
+    "attachments config",
+  );
+  expect(attachConfig).toMatchObject({
+    available: true,
+    max_files: 3,
+    max_bytes: 1024 * 1024 * 1024,
+    detail: null,
+  });
 
   const first = await client.commit("e2e-1", "跨语言配对成功", true);
   expect(first.status).toBe("inserted");
@@ -155,6 +181,8 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
   client.close();
 
   // Reconnect with the stored device identity; the burned token is not used.
+  // IK is already authenticated, so the phone must not show a SAS page again.
+  let reconnectSas = "";
   const again = new PalmpadClient();
   const reconnected = await again.connect({
     url: `ws://127.0.0.1:${port}/ws/control`,
@@ -163,8 +191,28 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     serverPublicKey: info.serverPublicKey,
     deviceName: "PWA test",
     socketFactory,
+    handlers: {
+      onSas: (code) => (reconnectSas = code),
+    },
   });
+  expect(reconnectSas).toBe("");
   expect(reconnected.deviceId).toBe(info.deviceId);
+
+  // A first pairing over a multi-address candidate verifies the announced
+  // static key after XX message 2; a mismatch must abort before the phone
+  // reveals its own static key or the PC creates a device.
+  const stranger = new PalmpadClient();
+  const wrongKey = new Uint8Array(32);
+  wrongKey[0] = 1;
+  await expect(
+    stranger.connect({
+      url: `ws://127.0.0.1:${port}/ws/control`,
+      deviceName: "PWA identity test",
+      identity: generateKeyPair(),
+      expectServerKey: wrongKey,
+      socketFactory,
+    }),
+  ).rejects.toMatchObject({ code: "identity_mismatch" });
 
   const second = await again.commit("e2e-2", "重连成功", false);
   expect(second.status).toBe("inserted");
@@ -188,6 +236,19 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
   const saved = readFileSync(uploaded.path!);
   expect(saved.length).toBe(payload.length);
   expect(Buffer.compare(saved, Buffer.from(payload))).toBe(0);
+
+  // The composer attaches files by uploading them first, then committing the
+  // absolute paths the host returned. The CLI's logging sink prints the exact
+  // composed text, so this checks the real end-to-end path insertion.
+  const attached = await again.commit("e2e-media-1", "查看这个文件", false, [
+    uploaded.path!,
+  ]);
+  expect(attached.status).toBe("inserted");
+  await waitFor(
+    () =>
+      stdout.includes(`查看这个文件\n${uploaded.path!}`) ? true : undefined,
+    "attachment path in the server log",
+  );
 
   // Audio lane: a ticket from the control lane, then Opus frames over the same
   // /ws/media endpoint. The media keys come from the same Noise transcript.

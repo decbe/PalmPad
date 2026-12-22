@@ -163,6 +163,32 @@ describe("on-screen keyboard", () => {
     // own keyboard still has them.
     expect(allKeys).not.toContain("f1");
     expect(allKeys).not.toContain("pagedown");
+    expect(allKeys).toContain("escape");
+  });
+
+  it("uses the Rust Key serde names for protocol keys", () => {
+    for (const key of [
+      "escape",
+      "digit0",
+      "digit9",
+      "page_up",
+      "page_down",
+      "volume_up",
+      "volume_down",
+      "volume_mute",
+      "print_screen",
+      "left_bracket",
+      "right_bracket",
+      "backslash",
+      "minus",
+      "equal",
+      "backtick",
+    ]) {
+      expect(PROTOCOL_KEYS.has(key), `${key} is a serde Key name`).toBe(true);
+    }
+    for (const key of ["esc", "0", "9", "pageup", "pagedown"]) {
+      expect(PROTOCOL_KEYS.has(key), `${key} is a wire name`).toBe(false);
+    }
   });
 
   it("offers only the five shortcuts a phone IME cannot produce", () => {
@@ -177,7 +203,9 @@ describe("on-screen keyboard", () => {
     expect(keyLabel("0", true)).toBe(")");
     expect(keyLabel("space")).toBe("空格");
     expect(keyLabel("enter", true)).toBe("Enter");
-    expect(keyLabel("pagedown")).toBe("PgDn");
+    expect(keyLabel("escape")).toBe("Esc");
+    expect(keyLabel("page_up")).toBe("PgUp");
+    expect(keyLabel("page_down")).toBe("PgDn");
   });
 
   it("recognizes the three modifier latches", () => {

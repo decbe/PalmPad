@@ -48,7 +48,12 @@ async fn start_with(factory: Arc<dyn palmpad_media::AudioSourceFactory>) -> Test
     state.configure_audio(factory);
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     TestServer {
         control_url: format!("ws://{addr}/ws/control"),
@@ -139,9 +144,12 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> (Ws, LaneCipher, Lan
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx, hash)
 }
@@ -182,6 +190,7 @@ async fn request_ticket(
 
 /// Drain frames until the server closes the media socket. Returns false on
 /// timeout so a regression fails instead of hanging.
+#[allow(dead_code)]
 async fn media_closed_within(ws: &mut Ws, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -241,9 +250,12 @@ async fn reconnect_ik(
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx, hash)
 }
@@ -258,11 +270,11 @@ async fn saw_superseded(ws: &mut Ws, rx: &mut LaneCipher) -> bool {
         }
         match tokio::time::timeout(remaining, ws.next()).await {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                if let Ok(message) = decode_control(&rx.open(&bytes).unwrap_or_default()) {
-                    if let ControlMessage::Error(error) = message {
-                        if error.code == "superseded" {
-                            return true;
-                        }
+                if let Ok(ControlMessage::Error(error)) =
+                    decode_control(&rx.open(&bytes).unwrap_or_default())
+                {
+                    if error.code == "superseded" {
+                        return true;
                     }
                 }
             }
@@ -557,9 +569,12 @@ async fn audio_requires_the_scope() {
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
 
     send_lane(

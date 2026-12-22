@@ -5,21 +5,25 @@
 //! arrive in later milestones.
 
 pub mod apps;
+pub mod asr;
+pub mod attachments;
 pub mod audit;
 pub mod commands;
 pub mod devices;
 pub mod diagnostics;
 pub mod history;
-pub mod live_text;
 pub mod media;
 pub mod migrate;
 pub mod net;
 pub mod pairing;
+pub mod rtc;
+pub mod rtc_gate;
 pub mod settings;
 pub mod share;
 pub mod state;
 pub mod store;
 pub mod text;
+pub mod tls;
 pub mod transfer;
 pub mod ws;
 
@@ -40,24 +44,32 @@ use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
 pub use apps::AppRegistry;
+pub use asr::{
+    AsrConfig, AsrEngine, AsrError, AsrStatus, AsrTranscript, DisabledAsr, LocalAsr,
+    MAX_ASR_AUDIO_MS, MAX_ASR_PCM_BYTES, MIN_ASR_PCM_BYTES,
+};
 pub use audit::AuditLog;
 pub use commands::{CommandPipeline, CommandRunner, CommandTextSink};
-pub use devices::{Device, DeviceStore, MemoryDeviceStore, ALLOWED_SCOPES};
+pub use devices::{
+    purge_revoked, revoked_cutoff, Device, DeviceStore, MemoryDeviceStore, ALLOWED_SCOPES,
+};
 pub use diagnostics::DiagnosticReport;
 pub use history::{HistoryStore, MemoryHistoryStore, NewEntry, SqliteHistoryStore};
-pub use live_text::{BindResult, LiveFinish, LiveText};
 pub use media::ws_media;
 pub use migrate::{read_legacy, write_imported, Fate, ImportNote, Imported};
 pub use pairing::{AutoApprover, PairingApprover, PairingInfo};
 pub use palmpad_crypto::Identity;
 pub use settings::{
-    HudMode, HudPosition, HudSettings, InputHudSettings, InsertMode, QuickAction, SendMode,
-    Settings,
+    ConsoleWindowSettings, DeviceSettings, HudMode, HudPosition, HudSettings, InputHudSettings,
+    InsertMode, MagnifierSettings, MagnifierSize, QuickAction, SendMode, Settings, ShortcutBinding,
+    ShortcutMods, WindowRect, REVOKED_RETENTION_DEFAULT_DAYS, REVOKED_RETENTION_OPTIONS,
+    SHORTCUT_LABEL_MAX, SHORTCUT_MAX,
 };
 pub use share::ShareFolder;
 pub use state::AppState;
 pub use store::SqliteDeviceStore;
 pub use text::{BackendTextSink, LoggingTextSink, RecordingTextSink, TextOutcome, TextSink};
+pub use tls::{CaBundle, TlsError, TlsMaterial};
 pub use transfer::TransferManager;
 
 /// Build the HTTP/WebSocket router without static assets.
@@ -69,6 +81,9 @@ pub fn app(state: Arc<AppState>) -> Router {
 pub fn app_with_assets(state: Arc<AppState>, web_dir: Option<PathBuf>) -> Router {
     let router = Router::new()
         .route("/health", get(health))
+        .route("/palm-pad-ca.crt", get(ca_cert))
+        .route("/palm-pad-ca.pem", get(ca_cert_pem))
+        .route("/palm-pad-ca.mobileconfig", get(ca_mobileconfig))
         .route("/ws/control", get(ws::ws_control))
         .route("/ws/media", get(media::ws_media))
         .route("/pairing/rotate", post(pairing_rotate))
@@ -136,6 +151,8 @@ async fn pairing_rotate(
     Json(json!({
         "uri": info.uri,
         "web_url": info.web_url,
+        "web_url_tls": info.web_url_tls,
+        "tls_port": info.tls_port,
         "fingerprint": info.fingerprint,
         "token": info.token,
     }))
@@ -159,6 +176,7 @@ pub fn device_summary(state: &AppState, device: &Device) -> Value {
         "name": device.name,
         "scopes": device.scopes,
         "revoked": device.revoked,
+        "revoked_at": device.revoked_at,
         "created_at": device.created_at,
         "last_seen": device.last_seen,
         "online": state.is_online(&device.id),
@@ -315,6 +333,55 @@ async fn audit_rotate(
     }
 }
 
+fn download_response(content_type: &'static str, filename: &str, body: Vec<u8>) -> Response {
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+/// DER CA certificate, for iOS Safari / `openssl` trust stores.
+async fn ca_cert(State(state): State<Arc<AppState>>) -> Response {
+    let Some(ca) = state.tls_ca() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    download_response(
+        "application/x-x509-ca-cert",
+        "palm-pad-ca.crt",
+        ca.der.clone(),
+    )
+}
+
+/// PEM CA certificate, convenient for `curl --cacert`.
+async fn ca_cert_pem(State(state): State<Arc<AppState>>) -> Response {
+    let Some(ca) = state.tls_ca() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    download_response(
+        "application/x-pem-file",
+        "palm-pad-ca.pem",
+        ca.pem.as_bytes().to_vec(),
+    )
+}
+
+/// iOS configuration profile installing the CA as a trusted root.
+async fn ca_mobileconfig(State(state): State<Arc<AppState>>) -> Response {
+    let Some(ca) = state.tls_ca() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    download_response(
+        "application/x-apple-aspen-config",
+        "palm-pad-ca.mobileconfig",
+        ca.mobileconfig.as_bytes().to_vec(),
+    )
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
@@ -324,6 +391,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "fp": state.identity.short_fingerprint(),
         "pk": URL_SAFE_NO_PAD.encode(state.identity.public_key()),
         "port": state.port,
+        "tls_port": state.tls_port(),
         "input": state.input_name(),
         "input_detail": state.input_detail(),
     }))
@@ -411,8 +479,10 @@ mod tests {
         let new_token = value["token"].as_str().unwrap();
         assert_ne!(new_token, old.token);
         assert!(value["web_url"].as_str().unwrap().contains("#token="));
-        assert!(!state.verify_pairing_token(&old.token));
-        assert!(state.verify_pairing_token(new_token));
+        assert!(!state.check_pairing_token(&old.token));
+        assert!(state.check_pairing_token(new_token));
+        assert!(state.burn_pairing_token(new_token));
+        assert!(!state.check_pairing_token(new_token));
     }
 
     #[tokio::test]
@@ -511,7 +581,7 @@ mod tests {
         // A live session and the control lease: the two things a management UI
         // cannot derive from the stored device record.
         let (_rx, generation) = state.register_session(&online_id, &[9u8; 32]);
-        assert!(state.claim_control(&online_id));
+        assert!(state.claim_control(&online_id, generation));
 
         let response = router_from([127, 0, 0, 1], state.clone())
             .oneshot(
@@ -637,7 +707,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(state.verify_pairing_token(&old.token));
+        assert!(state.check_pairing_token(&old.token));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -782,6 +852,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(export.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn ca_certificate_and_mobileconfig_are_downloadable() {
+        let state = test_state();
+        // No TLS configured yet: the download endpoints are explicit 404s.
+        let missing = router_from([127, 0, 0, 1], state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/palm-pad-ca.crt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let dir = temp_dir("ca");
+        let material =
+            crate::tls::ensure_tls(&dir, &["localhost".to_owned(), "127.0.0.1".to_owned()])
+                .unwrap();
+        state.configure_tls_ca(material.ca.clone());
+        state.set_tls_port(12443);
+
+        let response = router_from([192, 168, 1, 10], state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/palm-pad-ca.crt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/x-x509-ca-cert"
+        );
+        let disposition = response
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(disposition.contains("attachment"));
+        assert!(disposition.contains("palm-pad-ca.crt"));
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), material.ca.der.as_slice());
+
+        let response = router_from([192, 168, 1, 10], state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/palm-pad-ca.mobileconfig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/x-apple-aspen-config"
+        );
+        let text = body_text(response).await;
+        assert!(text.contains("com.apple.security.root"));
+        assert!(text.contains("PalmPad Local CA"));
+        assert!(text.contains(&base64::engine::general_purpose::STANDARD.encode(&material.ca.der)));
+
+        let response = router_from([127, 0, 0, 1], state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/palm-pad-ca.pem")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/x-pem-file"
+        );
+        assert!(body_text(response).await.contains("BEGIN CERTIFICATE"));
+
+        // Pairing links now advertise both HTTP and HTTPS entry points.
+        let response = router_from([127, 0, 0, 1], state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/pairing/rotate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let token = value["token"].as_str().unwrap();
+        assert_eq!(value["tls_port"], 12443);
+        assert_eq!(
+            value["web_url_tls"].as_str().unwrap(),
+            format!("https://127.0.0.1:12443/#token={token}")
+        );
+        assert_eq!(
+            value["web_url"].as_str().unwrap(),
+            format!("http://127.0.0.1:12000/#token={token}")
+        );
+        assert!(value["uri"]
+            .as_str()
+            .unwrap()
+            .contains("&tls=1&tls_port=12443"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

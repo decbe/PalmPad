@@ -98,7 +98,12 @@ async fn start(dictionary: &str, commands: &str) -> TestServer {
     );
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     TestServer {
@@ -192,9 +197,12 @@ async fn pair_with_keys(
         ControlMessage::AuthOk(ok) => ok.device_id,
         other => panic!("expected auth ok, got {other:?}"),
     };
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx, device_id)
 }
@@ -246,9 +254,12 @@ async fn reconnect_with_scopes(
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
-        ControlMessage::Config(_) => {}
-        other => panic!("expected config, got {other:?}"),
+    // auto_send then the initial control state.
+    for _ in 0..2 {
+        match recv_lane(&mut ws, &mut rx).await {
+            ControlMessage::Config(_) => {}
+            other => panic!("expected config, got {other:?}"),
+        }
     }
     (ws, tx, rx)
 }
@@ -267,8 +278,7 @@ async fn commit(
             id: id.into(),
             text: text.into(),
             auto_send: true,
-            live_id: None,
-            force: false,
+            attachments: vec![],
         }),
     )
     .await;

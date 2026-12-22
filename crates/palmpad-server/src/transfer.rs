@@ -42,8 +42,13 @@ struct Receive {
 
 impl TransferManager {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        // The phone echoes `file_result.path` back as an attachment reference,
+        // so the root has to be absolute even when PALMPAD_DOWNLOAD_DIR is
+        // relative. `absolute` does not touch the filesystem or resolve links.
+        let root = std::path::absolute(&root).unwrap_or(root);
         Self {
-            root: root.into(),
+            root,
             active: Mutex::new(HashMap::new()),
         }
     }
@@ -415,6 +420,14 @@ mod tests {
             mime: Some("application/octet-stream".into()),
             hash: hash.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn root_is_absolute_even_when_configured_relative() {
+        // A relative PALMPAD_DOWNLOAD_DIR must still produce absolute
+        // `file_result.path` values: the phone inserts them into the target app.
+        let manager = TransferManager::new("palmpad-relative-test");
+        assert!(manager.root().is_absolute(), "{:?}", manager.root());
     }
 
     #[test]

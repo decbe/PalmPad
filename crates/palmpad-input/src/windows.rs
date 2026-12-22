@@ -28,20 +28,18 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
-    VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN,
-    VK_VOLUME_MUTE, VK_VOLUME_UP,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7,
+    VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2,
+    VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowTextW,
-    GetWindowThreadProcessId, GUITHREADINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId,
+    SetCursorPos, GUITHREADINFO,
 };
 
 use crate::{FocusFingerprint, ForegroundApp, InputBackend, InputError, TextMode};
@@ -154,12 +152,12 @@ impl InputBackend for WindowsBackend {
         self.press(key, modifiers)
     }
 
-    /// Move the cursor by `(dx, dy)` using an **absolute** position. Relative
-    /// `MOUSEEVENTF_MOVE` deltas go through the Windows pointer ballistics,
-    /// where "Enhance pointer precision" scales slow movements below 1 and
-    /// truncates the remainder — a touchpad's steady stream of 1-3 px deltas
-    /// then never moves the cursor at all, even though `SendInput` reports
-    /// success. Absolute placement bypasses the scaling entirely.
+    /// Move the cursor by `(dx, dy)` in screen coordinates. Reading and writing
+    /// through the same `GetCursorPos`/`SetCursorPos` API family keeps both in
+    /// one coordinate space: no DPI-awareness mismatch and no `0..65535`
+    /// quantization that made small touchpad deltas oscillate by a pixel.
+    /// Out-of-range coordinates are left to the system's own virtual-desktop
+    /// and `ClipCursor` handling, matching the PhoneMic/pyautogui route.
     fn mouse_move(&self, dx: i16, dy: i16) -> Result<(), InputError> {
         let mut point = POINT { x: 0, y: 0 };
         unsafe {
@@ -167,20 +165,15 @@ impl InputBackend for WindowsBackend {
                 return Err(InputError::Injection("GetCursorPos failed".into()));
             }
         }
-        let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
-        let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-        let x = (point.x + i32::from(dx)).clamp(left, left + width - 1);
-        let y = (point.y + i32::from(dy)).clamp(top, top + height - 1);
-        let mut input = empty_input(INPUT_MOUSE);
-        let mut mouse: MOUSEINPUT = unsafe { zeroed() };
-        mouse.dx = ((x - left) as u32 * 65535 / (width - 1) as u32) as i32;
-        mouse.dy = ((y - top) as u32 * 65535 / (height - 1) as u32) as i32;
-        mouse.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        input.Anonymous.mi = mouse;
-        if send(&[input]) == 0 {
-            return Err(injection_error());
+        point.x += i32::from(dx);
+        point.y += i32::from(dy);
+        unsafe {
+            if SetCursorPos(point.x, point.y) == 0 {
+                return Err(InputError::Injection(format!(
+                    "SetCursorPos failed: {}",
+                    GetLastError()
+                )));
+            }
         }
         Ok(())
     }

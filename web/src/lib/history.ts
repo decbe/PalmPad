@@ -35,10 +35,13 @@ export function isHistoryFont(value: unknown): value is HistoryFont {
   return value === "s" || value === "m" || value === "l";
 }
 
-/** App names the host reports are executable stems, not display strings. */
+/** App names the host reports are executable stems, not display strings.
+ *  An empty report means "the host could not identify the app": return an
+ *  empty string so the UI can switch to its compact, agent-less row instead of
+ *  inventing an "未知应用" label. */
 export function displayApp(app: string): string {
   const trimmed = app.trim().replace(/\.exe$/i, "");
-  if (!trimmed) return "未知应用";
+  if (!trimmed) return "";
   // Reverse-DNS identifiers (`org.gnome.Nautilus`) only carry noise up front.
   const parts = trimmed.split(".");
   const name = parts.length > 1 && /^[a-z]{2,4}$/.test(parts[0]) ? parts[parts.length - 1] : trimmed;
@@ -47,6 +50,11 @@ export function displayApp(app: string): string {
     .filter(Boolean)
     .map((word) => (/[A-Z]/.test(word) ? word : word.charAt(0).toUpperCase() + word.slice(1)))
     .join(" ");
+}
+
+/** Display label for one entry; empty when the host had no app attribution. */
+export function historyLabel(entry: HistoryItem): string {
+  return displayApp(entry.app);
 }
 
 function sameDay(a: Date, b: Date): boolean {

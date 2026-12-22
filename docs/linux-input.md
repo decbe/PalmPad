@@ -99,41 +99,6 @@ sudo usermod -aG input "$USER"
 这需要重新登录才生效，而且部分发行版默认没有 `input` 组的 udev 规则；
 `uaccess` 方式更直接。
 
-## 输入框识别与实时同步（AT-SPI）
-
-手机的“绑定电脑输入框 / 选择输入框”依赖 Linux 的 AT-SPI2 无障碍树。它只能
-看到启用了无障碍的应用：
-
-- GTK 3/4 应用（GNOME 文本编辑器、zenity 等）通常直接可用。
-- Chromium / Chrome / Electron 默认只暴露窗口框架，不暴露网页内输入框。需要
-  显式开启：启动时加 `--force-renderer-accessibility`，或在
-  `chrome://accessibility` 打开全局无障碍。开启后网页 `<input>`/`<textarea>`
-  才能被识别；未开启时绑定会返回“当前焦点不是可编辑输入框”，发送仍按一次插
-  入工作。
-- GNOME 会话如果关闭了无障碍总线，先执行（这是**用户显式操作**，PalmPad 不会
-  自动修改）：
-
-  ```bash
-  gsettings set org.gnome.desktop.interface toolkit-accessibility true
-  ```
-
-  旧应用可能还需要 `NO_AT_BRIDGE=0` 重启应用。如果 PalmPad 启动时连接 AT-SPI
-  失败，需要重启 PalmPad 才会重新连接无障碍总线。
-
-桌面壳默认编入 `palmpad-input/a11y`；CLI 默认不编入，需要时用
-`cargo run -p palmpad-cli --features a11y -- serve`。无桌面环境/无 AT-SPI 时
-`field_access()` 返回 `None`，绑定返回 `unsupported`，原有的发送流程不受影响。
-
-只读探针会在真机上打印当前焦点、可编辑节点、值和光标：
-
-```bash
-cargo run -p palmpad-input --features a11y --example atspi_probe
-```
-
-实时镜像只对“可读 + 无选区 + 光标在末尾 + 非密码框”的字段开放；其余字段
-绑定后是“仅发送时插入”。字段识别和读值需要设备拥有 `fields` scope（默认
-关闭，桌面壳设备页勾选后下一帧生效）；密码框永不读取或写入。
-
 ## 其他功能的前置条件
 
 - **剪贴板读写**：使用 `wl-copy`/`wl-paste`（Wayland）或 `xsel`/`xclip`
@@ -144,8 +109,11 @@ cargo run -p palmpad-input --features a11y --example atspi_probe
   会收到 `unsupported`。这是已知限制，不是本次输入修复的一部分。
 - **PC → 手机音频**：需要运行中的 PipeWire/PulseAudio 和可用的输出设备；
   没有声音服务器时会返回采集错误。
-- **手机麦克风 ASR**：当前只有 `echo`/`silent` 引擎，没有真实模型；要真正
-  识别需要 sherpa/whisper 模型或云端密钥（见 `docs/m3-status.md`）。
+- **手机语音输入（本地 ASR）**：走本机 Orca 已安装的 transcribe-cpp +
+  SenseVoice 模型（`scripts/asr-helper.mjs`），不依赖云服务/API key，也不需要
+  Orca 桌面在运行；需要 Node.js 与模型文件，可用 `PALMPAD_ASR_NODE`、
+  `PALMPAD_ASR_ENGINE_PATH`、`PALMPAD_ASR_MODEL`、`PALMPAD_ASR=off` 调整，
+  详见 `docs/protocol.md`。不依赖 uinput 或 cpal。
 - **文件传输**：只走网络，不依赖输入后端；共享目录默认
   `~/Downloads/PalmPad/share`，可在桌面壳「设置」里看到实际路径。
 

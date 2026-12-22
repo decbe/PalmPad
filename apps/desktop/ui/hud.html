@@ -119,10 +119,9 @@
       let hideTimer = null;
       let moving = false;
       let current = "";
-      let meta = "";
 
       function renderLabel() {
-        label.textContent = moving ? MOVE_LABEL : (meta || LABEL);
+        label.textContent = moving ? MOVE_LABEL : LABEL;
       }
 
       function render(startTimer) {
@@ -144,11 +143,6 @@
       window.__setHudText = (value) => {
         current = String(value ?? "");
         render(true);
-      };
-
-      window.__setHudMeta = (value) => {
-        meta = String(value ?? "");
-        renderLabel();
       };
 
       window.__setHudMoving = (on) => {

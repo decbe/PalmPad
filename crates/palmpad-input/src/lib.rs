@@ -9,10 +9,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub mod apps;
-pub mod field;
 
 pub use apps::{platform_app_control, AppControl, AppEntry, AppError};
-pub use field::{FieldAccess, FieldInfo, FieldList, FieldSnapshot, MAX_FIELD_TEXT};
 
 pub type InputResult<T> = std::result::Result<T, InputError>;
 
@@ -117,13 +115,6 @@ pub trait InputBackend: Send + Sync {
     fn clipboard_get_text(&self) -> Result<String, InputError>;
     fn clipboard_set_text(&self, text: &str) -> Result<(), InputError>;
     fn focus(&self) -> Result<FocusFingerprint, InputError>;
-
-    /// Platform accessibility access for a specific text field. `None` means
-    /// the platform cannot identify or read fields; live mirroring is then
-    /// unavailable and text is only inserted on commit.
-    fn field_access(&self) -> Option<&dyn FieldAccess> {
-        None
-    }
 
     /// Whether [`TextMode::Type`] can inject this text on this backend.
     /// Callers use it to choose paste before sending any backspaces.

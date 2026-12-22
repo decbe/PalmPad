@@ -29,7 +29,7 @@ if [ -z "$target" ] || [ "$target" = "root" ]; then
 fi
 
 rule=/etc/udev/rules.d/99-palmpad-uinput.rules
-install -Dm644 "$root/apps/desktop/src-tauri/linux/99-palmpad-uinput.rules" "$rule"
+install -Dm644 "$root/crates/palmpad-desktop/linux/99-palmpad-uinput.rules" "$rule"
 
 modprobe uinput 2>/dev/null || true
 udevadm control --reload-rules

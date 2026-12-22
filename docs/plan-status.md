@@ -22,6 +22,7 @@ need a real phone.
 | Change | Status | Evidence |
 |---|---|---|
 | Remove ASR | done | `palmpad-asr` crate, `asr_*` messages, `web/src/lib/uplink.ts` and `docs/asr.md` are gone; `cargo test --workspace` |
+| Restore local ASR (v6 additive) | done | `scripts/asr-helper.mjs` (transcribe-cpp + SenseVoice), `palmpad-server/src/asr.rs`, `asr_*` control messages + `asr` scope, composer mic button (`web/src/lib/asr.ts`), `m6_asr.rs` + ignored real-audio test, vitest dictation/resampler tests; no cloud/API key |
 | Remove window preview | done | preview messages, `web/src/lib/preview.ts`, X11/JPEG capture and the `image`/`x11rb` dependencies removed from `palmpad-media` |
 | Remove clipboard control plane | done | three messages, watcher, scopes and desktop checkboxes removed; `InputBackend` clipboard primitives stay for paste insertion |
 | Remove panels, joystick, letter keyboard, tab bar | done | `panels.rs`, `macro_run`, `joystick.ts`, `MAIN_ROWS`, 8-tab `App.svelte` removed |
@@ -71,7 +72,7 @@ audio continuity, and Windows `ShellExecuteW` runtime behaviour.
 | macOS CGEvent | implemented, unverified at runtime | `macos.rs`; `cargo check/clippy --target aarch64-apple-darwin` clean; focus fingerprint needs Accessibility |
 | SQLite device registry | done | `store.rs` reopen/revoke tests |
 | PWA (pair, SAS, text, reconnect) | done | `web/src/lib/*`, `npm test`, `npm run build` |
-| PWA remote/files/clipboard tabs | superseded by the v2 consolidation: single home screen; files UI hidden, clipboard UI removed |
+| PWA remote/files/clipboard tabs | superseded by the v2 consolidation: single home screen; uploads live in the composer as attachments, the PC → phone file browser and clipboard UI remain removed |
 | PWA preview tab | removed in v2 |
 | Rust↔TS cross-language tests | done | `web/tests/cross-language.test.ts` |
 | Android native shell | partial | Tauri v2 debug APK built; emulator verified XX pairing, text commit, IK reconnect. Transport still in WebView; QR scan/foreground service/Rust host pending |
@@ -108,7 +109,7 @@ audio continuity, and Windows `ShellExecuteW` runtime behaviour.
 
 | Item | Status |
 |---|---|
-| Linux installers (deb + AppImage) | done: `cd apps/desktop && npm run bundle` builds the PWA, then Tauri's bundler emits `PalmPad_0.1.0_amd64.deb` (6.6 MB) and `PalmPad_0.1.0_amd64.AppImage` (96 MB) with the binary, desktop entry, icons and the PWA at `usr/lib/PalmPad/web`. `scripts/verify-bundle.sh` checks deb metadata/payload, the executable ELF, the AppImage runtime and extracted payload, and prints SHA-256 digests (`docs/packaging.md`) |
+| Linux installers (deb + AppImage) | done for the pure-Rust GPUI shell (`crates/palmpad-desktop`): `scripts/build-bundle.sh` builds the PWA, release binary, `target/debian/palm-pad_0.1.0-1_amd64.deb` (15 MB, via cargo-deb) and `target/appimage/PalmPad_0.1.0_amd64.AppImage` (23 MB, via appimagetool), both carrying the binary, desktop entry, icons and the PWA at `usr/lib/PalmPad/web`, without GTK/WebKitGTK/AppIndicator dependencies. `scripts/verify-bundle.sh` checks deb metadata/deps/payload, the ELF's `NEEDED` libraries, the udev rule + postinst, PWA markers, AppImage runtime/extracted payload, and prints SHA-256 digests (`docs/packaging.md`). The legacy Tauri flow remains in `apps/desktop` until field acceptance |
 | Signing / updater; Windows/macOS installers; Android/iOS release distribution | not started (the bundler config only lists Linux targets; signing needs certificates and an update feed) |
 | Migration importer | done: `palmpad migrate` converts the Python app's `dictionary.json` / `commands.json` / `settings.json`, with `--dry-run`, `--replace` and `--report`; 15 unit tests, 3 CLI end-to-end tests, 4 server-level tests (`docs/migration.md`) |
 | Diagnostics / log export | done: `palmpad diagnose` prints version, platform, file/size summary, config counts, loaded settings, the audit tail and paired devices; `--json`, `--export FILE`, `--audit-tail N`, `--data-dir DIR`. Content is redacted (recognised text, clipboard, file bytes, full device keys) so the report is safe to paste into a bug report. 9 unit tests + 7 CLI end-to-end tests (`docs/diagnostics.md`) |
@@ -146,15 +147,12 @@ cargo test --workspace --features palmpad-server/audio    # 251 tests
 
 cd web && npm run check && npm test && npm run build   # 18 tests (2 protocol/E2E + 16 input models)
 
-# desktop shell (separate workspace)
-cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
-cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml   # 8 tests (resource lookup, device ordering, embedded UI)
-
-# Linux installers: build both bundles, then check metadata/payload/digests
-cd apps/desktop && npm ci && npm run bundle && npm run verify
-#   -> bundle/deb/PalmPad_0.1.0_amd64.deb
-#   -> bundle/appimage/PalmPad_0.1.0_amd64.AppImage
+# desktop shell (workspace member: pure-Rust GPUI)
+RUSTFLAGS="-L $HOME/.local/lib-dev" cargo test -p palmpad-desktop   # 15 unit tests
+scripts/build-bundle.sh      # web build + release binary + deb + AppImage
+scripts/verify-bundle.sh
+#   -> target/debian/palm-pad_0.1.0-1_amd64.deb
+#   -> target/appimage/PalmPad_0.1.0_amd64.AppImage
 #   docs/packaging.md has prerequisites and the checked properties
 
 # cross-compile checks for the other input backends
@@ -186,11 +184,55 @@ configuration migration importer (`palmpad migrate`), diagnostics
 (`palmpad diagnose`, a redacted report with `--json` and `--export`), a
 security review (`docs/security-review.md`) that fixed per-device transfer
 ownership, the missing `files`/`commands` scope checks and symlink escapes in the
-share folder, and Linux installers (`npm run bundle` → deb + AppImage, checked by
-`scripts/verify-bundle.sh`; `docs/packaging.md`). Code signing, the updater,
+share folder, and Linux installers (`scripts/build-bundle.sh` → deb + AppImage for the
+pure-Rust GPUI shell, checked by `scripts/verify-bundle.sh`; `docs/packaging.md`).
+Code signing, the updater,
 Windows/macOS installers and Android/iOS release distribution are not started.
 The Windows/macOS input backends are written and type-check clean but have not
 run on hardware; the tray exists on Linux and is compile-level only on
 Windows/macOS; the iOS shell still needs the missing macOS toolchain. The
 plan's own estimate is 9–13 months for two people; this workspace is not there
 yet.
+
+## M5: WebRTC media plane (v6)
+
+- Added `crates/palmpad-webrtc` (str0m, ICE-lite, DTLS-SRTP, host-only
+  candidates, SDP validation) and `rtc_*` control messages in protocol v6.
+- `palmpad-media` now has a Linux xdg-desktop-portal ScreenCast + PipeWire +
+  OpenH264 backend (`video` feature) and synthetic video/audio backends for
+  tests. `palmpad-server` runs one RTC session per device carrying H.264 video
+  and Opus audio (audio-only sessions do not require screen sharing), gated by
+  `video`/`audio` scopes, the desktop share switch, and the control lease.
+- The GPUI overview page has a Screen Sharing card (plus the per-device `video`
+  scope pill/checkbox); the video pipeline defaults to the monitor's native
+  resolution up to 2560×1440 (2K) at 30 fps with a 10 Mbps initial bitrate, so
+  1080p screens stay 1080p and 2K screens stay 2K without upscaling. The PWA
+  has a `<video>` screen viewer with local
+  pinch zoom (1–4×), bounded pan, double-tap/reset, and a rectangular
+  magnifier picture-in-picture that samples the current video frame. The PiP
+  has a finger-following mode and a pointer-following mode driven by host
+  cursor metadata; the desktop Settings page selects its base size
+  (小/中/大, default 中), and the phone can drag the PiP corner grip to resize
+  it locally (double-click/Home resets). Linux screen capture requests
+  portal cursor metadata and composites the sprite itself, falling back to the
+  embedded cursor when metadata is unavailable. The PipeWire stream subscribes
+  `SPA_META_Cursor` during format negotiation (with a size range that matches
+  Mutter's 384×384 cursor meta) before the producer allocates its shared
+  buffers; subscribing later cannot add the meta because links reuse the
+  producer's existing buffers. AudioController prefers RTC Opus with automatic
+  fallback to the existing `/ws/media` audio lane.
+- Verified with `palmpad-webrtc` loopback tests, `palmpad-media` H.264 encoder
+  and cursor-compositing tests, `palmpad-server` m5_rtc tests (real DTLS-SRTP
+  video/audio RTP over loopback, Opus payload decode to audible samples,
+  scope/sharing gates, cursor config push, share-stop cancellation), web unit
+  tests for the RTC controller, audio bridge and viewer geometry/gesture/size
+  tests, and svelte-check.
+- End-to-end browser verification on this GNOME Wayland host: the real
+  xdg-desktop-portal ScreenCast picker (monitor selected via AT-SPI) fed
+  PipeWire/OpenH264 into a headless Google Chrome PWA; the `<video>` element
+  decoded H.264 and advanced in real time (that run used the then-default
+  1280×720; the current default now targets native 1080p/2K), and RTC Opus audio produced
+  non-silent WebAudio PCM (RMS ~0.17). With UDP dropped at the Chrome process,
+  ICE stayed `checking` until the 8 s timeout and the PWA automatically fell
+  back to legacy `/ws/media` audio (decoded AudioBufferSource frames, server
+  `audio_stream`/`audio_stop` audit counters) without losing the audio intent.

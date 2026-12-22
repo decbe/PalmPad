@@ -19,6 +19,8 @@
   let copied = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const selectedLabel = $derived(selected ? displayApp(selected.app) : "");
+
   function legacyCopy(text: string): void {
     const area = document.createElement("textarea");
     area.value = text;
@@ -58,7 +60,9 @@
       </button>
       <div>
         <h2>记录详情</h2>
-        <p class="history-sub">{displayApp(selected.app)} · {fullTime(selected.at)}</p>
+        <p class="history-sub">
+          {selectedLabel ? `${selectedLabel} · ` : ""}{fullTime(selected.at)}
+        </p>
       </div>
     {:else}
       <div>
@@ -88,7 +92,7 @@
     <div class="history-detail">
       <p class="history-detail-text">{selected.text}</p>
       <div class="history-meta">
-        <span>应用 <b>{displayApp(selected.app)}</b></span>
+        {#if selectedLabel}<span>应用 <b>{selectedLabel}</b></span>{/if}
         {#if selected.title}<span>窗口 <b>{selected.title}</b></span>{/if}
         <span>时间 <b>{fullTime(selected.at)}</b></span>
         {#if selected.device}<span>来自 <b>{selected.device}</b></span>{/if}
@@ -109,12 +113,28 @@
         </p>
       {:else}
         {#each entries as entry (entry.id)}
-          <button type="button" class="history-item" onclick={() => (selected = entry)}>
-            <span class="history-avatar">{displayApp(entry.app).slice(0, 1)}</span>
-            <span class="history-main">
-              <span class="history-app">{displayApp(entry.app)} · {relativeTime(entry.at)}</span>
-              <span class="history-text">{entry.text}</span>
-            </span>
+          {@const label = displayApp(entry.app)}
+          <button
+            type="button"
+            class="history-item"
+            class:plain={!label}
+            onclick={() => (selected = entry)}
+          >
+            {#if label}
+              <span class="history-avatar">{label.slice(0, 1)}</span>
+              <span class="history-main">
+                <span class="history-app">{label} · {relativeTime(entry.at)}</span>
+                <span class="history-text">{entry.text}</span>
+              </span>
+            {:else}
+              <span class="history-dot" aria-hidden="true"></span>
+              <span class="history-main">
+                <span class="history-text">
+                  {entry.text}{#if entry.status === "failed"}<span class="history-fail"> · 未送达</span>{/if}
+                </span>
+                <span class="history-app">{relativeTime(entry.at)}</span>
+              </span>
+            {/if}
           </button>
         {/each}
       {/if}

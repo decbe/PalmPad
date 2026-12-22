@@ -130,17 +130,12 @@
                     <div class="ttl-track"><div class="ttl-fill" id="ttl-fill"></div></div>
                     <span id="ttl-text" class="mono">120s</span>
                   </div>
-                </div>
-
-                <div class="url-box">
-                  <span class="url-label">主配对地址</span>
-                  <div class="url-row">
-                    <p class="url" id="pair-url"></p>
-                    <button type="button" id="copy-main-url" class="ghost compact">复制</button>
+                  <div id="pair-address-wrap" class="address-switch" hidden>
+                    <label for="pair-address">扫码地址</label>
+                    <select id="pair-address"></select>
                   </div>
                 </div>
 
-                <div id="pair-urls" class="pair-urls" hidden></div>
                 <p class="muted tip-line">令牌一次性有效 120 秒。手机发起配对后，桌面端会自动弹出 6 位验证码供你核对。</p>
               </div>
 

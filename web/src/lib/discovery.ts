@@ -16,6 +16,8 @@ export type DiscoverySource = "mdns" | "beacon" | "deep" | "probe" | "history" |
 export interface Address {
   host: string;
   port: number;
+  /** HTTPS/WSS target (saved TLS pairing). */
+  tls?: boolean;
 }
 
 export interface FoundServer {
@@ -114,12 +116,21 @@ export async function probeKnown(
   servers: KnownServer[],
   timeoutMs = 500,
 ): Promise<FoundServer[]> {
+  const pageProtocol =
+    typeof location !== "undefined" ? location.protocol : "";
+  const pageHttps = pageProtocol === "https:";
   const results = await Promise.all(
     servers.map(async (server): Promise<FoundServer | null> => {
-      const address = { host: server.host, port: server.port };
+      const serverTls = server.tls === true;
+      const address: Address = {
+        host: server.host,
+        port: server.port,
+        ...(serverTls ? { tls: true } : {}),
+      };
       const sameOrigin =
         typeof location !== "undefined" &&
-        location.host === formatAddress(server.host, server.port);
+        location.host === formatAddress(server.host, server.port) &&
+        pageHttps === serverTls;
       if (sameOrigin) {
         const health = await probeHealth(timeoutMs);
         if (!health) return null;
@@ -132,6 +143,9 @@ export async function probeKnown(
           local: true,
         };
       }
+      // An HTTPS page cannot probe an HTTP target: browsers block mixed
+      // content before the request leaves. Skip instead of logging an error.
+      if (pageHttps && !serverTls) return null;
       if (!(await reachable(address, timeoutMs))) return null;
       return {
         pk: server.pk,
@@ -176,8 +190,9 @@ async function probeHealth(
 async function reachable(address: Address, timeoutMs: number): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const scheme = address.tls === true ? "https" : "http";
   try {
-    await fetch(`http://${formatAddress(address.host, address.port)}/health`, {
+    await fetch(`${scheme}://${formatAddress(address.host, address.port)}/health`, {
       mode: "no-cors",
       cache: "no-store",
       signal: controller.signal,
@@ -194,7 +209,8 @@ async function reachable(address: Address, timeoutMs: number): Promise<boolean> 
 export function mergeFound(...lists: FoundServer[][]): FoundServer[] {
   const merged = new Map<string, FoundServer>();
   for (const server of lists.flat()) {
-    const key = `${server.pk}|${server.address.host}|${server.address.port}`;
+    const scheme = server.address.tls === true ? "https" : "http";
+    const key = `${server.pk}|${scheme}|${server.address.host}|${server.address.port}`;
     const current = merged.get(key);
     if (!current || score(server) < score(current)) merged.set(key, server);
   }

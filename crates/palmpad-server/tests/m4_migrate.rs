@@ -76,7 +76,12 @@ async fn start(settings: Settings) -> (String, Arc<AppState>) {
     state.configure_settings(settings);
     let server_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app(server_state)).await.unwrap();
+        axum::serve(
+            listener,
+            app(server_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     (format!("ws://{addr}/ws/control"), state)
 }
@@ -151,13 +156,18 @@ async fn pair_and_read_config(url: &str, state: &Arc<AppState>) -> serde_json::V
         ControlMessage::AuthOk(_) => {}
         other => panic!("expected auth ok, got {other:?}"),
     }
-    match recv_lane(&mut ws, &mut rx).await {
+    let auto_send = match recv_lane(&mut ws, &mut rx).await {
         ControlMessage::Config(config) => {
             assert_eq!(config.key, "auto_send");
             config.value
         }
         other => panic!("expected config, got {other:?}"),
+    };
+    match recv_lane(&mut ws, &mut rx).await {
+        ControlMessage::Config(config) => assert_eq!(config.key, "control"),
+        other => panic!("expected initial control config, got {other:?}"),
     }
+    auto_send
 }
 
 #[test]

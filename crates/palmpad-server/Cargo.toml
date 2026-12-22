@@ -11,6 +11,7 @@ palmpad-crypto = { path = "../palmpad-crypto" }
 palmpad-input = { path = "../palmpad-input" }
 palmpad-protocol = { path = "../palmpad-protocol" }
 palmpad-media = { path = "../palmpad-media" }
+palmpad-webrtc = { path = "../palmpad-webrtc" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -24,13 +25,24 @@ thiserror.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 regex.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }
-unicode-segmentation = "1"
+if-addrs.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+x509-parser = { version = "0.16", features = ["verify"] }
+time = { version = "0.3", features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # Opus encode/decode and PipeWire/PulseAudio capture for the audio lane.
 audio = ["palmpad-media/audio"]
+# Screen capture + software H.264 for the WebRTC video track.
+video = ["palmpad-media/video"]
 
 [dev-dependencies]
 tower.workspace = true
+str0m.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true

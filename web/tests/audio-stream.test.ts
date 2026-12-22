@@ -125,3 +125,125 @@ describe("AudioStream ownership and teardown", () => {
     expect(context.close).not.toHaveBeenCalled();
   });
 });
+
+describe("AudioStream stall watchdog", () => {
+  it("reports an error and closes after ~4s without frames while visible", async () => {
+    vi.stubGlobal("AudioDecoder", FakeAudioDecoder);
+    vi.useFakeTimers();
+    let now = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const context = new FakeContext("running");
+      const socket = new FakeSocket();
+      const states: string[] = [];
+      const errors: string[] = [];
+      const stream = new AudioStream({
+        ...options(context, socket, false, (state) => states.push(state)),
+        isVisible: () => true,
+        onError: (message) => errors.push(message),
+      });
+      await stream.start();
+      const internals = stream as unknown as {
+        firstFrameAt: number;
+        lastFrameAtValue: number;
+        startedPlaying: boolean;
+      };
+      internals.firstFrameAt = now;
+      internals.lastFrameAtValue = now;
+      internals.startedPlaying = true;
+
+      now += 1_000;
+      vi.advanceTimersByTime(1_000);
+      expect(errors).toEqual([]);
+
+      now += 4_000;
+      vi.advanceTimersByTime(1_000);
+      expect(errors).toHaveLength(1);
+      expect(states.at(-1)).toBe("closed");
+      expect(socket.readyState).toBe(3);
+    } finally {
+      nowSpy.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("excludes hidden time from the stall budget", async () => {
+    vi.stubGlobal("AudioDecoder", FakeAudioDecoder);
+    vi.useFakeTimers();
+    let now = 1_000;
+    let visible = true;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const context = new FakeContext("running");
+      const socket = new FakeSocket();
+      const errors: string[] = [];
+      const stream = new AudioStream({
+        ...options(context, socket, false),
+        isVisible: () => visible,
+        onError: (message) => errors.push(message),
+      });
+      await stream.start();
+      const internals = stream as unknown as {
+        firstFrameAt: number;
+        lastFrameAtValue: number;
+        startedPlaying: boolean;
+      };
+      internals.firstFrameAt = now;
+      internals.lastFrameAtValue = now;
+      internals.startedPlaying = true;
+
+      now += 1_000;
+      visible = false;
+      vi.advanceTimersByTime(1_000);
+      now += 8_000;
+      vi.advanceTimersByTime(1_000);
+      visible = true;
+      now += 1_000;
+      vi.advanceTimersByTime(1_000);
+      expect(errors).toEqual([]);
+
+      now += 4_000;
+      vi.advanceTimersByTime(1_000);
+      expect(errors).toHaveLength(1);
+    } finally {
+      nowSpy.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not fire after an explicit stop", async () => {
+    vi.stubGlobal("AudioDecoder", FakeAudioDecoder);
+    vi.useFakeTimers();
+    let now = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const context = new FakeContext("running");
+      const socket = new FakeSocket();
+      const errors: string[] = [];
+      const stream = new AudioStream({
+        ...options(context, socket, false),
+        isVisible: () => true,
+        onError: (message) => errors.push(message),
+      });
+      await stream.start();
+      const internals = stream as unknown as {
+        firstFrameAt: number;
+        lastFrameAtValue: number;
+        startedPlaying: boolean;
+      };
+      internals.firstFrameAt = now;
+      internals.lastFrameAtValue = now;
+      internals.startedPlaying = true;
+      stream.stop();
+      now += 10_000;
+      vi.advanceTimersByTime(5_000);
+      expect(errors).toEqual([]);
+    } finally {
+      nowSpy.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+});

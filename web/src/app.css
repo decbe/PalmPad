@@ -29,8 +29,8 @@
   --accent-soft: rgba(234, 88, 12, 0.12);
   --accent-ink: #ffffff;
 
-  --ok: var(--accent);
-  --ok-soft: var(--accent-soft);
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.12);
 
   --amber: #b45309;
   --amber-soft: rgba(180, 83, 9, 0.1);
@@ -79,8 +79,8 @@
     --accent-soft: rgba(255, 159, 10, 0.16);
     --accent-ink: #ffffff;
 
-    --ok: var(--accent);
-    --ok-soft: var(--accent-soft);
+    --ok: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.16);
 
     --amber: #ffd60a;
     --amber-soft: rgba(255, 214, 10, 0.14);
@@ -119,8 +119,8 @@
   --accent-soft: rgba(255, 159, 10, 0.16);
   --accent-ink: #ffffff;
 
-  --ok: var(--accent);
-  --ok-soft: var(--accent-soft);
+  --ok: #30d158;
+  --ok-soft: rgba(48, 209, 88, 0.16);
 
   --amber: #ffd60a;
   --amber-soft: rgba(255, 214, 10, 0.14);
@@ -184,6 +184,12 @@ button {
   display: flex;
   flex-direction: column;
   background: var(--surface);
+  /* Video backdrop sizing: responsive gutters, top gap, radius and the
+     fade back into the pad surface. The pad band is measured from the
+     frame bottom; these tokens also drive the CSS fallback. */
+  --video-gutter: clamp(12px, 3vw, 24px);
+  --video-top-gap: clamp(54px, 7vh, 64px);
+  --video-fade: clamp(16px, 3vh, 32px);
   /* `clip` (not `hidden`) so a translated drawer below the fold can never be
      scrolled into view; WebView 83 falls back to `hidden`. */
   overflow: hidden;
@@ -229,15 +235,32 @@ button {
 }
 .top-pill:active { transform: scale(0.97); opacity: 0.85; }
 .top-pill .conn-chev { margin-left: 2px; }
+/* The session is retained but the transport is down; keep the name visible. */
+.top-pill.down .conn-name { color: var(--amber); }
+.top-pill.down .history-sub { flex: 0 1 auto; }
+.top-pill.down .dot { background: var(--amber); }
 
 .top-actions {
   height: 40px;
-  padding: 0 3px;
+  padding: 0 4px;
+  gap: 4px;
   border-radius: 999px;
 }
 .top-actions .icon-btn { width: 36px; height: 36px; }
 .top-actions .icon-btn svg { width: 18px; height: 18px; }
 .top-actions .icon-btn:hover { background: var(--fill); }
+
+/* The screen-open state adds a fifth action; keep the session name readable
+   on narrow phones instead of letting the glass groups collide. */
+@media (max-width: 380px) {
+  .topbar { gap: 6px; }
+  .top-actions {
+    padding: 0 3px;
+    gap: 3px;
+  }
+  .top-actions .icon-btn { width: 34px; height: 34px; }
+  .top-actions .icon-btn svg { width: 17px; height: 17px; }
+}
 
 /* 错误 / 警告条浮在顶栏下方，不再挤压触控板 */
 .notice-stack {
@@ -406,6 +429,13 @@ button {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .dot.idle { background: var(--muted); box-shadow: none; }
+.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.dot.warn { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
+.dot.danger { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+
+.top-pill.ok .conn-name { color: var(--ink); }
+.top-pill.warn .conn-name { color: var(--amber); }
+.top-pill.danger .conn-name { color: var(--danger); }
 
 .icon-btn {
   flex: 0 0 auto;
@@ -425,6 +455,7 @@ button {
   background: var(--accent-soft);
 }
 .icon-btn.busy { opacity: 0.55; }
+.icon-btn.error { color: var(--danger); }
 .icon-btn[hidden] { display: none; }
 
 /* ---------- 电脑应用栏 ---------- */
@@ -599,13 +630,52 @@ button {
   z-index: 1;
   background:
     radial-gradient(120% 80% at 28% 0%, var(--pad-glow), transparent 62%),
-    radial-gradient(circle, var(--pad-dot) 1px, transparent 1.25px) 0 0 / 18px 18px,
     var(--pad);
   overflow: hidden;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
+}
+
+/* The dot grid lives in its own layer so the screen viewer can mask it out
+   over the video while the touch surface still covers the whole screen. */
+.pad-grid {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(circle, var(--pad-dot) 1px, transparent 1.25px) 0 0 / 18px 18px;
+}
+
+/* While the screen viewer is open its frame sits above the pad background:
+   keep the band down to the measured frame bottom clear, then fade back to
+   the normal pad surface. The dot grid follows the same band. */
+.pad.video-open {
+  --video-band: var(--video-bottom, calc(env(safe-area-inset-top, 0px) + var(--video-top-gap) + 55vh));
+  background: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent var(--video-band),
+    var(--pad) calc(var(--video-band) + var(--video-fade))
+  );
+}
+.pad.video-open .pad-grid {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent var(--video-band),
+    #000 calc(var(--video-band) + var(--video-fade))
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent var(--video-band),
+    #000 calc(var(--video-band) + var(--video-fade))
+  );
+}
+.pad.video-open .hud-panel {
+  text-shadow: 0 1px 3px var(--surface);
 }
 
 /* 首次连接的 3 秒操作提示，之后不再出现 */
@@ -645,10 +715,11 @@ button {
 .composer-shell.kb-open { padding-bottom: 8px; }
 
 .composer-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px 8px;
+  padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 24px;
   background: var(--surface);
@@ -657,6 +728,144 @@ button {
 }
 .composer-card:focus-within {
   box-shadow: 0 0 0 2px var(--accent-soft), 0 8px 30px rgba(0, 0, 0, 0.14);
+}
+/* The keyboard is an overlay, not an extra row: hiding the card contents
+   keeps their layout height while the keyboard covers the same surface. */
+.composer-card.keyboard-open > .composer-uploads,
+.composer-card.keyboard-open > .asr-status,
+.composer-card.keyboard-open > .composer-input,
+.composer-card.keyboard-open > .composer-row {
+  visibility: hidden;
+}
+
+/* Floating controls above the card, directly on the canvas: history on the
+   left; drag and keyboard on the right. They stay reachable while the
+   keyboard overlay covers the card. */
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 2px;
+}
+.composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.composer-tool {
+  flex: 0 0 auto;
+  height: 40px;
+  min-width: 40px;
+  padding: 0 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.15s, color 0.15s, transform 0.12s, opacity 0.15s;
+}
+.composer-tool.icon {
+  width: 40px;
+  padding: 0;
+}
+.composer-tool:active { transform: scale(0.94); }
+.composer-tool.on {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.composer-tool.drag.on {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.composer-tool:disabled { opacity: 0.45; }
+.composer-tool svg { display: block; }
+
+.composer-uploads {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 114px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.upload-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 4px 0 9px;
+  border-radius: 11px;
+  background: var(--fill);
+  color: var(--ink-2);
+  font-size: 12px;
+  overflow: hidden;
+}
+.upload-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.upload-icon svg { display: block; }
+.upload-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.upload-state {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.upload-item.done .upload-state { color: var(--accent-text); }
+.upload-item.failed .upload-state { color: var(--danger); }
+.upload-cancel {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--muted);
+  transition: background-color 0.15s, color 0.15s, transform 0.12s;
+}
+.upload-cancel:active {
+  transform: scale(0.9);
+  background: var(--surface);
+  color: var(--ink);
+}
+.upload-progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+.upload-item.failed .upload-progress { background: var(--danger); }
+.file-input {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .composer-input {
@@ -729,105 +938,80 @@ button {
   display: grid;
   place-items: center;
   border-radius: 50%;
-  background: var(--fill);
+  border: 1px solid var(--line);
+  background: var(--surface);
   color: var(--ink-2);
   transition: background-color 0.15s, color 0.15s, transform 0.12s, opacity 0.15s;
 }
 .composer-circle:active { transform: scale(0.94); }
 .composer-circle.on {
+  border-color: transparent;
   background: var(--accent-soft);
   color: var(--accent-text);
 }
 .composer-circle:disabled { opacity: 0.45; }
 .composer-circle svg { display: block; }
-
-.send-pill {
-  height: 38px;
-  padding: 0 16px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border-radius: 999px;
+.composer-circle.send {
+  border-color: transparent;
   background: var(--accent);
   color: var(--accent-ink);
-  font-size: 13px;
-  font-weight: 600;
-  transition: transform 0.12s, opacity 0.15s, background-color 0.15s;
 }
-.send-pill:active { transform: scale(0.95); }
-.send-pill:disabled {
-  background: var(--surface-3);
+.composer-circle.send:disabled {
+  border-color: var(--line);
+  background: var(--surface);
   color: var(--muted);
+  opacity: 0.55;
+}
+.composer-circle.mic.recording {
+  border-color: transparent;
+  background: var(--danger-soft);
+  color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-line);
+}
+.composer-circle.mic.transcribing {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
-.composer-status {
+.asr-status {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 3px 6px 3px 10px;
-  border: 1px solid var(--glass-line);
-  border-radius: 999px;
-  background: var(--glass);
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: saturate(180%) blur(16px);
-  backdrop-filter: saturate(180%) blur(16px);
-}
-.composer-status.active { background: var(--accent-soft); }
-
-.composer-note {
-  margin: 0;
-  padding: 7px 10px;
-  border-radius: 12px;
-  background: var(--amber-soft);
-  color: var(--amber);
+  gap: 7px;
+  padding: 0 4px;
   font-size: 12px;
-  line-height: 1.4;
-}
-
-/* Touchpad quick keys: the drag latch sits alone at the card's top-left, the
-   backspace/enter pair mirrors it at the top-right. Only the two glass groups
-   take pointer events; the space between them stays live pad. */
-.pad-actions {
-  align-self: stretch;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.composer-shell > .pad-actions { pointer-events: none; }
-.pad-action-group {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 44px;
-  padding: 2px;
-  border: 1px solid var(--glass-line);
-  border-radius: 999px;
-  background: var(--glass);
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: saturate(180%) blur(16px);
-  backdrop-filter: saturate(180%) blur(16px);
-}
-.pad-action {
-  width: 40px;
-  height: 40px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
+  line-height: 1.2;
   color: var(--ink-2);
-  transition: transform 0.1s, color 0.15s, background-color 0.15s;
 }
-.pad-action:active {
-  transform: scale(0.92);
-  background: var(--fill);
+.asr-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: asr-pulse 1s ease-in-out infinite;
 }
-.pad-action.drag.on {
-  background: var(--accent);
-  color: var(--accent-ink);
+.asr-spinner,
+.asr-inline-spinner {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--accent-soft);
+  border-top-color: var(--accent);
+  animation: asr-spin 0.8s linear infinite;
 }
-.pad-action svg { display: block; }
+.asr-inline-spinner {
+  width: 16px;
+  height: 16px;
+}
+@keyframes asr-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.78); }
+}
+@keyframes asr-spin {
+  to { transform: rotate(360deg); }
+}
 
 .composer-panel {
   border: 1px solid var(--line);
@@ -837,42 +1021,41 @@ button {
   overflow: hidden;
 }
 
-.composer-panel.tools {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  padding: 8px;
-}
-.tool-tile {
-  min-height: 66px;
+/* The shortcut keyboard covers the whole composer card. It is out of flow,
+   so the shell height (and the history strip / scroll rail offsets) stays
+   exactly where it was before opening it. */
+.composer-panel.keyboard {
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  bottom: -1px;
+  z-index: 3;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  border-radius: 14px;
-  background: var(--fill);
-  color: var(--ink-2);
-  font-size: 11px;
-  transition: background-color 0.15s, color 0.15s, transform 0.1s;
-}
-.tool-tile:active { transform: scale(0.97); }
-.tool-tile.on {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-.tool-tile:disabled { opacity: 0.45; }
-.panel-link {
-  grid-column: 1 / -1;
-  height: 30px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.composer-panel.keyboard {
-  padding: 2px 8px 6px;
-  max-height: min(38dvh, 300px);
+  min-height: calc(100% + 2px);
+  padding: 4px 8px 6px;
+  border-radius: 24px;
+  max-height: none;
   overflow: hidden;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.18);
+  animation: keyboard-rise 0.16s var(--ease);
+}
+.composer-panel.keyboard .drawer {
+  flex: 1 1 auto;
+  height: 100%;
+}
+.composer-panel.keyboard .drawer-body {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+}
+/* Auto margins center the rows when they fit and collapse to zero when the
+   custom row makes the drawer scroll, so the first row never clips away. */
+.composer-panel.keyboard .drawer-body > .kb-row:first-child { margin-top: auto; }
+.composer-panel.keyboard .drawer-body > .kb-row:last-child { margin-bottom: auto; }
+.composer-panel.keyboard .kb-key { height: 40px; }
+@keyframes keyboard-rise {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .finger {
@@ -966,136 +1149,6 @@ button {
   box-shadow: inset 0 0 0 3px var(--accent-soft);
 }
 
-/* ---------- 实时文字目标栏 ---------- */
-
-.target-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 4px 6px 4px 10px;
-  border-radius: 12px;
-  background: var(--fill);
-}
-.target-bar.active {
-  background: var(--accent-soft);
-}
-
-.target-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--muted);
-  flex: 0 0 auto;
-}
-.target-dot.ok {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.target-dot.warn {
-  background: var(--amber);
-}
-
-.target-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  text-align: left;
-}
-.target-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.target-state {
-  font-size: 11px;
-  color: var(--muted);
-  flex: 0 0 auto;
-}
-
-.target-end,
-.target-fields {
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  background: var(--surface-3);
-}
-.target-end:active,
-.target-fields:active {
-  transform: scale(0.94);
-}
-
-.target-bind {
-  flex: 1;
-  height: 30px;
-  border-radius: 10px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent-text);
-  background: transparent;
-}
-.target-bind:disabled {
-  color: var(--muted);
-}
-.target-hint {
-  flex: 1;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.target-detail {
-  margin: -2px 4px 0;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--amber);
-}
-
-.target-alert {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--amber-soft);
-  border: 1px solid var(--amber-line);
-}
-.target-alert-text {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--amber);
-}
-.target-alert-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.alert-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-  background: var(--surface);
-}
-.alert-btn:active {
-  transform: scale(0.95);
-}
-.alert-btn.primary {
-  color: var(--accent-ink);
-  background: var(--accent);
-}
-
 /* ---------- 屏幕键盘（内嵌在输入卡片下方） ---------- */
 
 .drawer {
@@ -1179,6 +1232,282 @@ button {
   font-weight: 500;
 }
 .kb-key.combo b { font-size: 12px; font-weight: 600; }
+
+/* 自定义快捷键按钮栏：横向滚动，编辑入口吸在右侧 */
+.kb-row.custom {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.kb-row.custom::-webkit-scrollbar { display: none; }
+.kb-row.custom .kb-key {
+  flex: 0 0 auto;
+  max-width: 150px;
+  min-width: 76px;
+  padding: 0 10px;
+}
+.kb-row.custom .custom-key b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+.kb-row.custom .custom-key span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.kb-row.custom .custom-edit {
+  position: sticky;
+  right: 0;
+  margin-left: auto;
+  min-width: 64px;
+  background: var(--surface-3);
+  box-shadow: -8px 0 10px -6px var(--surface);
+}
+.kb-row.custom .custom-edit span { font-size: 12px; color: var(--muted); line-height: 1; }
+.kb-row.custom .custom-edit b { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.kb-row.custom.empty .custom-edit {
+  flex: 1 1 auto;
+  flex-direction: row;
+  gap: 4px;
+  max-width: none;
+  background: var(--fill);
+  box-shadow: none;
+}
+
+/* 自定义快捷键区：电脑只读列表 + 本机可编辑列表 */
+.kb-custom-area {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+.kb-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.kb-custom-head small {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.kb-row.custom .custom-edit:disabled { opacity: 0.5; }
+
+/* ---------- 自定义快捷键编辑页 ---------- */
+
+.shortcuts-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  animation: sheet-rise 0.2s var(--ease);
+}
+.shortcuts-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: calc(env(safe-area-inset-top, 0px) + 8px) 16px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.shortcuts-head-text { flex: 1 1 auto; min-width: 0; }
+.shortcuts-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.shortcuts-sub {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.shortcut-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 18px;
+}
+.shortcuts-empty {
+  margin: auto 12px;
+  padding: 32px 8px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.shortcut-row { display: flex; align-items: stretch; gap: 8px; }
+.shortcut-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--ink);
+  text-align: left;
+}
+.shortcut-open:active { background: var(--surface-3); }
+.shortcut-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+.shortcut-combo {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.shortcut-delete {
+  flex: 0 0 auto;
+  width: 44px;
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+.shortcut-delete:active { background: var(--surface-3); color: var(--danger); }
+.shortcut-add {
+  margin-top: 4px;
+  height: 46px;
+  border-radius: 14px;
+  border: 1px dashed var(--line-2);
+  background: none;
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.shortcut-add:active { background: var(--fill); }
+.shortcut-add:disabled { opacity: 0.45; }
+.shortcuts-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.shortcuts-foot .ghost-btn,
+.shortcuts-foot .primary {
+  min-width: 84px;
+  height: 42px;
+  padding: 0 18px;
+}
+.shortcuts-foot .danger { color: var(--danger); margin-right: auto; }
+.shortcut-form {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.shortcut-form-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px 16px 20px;
+}
+.shortcut-preview {
+  padding: 16px 12px;
+  border-radius: 16px;
+  background: var(--fill);
+  text-align: center;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+}
+.shortcut-preview.empty { color: var(--muted); font-size: 13px; font-weight: 500; }
+.shortcut-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.shortcut-field > span,
+.shortcut-field > legend {
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.shortcut-input,
+.shortcut-select {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--ink);
+  font-size: 14px;
+}
+.shortcut-input:focus,
+.shortcut-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.mod-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.mod-toggle {
+  height: 44px;
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  transition: transform 0.1s, background-color 0.12s, color 0.12s;
+}
+.mod-toggle:active { transform: scale(0.97); }
+.mod-toggle.on {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
 
 /* ---------- 配对 / 连接页 ---------- */
 
@@ -1690,12 +2019,16 @@ button {
 /* ---------- Android WebView 83: flex `gap` fallback ---------- */
 
 .no-flex-gap .top-pill > * + * { margin-left: 8px; }
+.no-flex-gap .top-actions > * + * { margin-left: 4px; }
 .no-flex-gap .notice-bar > * + * { margin-left: 10px; }
 .no-flex-gap .composer-shell > * + * { margin-top: 8px; }
 .no-flex-gap .composer-card > * + * { margin-top: 6px; }
+.no-flex-gap .composer-toolbar > * + * { margin-left: 8px; }
+.no-flex-gap .composer-tools > * + * { margin-left: 4px; }
+.no-flex-gap .composer-tool > * + * { margin-left: 5px; }
+.no-flex-gap .composer-uploads > * + * { margin-top: 4px; }
+.no-flex-gap .upload-item > * + * { margin-left: 7px; }
 .no-flex-gap .composer-actions > * + * { margin-left: 8px; }
-.no-flex-gap .pad-action-group > * + * { margin-left: 2px; }
-.no-flex-gap .tool-tile > * + * { margin-top: 4px; }
 .no-flex-gap .drawer-body > * + * { margin-top: 6px; }
 .no-flex-gap .sheet-head > * + * { margin-left: 10px; }
 .no-flex-gap .drawer-head > * + * { margin-left: 8px; }
@@ -1732,8 +2065,7 @@ button {
     min-height: 44px;
     max-height: 88px;
   }
-  .composer-panel.keyboard { max-height: min(34dvh, 240px); }
-  .kb-key { height: 36px; }
+  .composer-panel.keyboard .kb-key { height: 36px; }
 }
 
 /* ---------- 发送历史：触控板底部的会话列表 ---------- */
@@ -1743,7 +2075,9 @@ button {
   left: 0;
   right: 0;
   bottom: calc(var(--composer-h, 198px) + var(--kb-inset, 0px) + 10px);
-  z-index: 20;
+  /* Ambient layer above the pad grid, below the screen viewer so the
+     computer picture always covers it. */
+  z-index: 1;
   padding: 26px 16px 6px;
   /* Ambient only: the list never takes a touch, so the pad stays whole. */
   pointer-events: none;
@@ -1759,6 +2093,24 @@ button {
   align-items: center;
   gap: 9px;
   padding: 5px 0;
+}
+
+/* Hosts that cannot attribute an app (Wayland/XWayland edge cases) render a
+   compact row: neutral dot, message and time only — never "未知应用". */
+.history-row.plain {
+  padding: 3px 0;
+  gap: 7px;
+}
+.history-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  opacity: 0.55;
+}
+.history-fail {
+  color: var(--danger);
 }
 
 .history-avatar {
@@ -1863,6 +2215,12 @@ button {
   border-radius: 14px;
   text-align: left;
 }
+.history-item.plain { align-items: center; }
+.history-item.plain .history-text {
+  white-space: nowrap;
+  display: block;
+  -webkit-line-clamp: unset;
+}
 .history-item:active { background: var(--fill); }
 .history-item .history-text {
   white-space: normal;
@@ -1917,6 +2275,130 @@ button {
   display: flex;
   gap: 10px;
   margin-top: auto;
+}
+
+
+/* WebRTC screen viewer: a bare video layer inside the pad stack, above the
+   ambient history strip and below the HUD/finger feedback. The old glass
+   panel, header and close/mode controls are gone; the pad above it keeps
+   the whole screen touchable. */
+.video-backdrop {
+  position: absolute;
+  z-index: 2;
+  top: calc(env(safe-area-inset-top, 0px) + var(--video-top-gap));
+  left: 0;
+  right: 0;
+  padding-left: max(var(--video-gutter), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--video-gutter), env(safe-area-inset-right, 0px));
+  pointer-events: none;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.video-frame {
+  position: relative;
+  isolation: isolate;
+  contain: paint;
+  width: min(100%, 720px);
+  margin: 0 auto;
+  max-height: 55vh;
+  max-height: 55dvh;
+  overflow: hidden;
+  background: #000;
+}
+.video-stage {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  transform: translateZ(0);
+}
+.video-stage video,
+.video-stage canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  background: #000;
+  pointer-events: none;
+}
+.video-loupe-shell {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  left: 0;
+  display: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+  will-change: transform;
+}
+.video-loupe {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  background: #000;
+  box-shadow:
+    0 10px 24px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+/* 44px touch target in the lens's bottom-right corner; the visible mark is a
+   small L-shaped handle. Only this child opts back into pointer events, so the
+   rest of the overlay still passes touches through to the pad. */
+.video-loupe-grip {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  display: grid;
+  place-items: center;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: nwse-resize;
+  -webkit-tap-highlight-color: transparent;
+}
+.video-loupe-grip svg {
+  display: block;
+  color: rgba(255, 255, 255, 0.9);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+  pointer-events: none;
+}
+.video-loupe-grip.resizing svg,
+.video-loupe-grip:active svg {
+  color: #fff;
+}
+.video-status {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: min(80%, 420px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: center;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .video-loupe-shell { transition: none; }
 }
 
 @keyframes fade-in {

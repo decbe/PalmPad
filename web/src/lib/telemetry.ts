@@ -35,6 +35,13 @@ export function sanitizeHud(value: unknown): HudConfig {
   return { mode, opacity };
 }
 
+export interface VideoTelemetry {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+}
+
 export interface TelemetrySnapshot {
   connected: boolean;
   latencyMs: number | null;
@@ -55,6 +62,8 @@ export interface TelemetrySnapshot {
   /** PC address as typed by the user (host:port). */
   host: string;
   paired: boolean;
+  /** Last reported video stats while the viewer is playing; null otherwise. */
+  video?: VideoTelemetry | null;
 }
 
 export function formatMain(s: TelemetrySnapshot): string {
@@ -75,6 +84,11 @@ export function formatMain(s: TelemetrySnapshot): string {
   }
   parts.push(`上屏 ${s.autoSend ? "自动" : "手动"}`);
   if (s.inputBackend) parts.push(`输入 ${s.inputBackend}`);
+  if (s.video) {
+    parts.push(
+      `画面 ${s.video.width}×${s.video.height} ${Math.max(0, Math.round(s.video.fps))}fps ${Math.max(0, Math.round(s.video.bitrateKbps))}kbps`,
+    );
+  }
   parts.push(`指针 ${s.pointerEvents}`);
   parts.push(`按键 ${s.keyEvents}`);
   parts.push(`上屏 ${s.commits}`);
@@ -107,6 +121,11 @@ export function formatVars(s: TelemetrySnapshot): string {
   if (s.latencyMs !== null) {
     vars.push(`PALMPAD_LATENCY_MS=${Math.max(0, Math.round(s.latencyMs))}`);
   }
+  if (s.video) {
+    vars.push(
+      `PALMPAD_VIDEO=${s.video.width}x${s.video.height}@${Math.max(0, Math.round(s.video.fps))}fps/${Math.max(0, Math.round(s.video.bitrateKbps))}kbps`,
+    );
+  }
   if (s.inputDetail) vars.push(`PALMPAD_INPUT_DETAIL=${s.inputDetail}`);
   return vars.join(" ");
 }
@@ -131,6 +150,12 @@ export function formatFields(s: TelemetrySnapshot): HudField[] {
     fields.push({
       label: "延迟",
       value: `${Math.max(0, Math.round(s.latencyMs))} ms`,
+    });
+  }
+  if (s.video) {
+    fields.push({
+      label: "画面",
+      value: `${s.video.width}×${s.video.height} · ${Math.max(0, Math.round(s.video.fps))}fps · ${Math.max(0, Math.round(s.video.bitrateKbps))}kbps`,
     });
   }
   if (s.audioFrames > 0) {

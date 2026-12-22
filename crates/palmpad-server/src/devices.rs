@@ -2,15 +2,15 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Scopes the server understands. Anything else is rejected by the admin API.
-/// `fields` is intentionally not granted by default: enumerating and reading
-/// text fields is more sensitive than typing into the focused window.
 pub const ALLOWED_SCOPES: &[&str] = &[
-    "text", "fields", "pointer", "files", "audio", "apps", "commands",
+    "text", "pointer", "files", "audio", "mic", "asr", "video", "apps", "commands",
 ];
 
-/// Scopes a newly paired phone gets. The file scope is retained for the
-/// hidden file-transfer feature; the phone UI does not expose it yet.
-pub const DEFAULT_SCOPES: &[&str] = &["text", "pointer", "files", "audio", "apps", "commands"];
+/// Scopes a newly paired phone gets: everything is open by default (the
+/// desktop's device page can tighten per device at any time). The file scope
+/// is retained for the hidden file-transfer feature; the phone UI does not
+/// expose it yet.
+pub const DEFAULT_SCOPES: &[&str] = ALLOWED_SCOPES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -19,6 +19,9 @@ pub struct Device {
     pub public_key: Vec<u8>,
     pub scopes: Vec<String>,
     pub revoked: bool,
+    /// Unix seconds when the device was revoked. `None` for active records and
+    /// for legacy rows until the store's migration backfills them.
+    pub revoked_at: Option<u64>,
     pub created_at: u64,
     pub last_seen: u64,
 }
@@ -35,6 +38,7 @@ impl Device {
             public_key,
             scopes: DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
             revoked: false,
+            revoked_at: None,
             created_at: now,
             last_seen: now,
         }
@@ -59,6 +63,9 @@ pub trait DeviceStore: Send + Sync {
     fn touch(&self, id: &str);
     fn revoke(&self, id: &str) -> bool;
     fn all(&self) -> Vec<Device>;
+    /// Delete revoked records whose revoke time is older than `cutoff`
+    /// (Unix seconds); returns how many rows disappeared.
+    fn purge_revoked(&self, cutoff: u64) -> usize;
     /// Replace the device's scope list; returns the updated record.
     fn update_scopes(&self, id: &str, scopes: &[String]) -> Option<Device>;
 }
@@ -111,10 +118,22 @@ impl DeviceStore for MemoryDeviceStore {
     fn revoke(&self, id: &str) -> bool {
         if let Some(device) = self.devices.lock().unwrap().iter_mut().find(|d| d.id == id) {
             device.revoked = true;
+            if device.revoked_at.is_none() {
+                device.revoked_at = Some(unix_seconds());
+            }
             true
         } else {
             false
         }
+    }
+
+    fn purge_revoked(&self, cutoff: u64) -> usize {
+        let mut devices = self.devices.lock().unwrap();
+        let before = devices.len();
+        devices.retain(|device| {
+            !device.revoked || device.revoked_at.unwrap_or(device.last_seen) >= cutoff
+        });
+        before - devices.len()
     }
 
     fn update_scopes(&self, id: &str, scopes: &[String]) -> Option<Device> {
@@ -140,6 +159,27 @@ fn unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Unix-seconds threshold for the retention setting (`0` = keep forever).
+pub fn revoked_cutoff(days: u64) -> Option<u64> {
+    if days == 0 {
+        return None;
+    }
+    Some(unix_seconds().saturating_sub(days.saturating_mul(86_400)))
+}
+
+/// Purge revoked records older than the configured retention window and log
+/// the result. Shared by server startup and the desktop's periodic sweep.
+pub fn purge_revoked(store: &dyn DeviceStore, days: u64) -> usize {
+    let Some(cutoff) = revoked_cutoff(days) else {
+        return 0;
+    };
+    let removed = store.purge_revoked(cutoff);
+    if removed > 0 {
+        tracing::info!(removed, days, "purged expired revoked devices");
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -189,6 +229,59 @@ mod tests {
         assert!(store.find_by_id(&id).unwrap().has_scope("clipboard_read"));
         assert!(!store.find_by_id(&id).unwrap().has_scope("pointer"));
         assert!(store.update_scopes("missing", &[]).is_none());
+    }
+
+    #[test]
+    fn revoke_stamps_the_time_and_purge_respects_the_cutoff() {
+        let store = MemoryDeviceStore::new();
+        let old = Device::new("old", vec![1u8; 32]);
+        let fresh = Device::new("fresh", vec![2u8; 32]);
+        let old_id = old.id.clone();
+        let fresh_id = fresh.id.clone();
+        store.insert(old);
+        store.insert(fresh);
+        assert!(store.revoke(&old_id));
+        assert!(store.revoke(&fresh_id));
+        let revoked_at = store.find_by_id(&old_id).unwrap().revoked_at.unwrap();
+        assert!(revoked_at > 0);
+
+        // An older cutoff leaves both records alone.
+        assert_eq!(store.purge_revoked(1), 0);
+        // A cutoff after the revoke deletes both.
+        assert_eq!(store.purge_revoked(revoked_at + 1), 2);
+        assert!(store.find_by_id(&old_id).is_none());
+        assert!(store.find_by_id(&fresh_id).is_none());
+    }
+
+    #[test]
+    fn purging_never_deletes_an_active_device() {
+        let store = MemoryDeviceStore::new();
+        let active = Device::new("phone", vec![3u8; 32]);
+        let id = active.id.clone();
+        store.insert(active);
+        assert_eq!(store.purge_revoked(u64::MAX), 0);
+        assert!(store.find_by_id(&id).is_some());
+    }
+
+    #[test]
+    fn a_second_revoke_keeps_the_original_timestamp() {
+        let store = MemoryDeviceStore::new();
+        let device = Device::new("phone", vec![4u8; 32]);
+        let id = device.id.clone();
+        store.insert(device);
+        assert!(store.revoke(&id));
+        let first = store.find_by_id(&id).unwrap().revoked_at;
+        assert!(store.revoke(&id));
+        assert_eq!(store.find_by_id(&id).unwrap().revoked_at, first);
+    }
+
+    #[test]
+    fn new_devices_start_with_every_allowed_scope() {
+        assert_eq!(DEFAULT_SCOPES.len(), ALLOWED_SCOPES.len());
+        let device = Device::new("phone", vec![9u8; 32]);
+        for scope in ALLOWED_SCOPES {
+            assert!(device.has_scope(scope), "scope not default: {scope}");
+        }
     }
 
     #[test]

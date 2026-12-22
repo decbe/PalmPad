@@ -19,17 +19,27 @@ pub trait TextSink: Send + Sync {
     fn preview(&self, device: &Device, id: &str, text: &str);
     fn commit(&self, device: &Device, text: &str) -> TextOutcome;
 
-    /// A live session cleared the target field. Drop per-device Direct-mode
-    /// memory so the following commit does not backspace based on text that is
-    /// no longer in the field.
-    fn reset_live_memory(&self, _device: &Device) {}
+    /// Commit typed text plus the absolute paths of files the phone uploaded.
+    ///
+    /// The default stays on the text primitive: the paths are appended with
+    /// [`crate::attachments::compose`] and inserted as ordinary text, so a
+    /// backend that only knows how to type text needs no new capability. The
+    /// command layer overrides this so commands never swallow the media and the
+    /// dictionary only rewrites the typed text.
+    fn commit_with_attachments(
+        &self,
+        device: &Device,
+        text: &str,
+        attachments: &[String],
+    ) -> TextOutcome {
+        if attachments.is_empty() {
+            return self.commit(device, text);
+        }
+        self.commit(device, &crate::attachments::compose(text, attachments))
+    }
 
-    /// Desktop-only status line for the input HUD: the bound target or a pause
-    /// reason. Other sinks ignore it.
-    fn live_meta(&self, _device_id: &str, _meta: &str) {}
-
-    /// Configured insertion primitive for live mirroring. `None` keeps the
-    /// live path on clipboard paste, which works for every script.
+    /// Configured insertion primitive. `None` keeps commit on clipboard paste,
+    /// which works for every script.
     fn insert_mode(&self) -> Option<TextMode> {
         None
     }
@@ -100,6 +110,13 @@ impl BackendTextSink {
             .unwrap_or_default();
 
         let (backspaces, suffix) = direct_plan(&previous, text);
+        // Decide before sending backspaces: a backend that cannot type the
+        // suffix (uinput has no keymap for non-ASCII) must paste it instead.
+        let suffix_mode = if suffix.is_empty() || self.backend.can_type(&suffix) {
+            TextMode::Type
+        } else {
+            TextMode::Paste
+        };
         for _ in 0..backspaces {
             self.backend
                 .inject_key("backspace", 0)
@@ -107,7 +124,7 @@ impl BackendTextSink {
         }
         if !suffix.is_empty() {
             self.backend
-                .inject_text(&suffix, TextMode::Type)
+                .inject_text(&suffix, suffix_mode)
                 .map_err(|e| e.to_string())?;
         }
         self.last
@@ -129,19 +146,18 @@ impl TextSink for BackendTextSink {
         let result = if mode == TextMode::Direct {
             self.direct(device, text)
         } else {
+            let effective = if mode == TextMode::Type && !self.backend.can_type(text) {
+                TextMode::Paste
+            } else {
+                mode
+            };
             self.backend
-                .inject_text(text, mode)
+                .inject_text(text, effective)
                 .map_err(|e| e.to_string())
         };
         match result {
             Ok(()) => TextOutcome::Inserted,
             Err(e) => TextOutcome::Failed(e),
-        }
-    }
-
-    fn reset_live_memory(&self, device: &Device) {
-        if let Ok(mut last) = self.last.lock() {
-            last.remove(&device.id);
         }
     }
 
@@ -229,12 +245,45 @@ mod tests {
         assert_eq!(sink.commit(&device, "你好"), TextOutcome::Inserted);
         assert_eq!(sink.commits(), vec!["你好"]);
     }
+
+    #[test]
+    fn default_commit_appends_attachment_paths_as_text() {
+        let sink = RecordingTextSink::new();
+        let device = Device::new("phone", vec![6u8; 32]);
+        let paths = vec![
+            "/home/me/Downloads/PalmPad/a.png".to_owned(),
+            "/home/me/Downloads/PalmPad/b.pdf".to_owned(),
+        ];
+
+        assert_eq!(
+            sink.commit_with_attachments(&device, "看看这两个", &paths),
+            TextOutcome::Inserted
+        );
+        assert_eq!(
+            sink.commits(),
+            vec!["看看这两个\n/home/me/Downloads/PalmPad/a.png\n/home/me/Downloads/PalmPad/b.pdf"]
+        );
+
+        // Only paths is a valid commit: the composer allows media without text.
+        let sink = RecordingTextSink::new();
+        sink.commit_with_attachments(&device, "", &paths);
+        assert_eq!(
+            sink.commits(),
+            vec!["/home/me/Downloads/PalmPad/a.png\n/home/me/Downloads/PalmPad/b.pdf"]
+        );
+
+        // No attachments keeps the old path byte for byte.
+        let sink = RecordingTextSink::new();
+        sink.commit_with_attachments(&device, "hello\n", &[]);
+        assert_eq!(sink.commits(), vec!["hello\n"]);
+    }
 }
 
 #[cfg(test)]
 mod direct_tests {
     use super::*;
     use palmpad_input::{FocusFingerprint, InputError};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn direct_plan_keeps_the_common_prefix() {
@@ -248,9 +297,14 @@ mod direct_tests {
     #[derive(Default)]
     struct RecordingBackend {
         calls: Mutex<Vec<String>>,
+        /// When set, mirrors a uinput backend without a Unicode keymap.
+        ascii_only: AtomicBool,
     }
 
     impl InputBackend for RecordingBackend {
+        fn can_type(&self, text: &str) -> bool {
+            !self.ascii_only.load(Ordering::Relaxed) || text.is_ascii()
+        }
         fn inject_text(&self, text: &str, mode: TextMode) -> std::result::Result<(), InputError> {
             self.calls
                 .lock()
@@ -314,6 +368,45 @@ mod direct_tests {
         assert_eq!(
             backend.calls.lock().unwrap().clone(),
             vec!["text:Paste:hello".to_string()]
+        );
+    }
+
+    #[test]
+    fn type_mode_falls_back_to_paste_for_text_the_backend_cannot_type() {
+        let backend = Arc::new(RecordingBackend::default());
+        backend.ascii_only.store(true, Ordering::Relaxed);
+        let sink = BackendTextSink::with_mode(backend.clone(), TextMode::Type);
+        let device = Device::new("phone", vec![4u8; 32]);
+
+        assert_eq!(sink.commit(&device, "前端 UI"), TextOutcome::Inserted);
+        assert_eq!(sink.commit(&device, "hello"), TextOutcome::Inserted);
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec![
+                "text:Paste:前端 UI".to_string(),
+                "text:Type:hello".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_mode_falls_back_to_paste_for_an_untypeable_suffix() {
+        let backend = Arc::new(RecordingBackend::default());
+        backend.ascii_only.store(true, Ordering::Relaxed);
+        let sink = BackendTextSink::with_mode(backend.clone(), TextMode::Direct);
+        let device = Device::new("phone", vec![5u8; 32]);
+
+        assert_eq!(sink.commit(&device, "你好"), TextOutcome::Inserted);
+        assert_eq!(sink.commit(&device, "你好吗"), TextOutcome::Inserted);
+        assert_eq!(sink.commit(&device, "你好吗!"), TextOutcome::Inserted);
+
+        assert_eq!(
+            backend.calls.lock().unwrap().clone(),
+            vec![
+                "text:Paste:你好".to_string(),
+                "text:Paste:吗".to_string(),
+                "text:Type:!".to_string(),
+            ]
         );
     }
 
