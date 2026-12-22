@@ -47,7 +47,14 @@ pub fn x11_active_is_one_of(window_ids: &[u32]) -> Option<bool> {
         .ok()?
         .atom;
     let reply = conn
-        .get_property(false, root, active_atom, x11rb::protocol::xproto::AtomEnum::WINDOW, 0, 1)
+        .get_property(
+            false,
+            root,
+            active_atom,
+            x11rb::protocol::xproto::AtomEnum::WINDOW,
+            0,
+            1,
+        )
         .ok()?
         .reply()
         .ok()?;

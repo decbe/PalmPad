@@ -16,9 +16,9 @@ use gpui::{
 };
 use gpui_kit::component::StyledExt as _;
 
-use crate::platform::hud_window::{HUD_CARD_BOTTOM_MARGIN, HUD_CARD_HEIGHT, HUD_CARD_WIDTH};
 #[cfg(target_os = "windows")]
 use crate::platform::hud_window::HUD_WIDTH;
+use crate::platform::hud_window::{HUD_CARD_BOTTOM_MARGIN, HUD_CARD_HEIGHT, HUD_CARD_WIDTH};
 
 const AUTO_HIDE_AFTER: Duration = Duration::from_secs(15);
 /// After the pointer leaves an empty HUD, keep it expanded for this long

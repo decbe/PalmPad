@@ -549,9 +549,7 @@ pub fn run() -> anyhow::Result<()> {
                     if window_ctl::current_backend() != Backend::Wayland {
                         let ids: Vec<u32> = [main_raw, hud_raw].into_iter().flatten().collect();
                         if !ids.is_empty() {
-                            if let Some(x11_main) =
-                                window_ctl::x11_active_is_one_of(&ids)
-                            {
+                            if let Some(x11_main) = window_ctl::x11_active_is_one_of(&ids) {
                                 main = x11_main;
                                 hud = false;
                             }

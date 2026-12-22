@@ -5,7 +5,10 @@ use gpui::prelude::*;
 use gpui::{div, px, IntoElement};
 use gpui_kit::component::StyledExt as _;
 
-use crate::ui::theme::Palette;
+use crate::ui::theme::{
+    Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, TEXT_BADGE, TEXT_BODY,
+    TEXT_HEADLINE, TEXT_HINT, TEXT_PAGE, TEXT_TITLE,
+};
 
 /// A small Lucide icon followed by a short label, tinted with `color` — used
 /// for inline status feedback (copied / synced) that used to be a `✓` glyph.
@@ -29,10 +32,10 @@ pub fn icon_text(
         .child(label.into())
 }
 
-/// A rounded surface with the card look (radius 18, 20px padding).
+/// A rounded surface with the card look (radius XL, 20px padding).
 pub fn card(p: &Palette) -> gpui::Div {
     div()
-        .rounded(px(18.))
+        .rounded(px(RADIUS_XL))
         .bg(p.surface)
         .border_1()
         .border_color(p.line)
@@ -42,7 +45,7 @@ pub fn card(p: &Palette) -> gpui::Div {
 /// A section title inside a card.
 pub fn card_title(text: &str, p: &Palette) -> impl IntoElement {
     div()
-        .text_size(px(15.))
+        .text_size(px(TEXT_TITLE))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(p.ink)
         .child(text.to_string())
@@ -51,7 +54,7 @@ pub fn card_title(text: &str, p: &Palette) -> impl IntoElement {
 /// The small muted line under a section title.
 pub fn card_hint(text: &str, p: &Palette) -> impl IntoElement {
     div()
-        .text_size(px(12.))
+        .text_size(px(TEXT_HINT))
         .text_color(p.muted)
         .child(text.to_string())
 }
@@ -61,10 +64,10 @@ pub fn pill(text: impl Into<String>, bg: gpui::Hsla, fg: gpui::Hsla) -> impl Int
     div()
         .px(px(10.))
         .py(px(4.))
-        .rounded(gpui::px(999.))
+        .rounded(gpui::px(RADIUS_FULL))
         .bg(bg)
         .text_color(fg)
-        .text_size(px(11.))
+        .text_size(px(TEXT_BADGE))
         .child(text.into())
 }
 
@@ -85,7 +88,7 @@ pub fn segmented<T: 'static>(
         .flex_wrap()
         .gap(px(2.))
         .p(px(3.))
-        .rounded(px(11.))
+        .rounded(px(RADIUS_MD))
         .bg(p.fill)
         .border_1()
         .border_color(p.line);
@@ -96,8 +99,8 @@ pub fn segmented<T: 'static>(
                 .cursor_pointer()
                 .px(px(14.))
                 .py(px(6.))
-                .rounded(px(8.))
-                .text_size(px(13.))
+                .rounded(px(RADIUS_SM))
+                .text_size(px(TEXT_BODY))
                 .when(*active, |option| {
                     option
                         .bg(p.accent_soft)
@@ -124,16 +127,16 @@ pub fn segmented<T: 'static>(
 /// step down in type size so a two-line wrap never breaks the 2×2 grid.
 pub fn stat_tile(value: impl Into<String>, caption: impl Into<String>, p: &Palette) -> gpui::Div {
     let value = value.into();
-    let value_size = match value.chars().count() {
-        0..=5 => 26.,
-        6..=10 => 22.,
-        _ => 18.,
+    let value_size = if value.chars().count() > 8 {
+        TEXT_HEADLINE
+    } else {
+        TEXT_PAGE
     };
     div()
         .v_flex()
         .min_w_0()
         .gap_1()
-        .rounded(px(14.))
+        .rounded(px(RADIUS_LG))
         .bg(p.surface)
         .border_1()
         .border_color(p.line)
@@ -149,7 +152,7 @@ pub fn stat_tile(value: impl Into<String>, caption: impl Into<String>, p: &Palet
         )
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(TEXT_HINT))
                 .line_height(px(17.))
                 .text_color(p.muted)
                 .child(caption.into()),

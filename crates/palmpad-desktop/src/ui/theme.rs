@@ -9,6 +9,26 @@
 use gpui::{hsla, px, rgb, App, Hsla};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 
+/// Type scale, Apple-minimal: seven steps, no one-off sizes. 11 is only for
+/// pills and count badges; 12 carries hints and subtitles; 13 is the body
+/// size set on the shell root; 40 exists solely for the SAS pairing code.
+pub const TEXT_BADGE: f32 = 11.;
+pub const TEXT_HINT: f32 = 12.;
+pub const TEXT_BODY: f32 = 13.;
+pub const TEXT_TITLE: f32 = 15.;
+pub const TEXT_HEADLINE: f32 = 17.;
+pub const TEXT_PAGE: f32 = 22.;
+pub const TEXT_SAS: f32 = 40.;
+
+/// Corner radii: chips and segmented options (SM), rows and buttons (MD =
+/// `theme.radius`), inset surfaces like stat tiles (LG), cards and modals
+/// (XL = `theme.radius_lg`), pills and progress bars (FULL).
+pub const RADIUS_SM: f32 = 8.;
+pub const RADIUS_MD: f32 = 10.;
+pub const RADIUS_LG: f32 = 14.;
+pub const RADIUS_XL: f32 = 18.;
+pub const RADIUS_FULL: f32 = 999.;
+
 /// The palette for one appearance mode.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -135,7 +155,7 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
     colors.sidebar_border = p.line;
     colors.sidebar_accent = p.accent_soft;
     colors.sidebar_accent_foreground = p.accent;
-    theme.radius = px(10.);
-    theme.radius_lg = px(18.);
+    theme.radius = px(RADIUS_MD);
+    theme.radius_lg = px(RADIUS_XL);
     theme.shadow = true;
 }
