@@ -483,14 +483,14 @@ pub fn run() -> anyhow::Result<()> {
 
         // Focus guard sampling: whether a PalmPad window owns the keyboard.
         // gpui exposes no activation callback on the main thread, so poll —
-        // a cheap bool read at 4 Hz is negligible next to the old shell's
-        // 3–4 s full-state polling.
+        // 500 ms is enough for the focus guard (it protects commits from
+        // going to the wrong window) and cuts the X11 round trips by 3.3x.
         let focus_for_poll = focus.clone();
         cx.spawn(async move |cx| {
             let mut topmost_tick = 0u32;
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(150))
+                    .timer(std::time::Duration::from_millis(500))
                     .await;
                 let (main_handle, hud_window, spawn_due) = cx.update(|cx| {
                     let desktop = cx.global_mut::<DesktopApp>();
@@ -578,7 +578,8 @@ pub fn run() -> anyhow::Result<()> {
                     cx.update(spawn_hud_window);
                 }
                 topmost_tick = topmost_tick.wrapping_add(1);
-                if topmost_tick.is_multiple_of(10) {
+                // Every 3 ticks of the 500 ms loop ≈ 1.5 s, as before.
+                if topmost_tick.is_multiple_of(3) {
                     let hud =
                         cx.update(|cx| cx.try_global::<DesktopApp>().and_then(|d| d.hud.clone()));
                     if let Some(hud) = hud {
@@ -809,17 +810,11 @@ fn open_main_window(
         // from this; GPUI otherwise falls back to the primary monitor and
         // drops a saved rectangle from a secondary one.
         display_id,
-        // Client decorations: the shell draws its own title bar (drag region
-        // + min/max/close via gpui-component TitleBar), so no system toolbar
-        // strip is shown. Without a compositor the X11 backend falls back to
-        // server decorations and the shell renders the classic top bar again.
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("PalmPad".into()),
-            appears_transparent: true,
+            appears_transparent: false,
             traffic_light_position: None,
         }),
-        app_owns_titlebar_drag: true,
-        window_decorations: Some(gpui::WindowDecorations::Client),
         window_min_size: Some(gpui::size(
             gpui::px(CONSOLE_MIN_WIDTH),
             gpui::px(CONSOLE_MIN_HEIGHT),

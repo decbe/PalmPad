@@ -36,28 +36,79 @@ pub fn x11_window_exists(window_id: u32) -> bool {
 /// flipping the guard on a transient error.
 #[cfg(target_os = "linux")]
 pub fn x11_active_is_one_of(window_ids: &[u32]) -> Option<bool> {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
-    let (conn, screen) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots.get(screen)?.root;
-    let active_atom = conn
-        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    let reply = conn
+    use x11rb::rust_connection::RustConnection;
+
+    // One connection for the process: the focus watchdog calls this several
+    // times a second, and reconnecting + interning the atom each time costs
+    // multiple synchronous round trips. Rebuild lazily if the display goes
+    // away (e.g. X server restart).
+    struct Cached {
+        conn: RustConnection,
+        screen: usize,
+        active_atom: u32,
+    }
+    static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().ok()?;
+
+    let rebuild = || -> Option<Cached> {
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let atom = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        Some(Cached {
+            conn,
+            screen,
+            active_atom: atom,
+        })
+    };
+    let need_rebuild = guard.is_none();
+    if need_rebuild {
+        *guard = rebuild();
+    }
+    let cached = guard.as_ref()?;
+    let root = cached.conn.setup().roots.get(cached.screen)?.root;
+    let reply = cached
+        .conn
         .get_property(
             false,
             root,
-            active_atom,
+            cached.active_atom,
             x11rb::protocol::xproto::AtomEnum::WINDOW,
             0,
             1,
         )
         .ok()?
-        .reply()
-        .ok()?;
+        .reply();
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(_) => {
+            // Stale connection (X server restart): drop and rebuild once.
+            *guard = rebuild();
+            let cached = guard.as_ref()?;
+            let root = cached.conn.setup().roots.get(cached.screen)?.root;
+            cached
+                .conn
+                .get_property(
+                    false,
+                    root,
+                    cached.active_atom,
+                    x11rb::protocol::xproto::AtomEnum::WINDOW,
+                    0,
+                    1,
+                )
+                .ok()?
+                .reply()
+                .ok()?
+        }
+    };
     let active = reply.value32()?.next()?;
     // A zero active window (no focus) never belongs to us.
     if active == 0 {

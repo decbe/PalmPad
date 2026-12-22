@@ -10,7 +10,6 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::StyledExt as _;
 
-use crate::ui::motion::fade_in;
 use crate::ui::theme::{
     Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, TEXT_BADGE, TEXT_BODY,
     TEXT_HEADLINE, TEXT_HINT, TEXT_PAGE, TEXT_TITLE,
@@ -264,28 +263,6 @@ pub fn setting_row(
     setting_row_inner(title, div().child(hint_text(hint, p)), control, p).into_any_element()
 }
 
-/// Like [`setting_row`], but the hint ends in an ⓘ toggle and `details`
-/// expand on demand — for rows whose explanation needs more than one line.
-pub fn setting_row_help<T: 'static>(
-    id: &'static str,
-    title: &'static str,
-    hint: &'static str,
-    details: &[&'static str],
-    open: bool,
-    control: AnyElement,
-    p: &Palette,
-    cx: &mut Context<T>,
-    on_toggle: fn(&mut T, &'static str, &mut Context<T>),
-) -> AnyElement {
-    setting_row_inner(
-        title,
-        help_disclosure(id, hint, details, open, p, cx, on_toggle),
-        control,
-        p,
-    )
-    .into_any_element()
-}
-
 fn setting_row_inner(
     title: &'static str,
     hint: gpui::Div,
@@ -433,10 +410,11 @@ pub fn label_button(
 }
 
 /// The shared modal frame: dimmed backdrop + centered surface card (440 px,
-/// radius XL, the usual elevated shadow) fading in with a subtle rise.
+/// radius XL, the usual elevated shadow).
 /// `content` holds title, body and action rows; clicks on the backdrop and
 /// the card itself are swallowed so the page behind is never hit.
 pub fn modal_overlay(id: &'static str, p: &Palette, content: gpui::Div) -> AnyElement {
+    let _ = id;
     div()
         .absolute()
         .inset_0()
@@ -445,8 +423,7 @@ pub fn modal_overlay(id: &'static str, p: &Palette, content: gpui::Div) -> AnyEl
         .items_center()
         .justify_center()
         .on_mouse_down(MouseButton::Left, |_, _, _| {})
-        .child(fade_in(
-            ElementId::Name(format!("{id}-card").into()),
+        .child(
             div()
                 .w_full()
                 .max_w(px(440.))
@@ -465,7 +442,7 @@ pub fn modal_overlay(id: &'static str, p: &Palette, content: gpui::Div) -> AnyEl
                 }])
                 .on_mouse_down(MouseButton::Left, |_, _, _| {})
                 .child(content),
-        ))
+        )
         .into_any_element()
 }
 

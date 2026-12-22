@@ -11,7 +11,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::{store_shortcuts, ShellView};
-use crate::ui::components::{card, card_title, help_disclosure, icon_text};
+use crate::ui::components::{card, card_hint, card_title, icon_text};
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
@@ -377,8 +377,7 @@ pub fn render(
                     ),
                 )
                 .when(shell.saved_recently(), |row| {
-                    row.child(crate::ui::motion::fade_in(
-                        "saved-sync-shortcuts",
+                    row.child(
                         div()
                             .px(px(10.))
                             .py(px(4.))
@@ -392,23 +391,14 @@ pub fn render(
                                 p.accent,
                                 12.,
                             )),
-                    ))
+                    )
                 }),
         );
 
-    let mut body = card(p)
-        .v_flex()
-        .gap_3()
-        .child(header)
-        .child(help_disclosure(
-            "shortcuts-hint",
-            "这里的按钮会出现在手机键盘抽屉",
-            &["手机端也能另行添加只作用于手机的本机快捷键"],
-            shell.help_is_open("shortcuts-hint"),
-            p,
-            cx,
-            ShellView::toggle_help,
-        ));
+    let mut body = card(p).v_flex().gap_3().child(header).child(card_hint(
+        "这里的按钮会出现在手机键盘抽屉；手机也能自建本机快捷键",
+        p,
+    ));
 
     if let Some(editor) = shell.shortcut_editor.as_ref() {
         body = body.child(editor_form(

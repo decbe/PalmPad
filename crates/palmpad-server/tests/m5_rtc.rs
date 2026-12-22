@@ -709,7 +709,12 @@ async fn rtc_offer_is_gated_by_scope_sharing_and_sdp_validation() {
         })
     };
 
-    // 1. No `video` scope (default scopes exclude video).
+    // 1. No `video` scope. Pairing now grants every scope by default, so the
+    //    gate is exercised by narrowing the scopes explicitly.
+    server.state.set_scopes(
+        &phone.device_id,
+        &["text".into(), "pointer".into(), "audio".into()],
+    );
     send_lane(&mut phone.ws, &mut phone.tx, &make_offer(offer_sdp.clone())).await;
     match recv_lane(&mut phone.ws, &mut phone.rx).await {
         ControlMessage::RtcError(error) => {

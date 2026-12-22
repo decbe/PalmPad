@@ -9,9 +9,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::assets::qr_canvas;
-use crate::ui::components::{
-    card, card_title, help_disclosure, icon_text, pill, segmented, stat_tile,
-};
+use crate::ui::components::{card, card_hint, card_title, icon_text, pill, segmented, stat_tile};
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::{
     Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_HINT, TEXT_TITLE,
@@ -65,7 +63,13 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
             .into_any_element(),
     };
 
-    let (ttl_ratio, ttl_text, expired) = match shell.ttl {
+    let ttl = shell.ttl_deadline.map_or(0, |deadline| {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs()
+            .min(120) as u32
+    });
+    let (ttl_ratio, ttl_text, expired) = match ttl {
         0 => (0., "已过期，请刷新二维码".to_string(), true),
         seconds => (f64::from(seconds) / 120., format!("{seconds}s"), false),
     };
@@ -80,7 +84,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
     let ca_url = shell.pairing_ca_url().map(str::to_owned);
     let ca_copied = shell.ca_copied();
     let hint = if tls_selected {
-        "扫码打开控制页，语音输入推荐 HTTPS"
+        "扫码打开控制页；语音输入推荐 HTTPS，首次需信任证书"
     } else {
         "手机浏览器扫码打开，2 分钟内有效"
     };
@@ -187,22 +191,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     row.child(pill("HTTPS 已启用", p.accent_soft, p.accent))
                 }),
         )
-        .child(help_disclosure(
-            "pair-hint",
-            hint,
-            if tls_available {
-                &[
-                    "首次使用 HTTPS 语音输入，需在手机安装并信任 PalmPad 证书（见下方引导）",
-                    "HTTP 仅用于兼容旧系统或排查连接问题",
-                ]
-            } else {
-                &["令牌 2 分钟有效，过期后点「刷新二维码」更换"]
-            },
-            shell.help_is_open("pair-hint"),
-            p,
-            cx,
-            ShellView::toggle_help,
-        ))
+        .child(card_hint(hint, p))
         .when(tls_available, |card| {
             card.child(segmented(
                 "pair-scheme",

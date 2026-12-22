@@ -16,7 +16,6 @@ use crate::ui::components::{
     card_hint, compact_nav_chip, icon_button, label_button, modal_overlay, modal_title, nav_row,
 };
 use crate::ui::layout::{Layout, MAX_CONTENT};
-use crate::ui::motion::fade_in;
 use crate::ui::theme::{mono_font_family, palette, Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE};
 
 /// How long the "已复制" feedback stays before reverting.
@@ -167,7 +166,7 @@ pub struct ShellView {
     pub pairing_endpoints: Vec<crate::runtime::AdvertisedEndpoint>,
     pub pairing_selected: usize,
     pub ttl: u32,
-    pub ttl_generation: u64,
+    pub ttl_deadline: Option<std::time::Instant>,
     /// Live counters for the overview tiles.
     pub pointer_frames: u64,
     pub pointer_errors: u64,
@@ -327,8 +326,8 @@ impl ShellView {
             pairing_tls_selected: false,
             pairing_endpoints: Vec::new(),
             pairing_selected: 0,
-            ttl: 0,
-            ttl_generation: 0,
+            ttl: 120,
+            ttl_deadline: None,
             pointer_frames: 0,
             pointer_errors: 0,
             copied_until: None,
@@ -581,30 +580,11 @@ impl ShellView {
         }
     }
 
-    /// 120 s countdown for the one-time token, restarted on every rotation.
-    fn start_ttl_countdown(&mut self, cx: &mut Context<Self>) {
+    /// Start the 120 s one-time-token window. The remaining seconds are
+    /// derived from the deadline by `refresh_live` (no dedicated 1 Hz timer).
+    fn start_ttl_countdown(&mut self, _cx: &mut Context<Self>) {
         self.ttl = 120;
-        self.ttl_generation += 1;
-        let generation = self.ttl_generation;
-        cx.spawn(async move |shell, cx| loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(1))
-                .await;
-            let stop = shell.update(cx, |shell, cx| {
-                if shell.ttl_generation != generation {
-                    return true;
-                }
-                if shell.ttl > 0 {
-                    shell.ttl -= 1;
-                    cx.notify();
-                }
-                shell.ttl == 0
-            });
-            if matches!(stop, Ok(true)) {
-                break;
-            }
-        })
-        .detach();
+        self.ttl_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(120));
     }
 
     pub fn switch_pairing_address(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -696,25 +676,55 @@ impl ShellView {
     }
 
     /// Low-frequency counters (pointer frames, presence) for the overview.
+    /// Only notifies when a displayed value actually changes, so the 1.5 s
+    /// tick does not repaint the whole shell on every cycle.
     pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
         // The approver auto-denies after 120 s; drop the dialog to match.
-        if self.pending_pairing.is_some() && self.pending_pairing_expired() {
+        // This is a state change in its own right, independent of the counters.
+        let pairing_expired = self.pending_pairing.is_some() && self.pending_pairing_expired();
+        if pairing_expired {
             self.pending_pairing = None;
             self.pending_pairing_at = None;
         }
+
+        // Pairing TTL is derived from a deadline (no dedicated 1 Hz timer);
+        // refresh the cached seconds so the overview can render them.
+        let ttl = self.ttl_deadline.map_or(0, |deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+                .min(120) as u32
+        });
+        let ttl_changed = ttl != self.ttl;
+        self.ttl = ttl;
+
         let desktop = cx.global_mut::<crate::app::DesktopApp>();
         let state = &desktop.shell.app_state;
-        self.pointer_frames = state.pointer_frames();
-        self.pointer_errors = state.pointer_errors();
-        self.input_warning = state.input_warning();
+        let pointer_frames = state.pointer_frames();
+        let pointer_errors = state.pointer_errors();
+        let input_warning = state.input_warning();
         let devices = state.devices.all();
         let online = devices
             .iter()
             .filter(|device| !device.revoked && state.is_online(&device.id))
             .count();
-        self.paired_count = devices.iter().filter(|d| !d.revoked).count();
+        let paired_count = devices.iter().filter(|d| !d.revoked).count();
+
+        let changed = pairing_expired
+            || ttl_changed
+            || self.pointer_frames != pointer_frames
+            || self.pointer_errors != pointer_errors
+            || self.input_warning != input_warning
+            || self.online_count != online
+            || self.paired_count != paired_count;
+        self.pointer_frames = pointer_frames;
+        self.pointer_errors = pointer_errors;
+        self.input_warning = input_warning;
         self.online_count = online;
-        cx.notify();
+        self.paired_count = paired_count;
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Cycle auto → light → dark, for the sidebar shortcut.
@@ -758,69 +768,80 @@ impl Render for ShellView {
         };
         let revoke_overlay = crate::ui::views::devices::revoke_overlay(self, cx, &p);
 
-        div()
-            .id("shell")
-            .size_full()
-            .bg(p.bg)
-            .text_color(p.ink)
-            .text_size(px(13.))
-            .flex()
-            .flex_col()
-            .relative()
-            .when(compact, |shell| {
-                shell.child(self.render_compact_nav(&p, cx))
+        let page_column = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .v_flex()
+            .child(self.render_topbar(&p, cx, &layout))
+            .when(self.input_warning.is_some(), |col| {
+                col.child(self.render_banner(
+                    self.input_warning.clone().unwrap_or_default(),
+                    Banner::Warn,
+                    &p,
+                ))
             })
-            .when(!compact, |shell| {
-                shell.flex_row().child(self.render_sidebar(&p, cx))
+            .when(self.error.is_some(), |col| {
+                col.child(self.render_banner(
+                    self.error.clone().unwrap_or_default(),
+                    Banner::Error,
+                    &p,
+                ))
             })
             .child(
                 div()
+                    .id("page-scroll")
                     .flex_1()
                     .min_w_0()
+                    // Flex items default to min-height:auto, which lets
+                    // tall page content grow the row instead of
+                    // scrolling inside it. With min_h_0 the scroll
+                    // container is bounded by the window height, so
+                    // every page scrolls on small screens.
                     .min_h_0()
-                    .v_flex()
-                    .child(self.render_topbar(&p, cx, &layout))
-                    .when(self.input_warning.is_some(), |col| {
-                        col.child(self.render_banner(
-                            self.input_warning.clone().unwrap_or_default(),
-                            Banner::Warn,
-                            &p,
-                        ))
-                    })
-                    .when(self.error.is_some(), |col| {
-                        col.child(self.render_banner(
-                            self.error.clone().unwrap_or_default(),
-                            Banner::Error,
-                            &p,
-                        ))
-                    })
+                    .overflow_y_scroll()
+                    .px(px(28.))
+                    .pt(px(18.))
+                    .pb(px(28.))
                     .child(
+                        // Keep the page column from growing past a
+                        // comfortable reading width on ultrawide
+                        // monitors; narrow windows still fill it.
                         div()
-                            .id("page-scroll")
-                            .flex_1()
-                            .min_w_0()
-                            // Flex items default to min-height:auto, which lets
-                            // tall page content grow the row instead of
-                            // scrolling inside it. With min_h_0 the scroll
-                            // container is bounded by the window height, so
-                            // every page scrolls on small screens.
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px(px(28.))
-                            .pt(px(18.))
-                            .pb(px(28.))
-                            .child(
-                                // Keep the page column from growing past a
-                                // comfortable reading width on ultrawide
-                                // monitors; narrow windows still fill it.
-                                div()
-                                    .w_full()
-                                    .max_w(px(MAX_CONTENT))
-                                    .mx_auto()
-                                    .child(content),
-                            ),
+                            .w_full()
+                            .max_w(px(MAX_CONTENT))
+                            .mx_auto()
+                            .child(content),
                     ),
-            )
+            );
+
+        let shell = if compact {
+            div()
+                .id("shell")
+                .size_full()
+                .bg(p.bg)
+                .text_color(p.ink)
+                .text_size(px(13.))
+                .flex()
+                .flex_col()
+                .relative()
+                .child(self.render_topbar(&p, cx, &layout))
+                .child(self.render_compact_nav(&p, cx))
+                .child(page_column)
+        } else {
+            div()
+                .id("shell")
+                .size_full()
+                .bg(p.bg)
+                .text_color(p.ink)
+                .text_size(px(13.))
+                .flex()
+                .flex_row()
+                .relative()
+                .child(self.render_sidebar(&p, cx))
+                .child(page_column)
+        };
+        shell
             .children(revoke_overlay)
             .children(self.sas_overlay(&p, cx))
     }
@@ -997,12 +1018,51 @@ impl ShellView {
         }
     }
 
+    /// Page header row. The window manager draws its own title bar; this is
+    /// just the in-app page title + context actions.
     fn render_topbar(
         &self,
         p: &Palette,
         cx: &mut Context<Self>,
         layout: &Layout,
     ) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .justify_between()
+            .flex_wrap()
+            .gap_3()
+            .px(px(28.))
+            .pt(px(16.))
+            .pb(px(14.))
+            .child(self.topbar_left(p, cx, layout))
+            .child(self.topbar_right(p, cx))
+            .into_any_element()
+    }
+
+    /// Page title + subtitle, the left half of the top bar.
+    fn topbar_left(&self, p: &Palette, cx: &Context<Self>, layout: &Layout) -> gpui::Div {
+        div()
+            .v_flex()
+            .flex_1()
+            .min_w(px(if layout.narrow { 140. } else { 180. }))
+            .child(
+                div()
+                    .text_size(px(crate::ui::theme::TEXT_PAGE))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.tab.title()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(self.tab_subtitle(cx)),
+            )
+    }
+
+    /// Status pill + context actions, the right half of the top bar.
+    fn topbar_right(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         use palmpad_server::state::ControlOwner;
         let owner = cx
             .global::<crate::app::DesktopApp>()
@@ -1073,37 +1133,7 @@ impl ShellView {
                 .trigger(icon_button("more-actions", IconName::Ellipsis, "更多操作").ghost())
                 .content(|_, _, cx| topbar_menu(cx)),
         );
-
-        div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .justify_between()
-            .flex_wrap()
-            .gap_3()
-            .px(px(28.))
-            .pt(px(16.))
-            .pb(px(14.))
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w(px(if layout.narrow { 140. } else { 180. }))
-                    .child(
-                        div()
-                            .text_size(px(crate::ui::theme::TEXT_PAGE))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(self.tab.title()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child(self.tab_subtitle(cx)),
-                    ),
-            )
-            .child(actions)
-            .into_any_element()
+        actions
     }
 
     /// Sidebar footer appearance picker: icon trigger + a three-way menu,
@@ -1184,15 +1214,13 @@ impl ShellView {
             Banner::Warn => (p.warn_soft, p.warn_line, p.warn),
             Banner::Error => (p.danger_soft, p.danger_line, p.danger),
         };
-        let (kind_id, icon) = match kind {
-            Banner::Warn => ("banner-warn", IconName::CircleAlert),
-            Banner::Error => ("banner-error", IconName::CircleAlert),
+        let icon = match kind {
+            Banner::Warn | Banner::Error => IconName::CircleAlert,
         };
         div()
             .mx(px(28.))
             .mt(px(4.))
-            .child(fade_in(
-                gpui::ElementId::Name(kind_id.into()),
+            .child(
                 div()
                     .flex()
                     .flex_row()
@@ -1215,7 +1243,7 @@ impl ShellView {
                             .text_color(fg),
                     )
                     .child(text),
-            ))
+            )
             .into_any_element()
     }
 }

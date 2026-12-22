@@ -10,7 +10,7 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::components::{
-    card, card_title, help_disclosure, modal_overlay, modal_title, pill, segmented, stat_tile,
+    card, card_hint, card_title, modal_overlay, modal_title, pill, segmented, stat_tile,
 };
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::{Palette, RADIUS_MD, TEXT_BODY, TEXT_HINT, TEXT_TITLE};
@@ -125,18 +125,7 @@ pub fn render(
                 .v_flex()
                 .gap_3()
                 .child(card_title("设备列表", p))
-                .child(help_disclosure(
-                    "device-list-hint",
-                    "点权限标签即时生效",
-                    &[
-                        "改动立即生效，手机无需重新连接",
-                        "撤销会立刻断开该手机的会话，并按保留期限删除记录",
-                    ],
-                    shell.help_is_open("device-list-hint"),
-                    p,
-                    cx,
-                    ShellView::toggle_help,
-                ))
+                .child(card_hint("点权限标签即时生效，撤销会立刻断开该手机", p))
                 .child(
                     Input::new(shell.device_search.as_ref().unwrap())
                         .w_full()
