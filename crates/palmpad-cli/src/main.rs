@@ -283,6 +283,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         state.configure_video(backend);
         if share_on_start {
+            state.update_video_grace();
             format!("{label} [sharing requested at startup]")
         } else {
             label
@@ -438,7 +439,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("(the pairing token is single-use and expires in 120s)");
     print_qr(pairing.preferred_web_url());
 
-    let router = app_with_assets(state, web_dir);
+    let router = app_with_assets(state.clone(), web_dir);
+    tokio::spawn({
+        let state = state.clone();
+        async move { palmpad_server::video_idle::run(state).await }
+    });
     if let Some(startup) = tls_startup {
         let config = startup.material.server_config.clone();
         let tls_router = router.clone();

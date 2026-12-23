@@ -494,7 +494,10 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
     let headline = if !available {
         "本机不可用".to_string()
     } else if !enabled {
-        "已关闭".to_string()
+        match detail.as_deref() {
+            Some(detail) => format!("已关闭 · {detail}"),
+            None => "已关闭".to_string(),
+        }
     } else if !capturing {
         detail
             .clone()
@@ -541,7 +544,7 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
             None => "有设备正在观看".to_string(),
         }
     } else if enabled && capturing {
-        "等待手机端「查看屏幕」连接".to_string()
+        "等待手机连接，约10秒无观看将自动停止".to_string()
     } else if enabled {
         detail.unwrap_or_else(|| "等待系统授权或开始采集屏幕…".to_string())
     } else {

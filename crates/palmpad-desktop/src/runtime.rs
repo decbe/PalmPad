@@ -371,6 +371,13 @@ impl ServerRuntime {
     pub fn handle(&self) -> tokio::runtime::Handle {
         self.runtime.handle().clone()
     }
+
+    /// Spawn the idle-stop supervisor on the runtime context, where
+    /// `tokio::time::interval` works. GPUI's UI thread has no timer driver.
+    pub fn spawn_video_idle_supervisor(&self, state: Arc<AppState>) {
+        self.runtime
+            .spawn(async move { palmpad_server::video_idle::run(state).await });
+    }
 }
 
 /// Assemble the whole headless side: stores, identity, text pipeline,
@@ -477,6 +484,7 @@ pub fn start_server(
     configure_mic(&app_state);
     configure_asr(&app_state);
     configure_video(&app_state, &runtime, &data_dir);
+    runtime.spawn_video_idle_supervisor(app_state.clone());
 
     // LAN HTTPS for the phone PWA (iPhone microphone needs a secure context).
     // A certificate or bind failure degrades to HTTP-only with a warning; it

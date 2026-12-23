@@ -153,20 +153,13 @@ pub async fn handle_offer(
             // approves, and the session ends with `capture_denied` if the
             // prompt is cancelled or fails.
             tracing::info!(device = %device.name, "phone requested screen sharing");
-            state.audit(
-                "rtc_share_requested",
-                Some(device),
-                serde_json::json!({ "scope": "video" }),
-            );
-            backend.set_enabled(true);
-            if !backend.status().enabled {
+            if !state.ensure_video_sharing(device) {
                 return rtc_error(
                     request_id,
                     "capture_denied",
                     "screen sharing could not be started on the host",
                 );
             }
-            state.broadcast_rtc_config();
         }
         backend
     } else {
@@ -375,6 +368,7 @@ pub fn handle_stop(state: &Arc<AppState>, device: &Device, stop: &RtcStop) -> Co
 
 /// Cancel any active RTC session when the desktop side changes sharing.
 pub fn on_sharing_changed(state: &Arc<AppState>, enabled: bool) {
+    state.update_video_grace();
     if !enabled {
         state.cancel_rtc_video("sharing_stopped");
         state.cancel_ws_media_video("sharing_stopped");

@@ -785,3 +785,55 @@ async fn closing_control_socket_cancels_ws_media_tickets() {
         "a closed control session must retire its issued media tickets"
     );
 }
+
+#[tokio::test]
+async fn idle_screen_capture_stops_when_the_last_viewer_leaves() {
+    use palmpad_server::video_idle;
+    use std::time::Instant;
+
+    let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig {
+        max_width: 320,
+        max_height: 240,
+        max_fps: 20,
+        bitrate_kbps: 500,
+    }));
+    let server = start_server(Some(backend.clone()), None).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into(), "video".into()])
+        .unwrap();
+
+    server.state.set_video_grace_period(Duration::from_millis(150));
+    let supervisor = tokio::spawn(video_idle::run(server.state.clone()));
+
+    // Phone passively enables capture via VideoStart (WS fallback).
+    send_lane(
+        &mut paired.ws,
+        &mut paired.tx,
+        &ControlMessage::VideoStart(VideoStart {
+            request_id: None,
+            options: None,
+        }),
+    )
+    .await;
+    let _ticket = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
+        ControlMessage::VideoTicket(t) => t,
+        other => panic!("expected video_ticket, got {other:?}"),
+    };
+    assert!(backend.status().enabled);
+    assert!(server.state.video_grace_deadline().is_some());
+
+    // With no /ws/media viewer attached, the supervisor stops capture after
+    // the grace period.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while backend.status().enabled && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!backend.status().enabled, "idle capture should be stopped");
+    assert!(server.state.video_grace_deadline().is_none());
+    assert!(!server.state.video_active());
+
+    supervisor.abort();
+}

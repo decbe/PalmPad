@@ -25,6 +25,7 @@ pub mod store;
 pub mod text;
 pub mod tls;
 pub mod transfer;
+pub mod video_idle;
 pub mod ws;
 
 use std::net::SocketAddr;

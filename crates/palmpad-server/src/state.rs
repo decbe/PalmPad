@@ -32,6 +32,11 @@ const MAX_REMEMBERED_RESULTS: usize = 4096;
 /// immediately after asking for it.
 pub const MEDIA_TICKET_TTL: Duration = Duration::from_secs(60);
 
+/// How long screen capture may stay enabled with no viewer before it is
+/// automatically stopped. A manual toggle on the desktop is a temporary
+/// pre-authorization, not a permanent capture lease.
+pub const VIDEO_IDLE_GRACE: Duration = Duration::from_secs(10);
+
 /// What a redeemed media ticket authorizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaTicketKind {
@@ -290,6 +295,10 @@ pub struct AppState {
     /// Active WebSocket fallback streams, keyed by (device, kind name).
     ws_media: Mutex<HashMap<(String, String), WsMedia>>,
     ws_media_cancel: Mutex<HashMap<(String, String), tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Deadline for auto-stopping idle screen capture. `Some` means grace is
+    /// armed; see `update_video_grace` for the invariant.
+    video_grace: Mutex<Option<Instant>>,
+    video_grace_period: Mutex<Duration>,
     /// PC settings (`settings.json`): insertion mode, phone defaults.
     settings: Mutex<Settings>,
     /// Apps the phone may activate. `None` means the shortcut row is empty.
@@ -372,6 +381,8 @@ impl AppState {
             rtc_ids: AtomicU64::new(1),
             ws_media: Mutex::new(HashMap::new()),
             ws_media_cancel: Mutex::new(HashMap::new()),
+            video_grace: Mutex::new(None),
+            video_grace_period: Mutex::new(VIDEO_IDLE_GRACE),
             settings: Mutex::new(Settings::default()),
             apps: Mutex::new(None),
             history: Mutex::new(None),
@@ -1384,6 +1395,7 @@ impl AppState {
         if let Some(sender) = old {
             let _ = sender.send("replaced".to_owned());
         }
+        self.update_video_grace();
         true
     }
 
@@ -1436,13 +1448,16 @@ impl AppState {
 
     /// Remove the session entry only when it still belongs to `rtc_id`.
     pub fn finish_rtc(&self, device_id: &str, rtc_id: u64) {
-        let mut rtc = self.rtc.lock().unwrap();
-        if rtc
-            .get(device_id)
-            .is_some_and(|entry| entry.rtc_id == rtc_id)
         {
-            rtc.remove(device_id);
+            let mut rtc = self.rtc.lock().unwrap();
+            if rtc
+                .get(device_id)
+                .is_some_and(|entry| entry.rtc_id == rtc_id)
+            {
+                rtc.remove(device_id);
+            }
         }
+        self.update_video_grace();
     }
 
     /// True while this RTC session is still the current one for the device
@@ -1490,6 +1505,7 @@ impl AppState {
             .lock()
             .unwrap()
             .insert(key, cancel.clone());
+        self.update_video_grace();
         (receiver, metrics)
     }
 
@@ -1515,6 +1531,8 @@ impl AppState {
             media.remove(&key);
             self.ws_media_cancel.lock().unwrap().remove(&key);
         }
+        drop(media);
+        self.update_video_grace();
     }
 
     /// Cancel WS streams by predicate. Returns the number signalled.
@@ -1599,6 +1617,60 @@ impl AppState {
         count
     }
 
+    /// True while any RTC video session or WS video fallback stream is live.
+    /// Shared by `rtc_config_json` and the idle-stop supervisor so they cannot
+    /// disagree about whether a viewer is present.
+    pub fn video_active(&self) -> bool {
+        let rtc = self.rtc.lock().unwrap();
+        let ws = self.ws_media.lock().unwrap();
+        Self::video_active_with(&rtc, &ws)
+    }
+
+    fn video_active_with(
+        rtc: &HashMap<String, ActiveRtc>,
+        ws: &HashMap<(String, String), WsMedia>,
+    ) -> bool {
+        rtc.values().any(|entry| entry.has_video)
+            || ws
+                .values()
+                .any(|entry| matches!(entry.kind, MediaTicketKind::Video { .. }))
+    }
+
+    /// Re-derive the idle-stop grace deadline from live state.
+    ///
+    /// Invariant: grace is armed iff `backend.status().enabled && !video_active()`.
+    /// An existing deadline is never extended by subsequent no-viewer updates,
+    /// so a brief stream cannot keep the capture alive indefinitely.
+    pub fn update_video_grace(&self) {
+        let enabled = self
+            .video_backend()
+            .is_some_and(|backend| backend.status().enabled);
+        let active = self.video_active();
+        let period = *self.video_grace_period.lock().unwrap();
+        let mut grace = self.video_grace.lock().unwrap();
+        if enabled && !active {
+            if grace.is_none() {
+                *grace = Some(Instant::now() + period);
+            }
+        } else {
+            *grace = None;
+        }
+    }
+
+    pub fn video_grace_deadline(&self) -> Option<Instant> {
+        *self.video_grace.lock().unwrap()
+    }
+
+    pub fn cancel_video_grace(&self) {
+        *self.video_grace.lock().unwrap() = None;
+    }
+
+    /// Override the idle grace period (tests only).
+    pub fn set_video_grace_period(&self, period: Duration) {
+        *self.video_grace_period.lock().unwrap() = period;
+        self.update_video_grace();
+    }
+
     /// Ensure the video backend is enabled for a phone-initiated stream.
     /// Returns `false` only when sharing was requested but could not start.
     /// Shared by the RTC offer and the WS video ticket paths so the passive
@@ -1615,10 +1687,12 @@ impl AppState {
             );
             backend.set_enabled(true);
             if !backend.status().enabled {
+                self.update_video_grace();
                 return false;
             }
             self.broadcast_rtc_config();
         }
+        self.update_video_grace();
         true
     }
 
@@ -1635,7 +1709,7 @@ impl AppState {
             .values()
             .filter(|entry| matches!(entry.kind, MediaTicketKind::Mic { .. }))
             .last();
-        let video_active = rtc.values().any(|entry| entry.has_video) || ws_video.is_some();
+        let video_active = Self::video_active_with(&rtc, &ws);
         let mic_active = rtc.values().any(|entry| entry.has_mic) || ws_mic.is_some();
         let audio_active = rtc.values().any(|entry| entry.has_audio);
         // `active` must reflect any live media session, including a WS-only
@@ -2318,5 +2392,71 @@ mod tests {
         // Results are scoped per device: one phone cannot replay another
         // phone's committed draft ids.
         assert_eq!(state.result_for("device-2", "id-1"), None);
+    }
+
+    #[test]
+    fn video_grace_is_armed_only_when_enabled_without_a_viewer() {
+        use palmpad_media::video::{SyntheticVideoBackend, VideoConfig};
+        let state = state();
+        let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig::default()));
+        state.configure_video(backend.clone());
+
+        assert!(state.video_grace_deadline().is_none());
+        backend.set_enabled(true);
+        state.update_video_grace();
+        let deadline = state.video_grace_deadline().expect("grace should be armed");
+
+        // Repeated no-viewer updates must not extend the deadline.
+        std::thread::sleep(Duration::from_millis(20));
+        state.update_video_grace();
+        assert_eq!(state.video_grace_deadline(), Some(deadline));
+
+        let (_, generation) = state.register_session("phone", &[7u8; 32]);
+        let (cancel, _rx) = tokio::sync::oneshot::channel();
+        assert!(state.begin_rtc(
+            "phone",
+            generation,
+            1,
+            true,
+            false,
+            false,
+            cancel,
+            Default::default(),
+        ));
+        assert!(state.video_grace_deadline().is_none());
+
+        state.finish_rtc("phone", 1);
+        assert!(state.video_grace_deadline().is_some());
+
+        state.update_video_grace();
+        backend.set_enabled(false);
+        crate::rtc::on_sharing_changed(&state, false);
+        assert!(state.video_grace_deadline().is_none());
+    }
+
+    #[test]
+    fn ws_video_stream_arms_and_clears_video_grace() {
+        use palmpad_media::video::{SyntheticVideoBackend, VideoConfig};
+        let state = state();
+        let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig::default()));
+        state.configure_video(backend.clone());
+        backend.set_enabled(true);
+        state.update_video_grace();
+        assert!(state.video_grace_deadline().is_some());
+
+        let (_, generation) = state.register_session("phone", &[7u8; 32]);
+        let kind = MediaTicketKind::Video {
+            max_fps: 20,
+            max_width: 320,
+            max_height: 240,
+            bitrate_kbps: 500,
+        };
+        state.begin_ws_media("phone", kind.clone(), generation, 1);
+        assert!(state.video_active());
+        assert!(state.video_grace_deadline().is_none());
+
+        state.finish_ws_media("phone", &kind, generation, 1);
+        assert!(!state.video_active());
+        assert!(state.video_grace_deadline().is_some());
     }
 }

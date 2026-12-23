@@ -170,6 +170,9 @@ pub struct ShellView {
     /// Live counters for the overview tiles.
     pub pointer_frames: u64,
     pub pointer_errors: u64,
+    /// Last observed screen-sharing state; changes must repaint the overview
+    /// even when no counter changed (manual toggle, portal start, idle stop).
+    pub video_snapshot: (bool, bool, bool, Option<String>),
     /// "已复制" feedback deadline for the pairing URL box.
     pub copied_until: Option<std::time::Instant>,
     /// "已复制" feedback deadline for the CA download URL.
@@ -330,6 +333,7 @@ impl ShellView {
             ttl_deadline: None,
             pointer_frames: 0,
             pointer_errors: 0,
+            video_snapshot: (false, false, false, None),
             copied_until: None,
             copied_ca_until: None,
             device_search: None,
@@ -710,18 +714,29 @@ impl ShellView {
             .count();
         let paired_count = devices.iter().filter(|d| !d.revoked).count();
 
+        let video_status = state.video_status();
+        let rtc_config = state.rtc_config_json();
+        let video_snapshot = (
+            video_status.enabled,
+            video_status.capturing,
+            rtc_config["active"].as_bool().unwrap_or(false),
+            video_status.detail.clone(),
+        );
+
         let changed = pairing_expired
             || ttl_changed
             || self.pointer_frames != pointer_frames
             || self.pointer_errors != pointer_errors
             || self.input_warning != input_warning
             || self.online_count != online
-            || self.paired_count != paired_count;
+            || self.paired_count != paired_count
+            || self.video_snapshot != video_snapshot;
         self.pointer_frames = pointer_frames;
         self.pointer_errors = pointer_errors;
         self.input_warning = input_warning;
         self.online_count = online;
         self.paired_count = paired_count;
+        self.video_snapshot = video_snapshot;
         if changed {
             cx.notify();
         }
