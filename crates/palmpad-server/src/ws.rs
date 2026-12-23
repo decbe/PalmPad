@@ -301,6 +301,34 @@ async fn finish_session(
         }),
     )
     .await?;
+    // When the desktop opts into syncing its accent palette, hand it to the
+    // phone at session start so a fresh connection picks it up immediately.
+    if settings
+        .extra
+        .get("sync_accent_to_phone")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+    {
+        let accent = settings
+            .extra
+            .get("desktop_accent")
+            .and_then(|value| value.as_str())
+            .unwrap_or("cupertino");
+        let mode = settings
+            .extra
+            .get("desktop_theme")
+            .and_then(|value| value.as_str())
+            .unwrap_or("auto");
+        send_lane(
+            socket,
+            &mut tx,
+            &ControlMessage::Config(Config {
+                key: "theme".into(),
+                value: serde_json::json!({ "accent": accent, "mode": mode }),
+            }),
+        )
+        .await?;
+    }
     // A Wayland session without uinput access silently loses native-window
     // input; tell the phone instead of letting it show "已上屏" for a paste
     // that never reached the focused app.

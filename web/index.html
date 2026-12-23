@@ -3,8 +3,26 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#F5F5F7" />
-    <meta name="theme-color" content="#0B0B0C" media="(prefers-color-scheme: dark)" />
+    <meta id="theme-color" name="theme-color" content="#F5F5F7" />
+    <script>
+      // Anti-flash appearance bootstrap: apply the stored theme + accent and
+      // browser chrome colour before the first paint.
+      (function () {
+        try {
+          var prefs = JSON.parse(localStorage.getItem("palmpad.prefs") || "{}") || {};
+          var accents = ["cupertino", "google", "graphite", "iris", "sage", "teal"];
+          var theme = prefs.theme === "light" || prefs.theme === "dark" ? prefs.theme : "auto";
+          var accent = accents.indexOf(prefs.accent) >= 0 ? prefs.accent : "cupertino";
+          var root = document.documentElement;
+          if (theme !== "auto") root.setAttribute("data-theme", theme);
+          root.setAttribute("data-accent", accent);
+          var dark = theme === "dark" || (theme === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var bg = dark ? (accent === "google" ? "#111318" : "#0B0B0C") : (accent === "google" ? "#F8F9FA" : "#F5F5F7");
+          var meta = document.getElementById("theme-color");
+          if (meta) meta.setAttribute("content", bg);
+        } catch (e) {}
+      })();
+    </script>
     <title>PalmPad</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />

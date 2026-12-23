@@ -49,12 +49,41 @@
     if (key === "alt") return alt;
     return shift;
   }
+
+  const stickyLabel = $derived(
+    [ctrl ? "Ctrl" : "", alt ? "Alt" : "", shift ? "Shift" : ""].filter(Boolean).join(" + "),
+  );
+
+  const repeaters = new Map<string, { delay: ReturnType<typeof setTimeout> | null; interval: ReturnType<typeof setInterval> | null }>();
+
+  function repeatable(key: string): boolean {
+    return key === "backspace" || key === "delete" || key === "up" || key === "down" || key === "left" || key === "right";
+  }
+
+  function startRepeat(key: string, event: PointerEvent): void {
+    if (!repeatable(key)) return;
+    event.preventDefault();
+    onPress(key);
+    const state = { delay: null as ReturnType<typeof setTimeout> | null, interval: null as ReturnType<typeof setInterval> | null };
+    state.delay = setTimeout(() => {
+      state.interval = setInterval(() => onPress(key), 60);
+    }, 400);
+    repeaters.set(key, state);
+  }
+
+  function stopRepeat(key: string): void {
+    const state = repeaters.get(key);
+    if (!state) return;
+    if (state.delay) clearTimeout(state.delay);
+    if (state.interval) clearInterval(state.interval);
+    repeaters.delete(key);
+  }
 </script>
 
 <section class="drawer" aria-label="屏幕键盘">
   <div class="drawer-head">
     <span class="drawer-grab" aria-hidden="true"></span>
-    <span class="drawer-title">键盘</span>
+    <span class="drawer-title">键盘{#if stickyLabel}<small class="kb-sticky-note">已粘滞 {stickyLabel}</small>{/if}</span>
     <button type="button" class="drawer-close" onclick={onClose} aria-label="收起键盘">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="m6 9 6 6 6-6" />
@@ -67,7 +96,8 @@
       {#each MOD_KEYS as mod (mod.key)}
         <button
           type="button"
-          class="kb-key"
+          class="kb-key mod"
+          class:active={pressed(mod.key)}
           aria-pressed={pressed(mod.key)}
           onclick={() => onToggleMod(mod.key)}
         >
@@ -79,7 +109,13 @@
           type="button"
           class="kb-key"
           aria-label={keyLabel(key)}
-          onclick={() => onPress(key)}
+          onpointerdown={(event) => {
+            if (repeatable(key)) startRepeat(key, event);
+            else onPress(key);
+          }}
+          onpointerup={() => stopRepeat(key)}
+          onpointercancel={() => stopRepeat(key)}
+          onpointerleave={() => stopRepeat(key)}
         >
           {keyLabel(key)}
         </button>
@@ -92,7 +128,13 @@
           type="button"
           class="kb-key"
           aria-label={keyLabel(key)}
-          onclick={() => onPress(key)}
+          onpointerdown={(event) => {
+            if (repeatable(key)) startRepeat(key, event);
+            else onPress(key);
+          }}
+          onpointerup={() => stopRepeat(key)}
+          onpointercancel={() => stopRepeat(key)}
+          onpointerleave={() => stopRepeat(key)}
         >
           {#if key === "backspace"}
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -130,11 +172,17 @@
           {#each computerShortcuts as binding (binding.id)}
             <button
               type="button"
-              class="kb-key custom-key"
+              class="kb-key custom-key computer-key"
               aria-label={binding.label ?? formatShortcut(binding)}
               title={formatShortcut(binding)}
               onclick={() => onShortcut(binding)}
             >
+              <span class="kb-pc-badge" aria-hidden="true" title="来自电脑，只读">
+                <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="12" rx="2" />
+                  <path d="M8 20h8M12 16v4" />
+                </svg>
+              </span>
               {#if binding.label}
                 <b>{binding.label}</b>
                 <span>{formatShortcut(binding)}</span>

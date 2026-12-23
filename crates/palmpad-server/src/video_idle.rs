@@ -36,7 +36,11 @@ pub async fn run(state: Arc<AppState>) {
             backend.set_enabled(false);
         }
         tracing::info!("screen capture idle-stopped after grace with no viewer");
-        state.audit("video_idle_stop", None, serde_json::json!({ "grace_secs": 10 }));
+        state.audit(
+            "video_idle_stop",
+            None,
+            serde_json::json!({ "grace_secs": 10 }),
+        );
         crate::rtc::on_sharing_changed(&state, false);
     }
 }
@@ -44,9 +48,9 @@ pub async fn run(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::VIDEO_IDLE_GRACE;
     use crate::devices::MemoryDeviceStore;
     use crate::pairing::AutoApprover;
+    use crate::state::VIDEO_IDLE_GRACE;
     use crate::text::RecordingTextSink;
     use palmpad_input::UnsupportedBackend;
     use palmpad_media::video::{EncodedVideoFrame, VideoBackend, VideoStatus};
@@ -97,7 +101,9 @@ mod tests {
 
     #[tokio::test]
     async fn stops_enabled_capture_after_grace_expires() {
-        let video = Arc::new(StubVideo { enabled: AtomicBool::new(false) });
+        let video = Arc::new(StubVideo {
+            enabled: AtomicBool::new(false),
+        });
         let state = state_with_video(video.clone());
         state.set_video_grace_period(Duration::from_millis(20));
         video.set_enabled(true);
@@ -119,7 +125,9 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_stop_while_a_viewer_is_active() {
-        let video = Arc::new(StubVideo { enabled: AtomicBool::new(false) });
+        let video = Arc::new(StubVideo {
+            enabled: AtomicBool::new(false),
+        });
         let state = state_with_video(video.clone());
         state.set_video_grace_period(Duration::from_millis(20));
         video.set_enabled(true);
@@ -146,7 +154,9 @@ mod tests {
 
     #[tokio::test]
     async fn re_arms_grace_when_the_last_viewer_leaves() {
-        let video = Arc::new(StubVideo { enabled: AtomicBool::new(false) });
+        let video = Arc::new(StubVideo {
+            enabled: AtomicBool::new(false),
+        });
         let state = state_with_video(video.clone());
         state.set_video_grace_period(Duration::from_millis(30));
         video.set_enabled(true);

@@ -1,25 +1,29 @@
-//! Device management: online/offline sorted cards, search filter, the scope
-//! permission pills with instant save, and the revoke confirmation modal.
+//! Device management: compact KPI strip, single-row toolbar, grouped scope
+//! toggles on each card, an overflow menu for low-frequency actions and the
+//! revoke confirmation modal.
 
 use gpui::prelude::*;
-use gpui::{div, px, Context, Window};
+use gpui::{div, px, Anchor, Context, Window};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::label::Label;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::ShellView;
 use crate::ui::components::{
-    card, card_hint, card_title, modal_overlay, modal_title, pill, segmented, stat_tile,
+    card, card_hint, card_title, empty_state, modal_overlay_dismiss, modal_title, pill, segmented,
 };
 use crate::ui::theme::mono_font_family;
-use crate::ui::theme::{Palette, RADIUS_MD, TEXT_BODY, TEXT_HINT, TEXT_TITLE};
+use crate::ui::theme::{
+    Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_BODY, TEXT_HINT, TEXT_TITLE,
+};
 
 /// The nine scopes a phone can hold, in display order (server contract).
 const SCOPES: [&str; 9] = [
     "text", "pointer", "files", "audio", "mic", "asr", "video", "apps", "commands",
 ];
 
+#[cfg(test)]
 const SCOPE_LABELS: [(&str, &str); 9] = [
     ("text", "文本"),
     ("pointer", "指针键盘"),
@@ -32,6 +36,48 @@ const SCOPE_LABELS: [(&str, &str); 9] = [
     ("commands", "命令"),
 ];
 
+/// Scope groups shown on each device card.
+const SCOPE_GROUPS: [(&str, &[(&str, &str)]); 3] = [
+    (
+        "输入",
+        &[
+            ("text", "文本"),
+            ("pointer", "指针键盘"),
+            ("commands", "命令"),
+        ],
+    ),
+    (
+        "媒体",
+        &[
+            ("audio", "音频"),
+            ("mic", "麦克风"),
+            ("asr", "语音识别"),
+            ("video", "屏幕视频"),
+        ],
+    ),
+    ("协同", &[("files", "文件"), ("apps", "应用")]),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DeviceFilter {
+    #[default]
+    All,
+    Online,
+    Offline,
+    Revoked,
+}
+
+impl DeviceFilter {
+    fn parse(key: &str) -> Self {
+        match key {
+            "online" => DeviceFilter::Online,
+            "offline" => DeviceFilter::Offline,
+            "revoked" => DeviceFilter::Revoked,
+            _ => DeviceFilter::All,
+        }
+    }
+}
+
 pub fn render(
     shell: &mut ShellView,
     window: &mut Window,
@@ -39,21 +85,69 @@ pub fn render(
     p: &Palette,
     _layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
-    // The search box entity is created lazily on first render (InputState
-    // needs a Window; ShellView::new does not have one).
     if shell.device_search.is_none() {
         shell.device_search =
-            Some(cx.new(|cx| InputState::new(window, cx).placeholder("按名称或 ID 过滤设备…")));
+            Some(cx.new(|cx| InputState::new(window, cx).placeholder("按名称或 ID 搜索设备…")));
     }
 
-    let devices = sorted_devices(shell, cx);
+    let all = all_devices(cx);
     let retention_days = {
         let desktop = cx.global::<crate::app::DesktopApp>();
         desktop.shell.settings().devices.revoked_retention_days
     };
+    let search = shell
+        .device_search
+        .as_ref()
+        .map(|input| input.read(cx).value().to_string())
+        .unwrap_or_default();
+    let search = search.to_lowercase();
+    let filter = shell.device_filter;
+    let matches = |device: &palmpad_server::Device| {
+        search.is_empty()
+            || device.name.to_lowercase().contains(&search)
+            || device.id.to_lowercase().contains(&search)
+    };
+
+    let active_total = all
+        .iter()
+        .filter(|(_, device)| !device.revoked && matches(device))
+        .collect::<Vec<_>>();
+    let visible: Vec<&DeviceEntry> = active_total
+        .iter()
+        .copied()
+        .filter(|(summary, _)| match filter {
+            DeviceFilter::All | DeviceFilter::Revoked => filter == DeviceFilter::All,
+            DeviceFilter::Online => summary_online(summary),
+            DeviceFilter::Offline => !summary_online(summary),
+        })
+        .collect();
+    let revoked_matched: Vec<&DeviceEntry> = all
+        .iter()
+        .filter(|(_, device)| device.revoked && matches(device))
+        .collect();
+    let show_revoked_section = filter == DeviceFilter::All || filter == DeviceFilter::Revoked;
+
+    let lease_info = {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        let state = &desktop.shell.app_state;
+        let owner = state.control_state();
+        (
+            matches!(owner, palmpad_server::state::ControlOwner::Device(_)),
+            state.control_owner_display(),
+        )
+    };
+
+    let online = all
+        .iter()
+        .filter(|(summary, device)| !device.revoked && summary_online(summary))
+        .count();
+    let paired = all.iter().filter(|(_, device)| !device.revoked).count();
+    let total = all.len();
 
     let mut list = div().v_flex().gap(px(12.));
-    for (summary, device) in &devices {
+    let mut rendered_active = 0usize;
+    for (summary, device) in &visible {
+        rendered_active += 1;
         list = list.child(device_card(
             summary_online(summary),
             device,
@@ -62,50 +156,124 @@ pub fn render(
             p,
         ));
     }
-    if devices.is_empty() {
-        list = list.child(
-            div()
-                .py(px(32.))
-                .v_flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .text_size(px(TEXT_BODY))
-                        .child("还没有配对的手机"),
-                )
-                .child(
+
+    if rendered_active == 0 && show_revoked_section && filter != DeviceFilter::Revoked {
+        if total == 0 {
+            list = list.child(empty_state(
+                gpui_kit::assets::IconName::MonitorSmartphone,
+                "还没有配对的手机",
+                "打开概览页扫描二维码，配对后会显示在这里。",
+                Some(
                     Button::new("empty-go-pairing")
                         .label("去扫码配对")
+                        .primary()
                         .on_click(cx.listener(|shell, _, _, cx| {
                             shell.set_tab(super::shell::Tab::Overview, cx);
-                        })),
+                        }))
+                        .into_any_element(),
                 ),
-        );
+                p,
+            ));
+        } else {
+            list = list.child(empty_state(
+                gpui_kit::assets::IconName::Search,
+                "没有匹配的设备",
+                "当前搜索或状态筛选没有结果，可以清空筛选后重试。",
+                Some(
+                    Button::new("clear-device-filter")
+                        .label("清空筛选")
+                        .on_click(cx.listener(|shell, _, window, cx| {
+                            shell.device_filter = DeviceFilter::All;
+                            shell.device_search = Some(cx.new(|cx| {
+                                InputState::new(window, cx).placeholder("按名称或 ID 搜索设备…")
+                            }));
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                p,
+            ));
+        }
+    } else if filter == DeviceFilter::Revoked && revoked_matched.is_empty() {
+        list = list.child(empty_state(
+            gpui_kit::assets::IconName::Search,
+            "没有已撤销的设备",
+            "被撤销的设备会在这里保留一段时间，便于确认记录。",
+            None,
+            p,
+        ));
     }
 
-    let online = devices
-        .iter()
-        .filter(|(summary, _)| summary_online(summary))
-        .count();
-    let lease = {
-        let desktop = cx.global::<crate::app::DesktopApp>();
-        desktop
-            .shell
-            .app_state
-            .control_owner()
-            .map(|id| {
-                desktop
-                    .shell
-                    .app_state
-                    .devices
-                    .find_by_id(&id)
-                    .map(|device| device.name)
-                    .unwrap_or(id)
-            })
-            .unwrap_or_else(|| "空闲".to_string())
+    // Revoked devices are collapsed at the bottom so they never drown the
+    // active list. The filter "已撤销" expands them directly.
+    if show_revoked_section && !revoked_matched.is_empty() {
+        let expanded = shell.device_revoked_expanded || filter == DeviceFilter::Revoked;
+        if filter != DeviceFilter::Revoked {
+            let count = revoked_matched.len();
+            list = list.child(
+                div()
+                    .id("revoked-devices-toggle")
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .pt(px(4.))
+                    .px(px(4.))
+                    .py(px(6.))
+                    .text_size(px(TEXT_HINT))
+                    .text_color(p.muted)
+                    .hover(|s| s.text_color(p.ink_2))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|shell, _, _, cx| {
+                            shell.device_revoked_expanded = !shell.device_revoked_expanded;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        gpui_kit::component::Icon::new(if expanded {
+                            gpui_kit::assets::IconName::ChevronDown
+                        } else {
+                            gpui_kit::assets::IconName::ChevronRight
+                        })
+                        .size(px(13.))
+                        .text_color(p.muted),
+                    )
+                    .child(format!("已撤销设备（{count}）")),
+            );
+        }
+        if expanded {
+            for (summary, device) in &revoked_matched {
+                list = list.child(device_card(
+                    summary_online(summary),
+                    device,
+                    retention_days,
+                    cx,
+                    p,
+                ));
+            }
+        }
+    }
+
+    let retention_label = match retention_days {
+        0 => "永久保留",
+        3 => "3 天后清理",
+        _ => "7 天后清理",
     };
+
+    let filter_seg = segmented(
+        "device-filter",
+        &[
+            ("all", "全部", filter == DeviceFilter::All),
+            ("online", "在线", filter == DeviceFilter::Online),
+            ("offline", "离线", filter == DeviceFilter::Offline),
+            ("revoked", "已撤销", filter == DeviceFilter::Revoked),
+        ],
+        p,
+        cx,
+        set_device_filter,
+    );
 
     div()
         .v_flex()
@@ -114,22 +282,35 @@ pub fn render(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(14.))
+                .items_stretch()
+                .gap(px(10.))
                 .flex_wrap()
-                .child(stat_tile(format!("{}", devices.len()), "已配对设备", p))
-                .child(stat_tile(format!("{online}"), "在线设备", p))
-                .child(stat_tile(lease, "控制权", p)),
+                .child(kpi_tile(format!("{paired}"), "已配对", p))
+                .child(kpi_tile(format!("{online}"), "在线", p))
+                .child(kpi_tile(
+                    lease_info.1,
+                    if lease_info.0 {
+                        "控制权 · 手机控制中"
+                    } else {
+                        "控制权"
+                    },
+                    p,
+                )),
         )
         .child(
             card(p)
                 .v_flex()
                 .gap_3()
-                .child(card_title("设备列表", p))
-                .child(card_hint("点权限标签即时生效，撤销会立刻断开该手机", p))
                 .child(
-                    Input::new(shell.device_search.as_ref().unwrap())
-                        .w_full()
-                        .max_w(px(320.)),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(card_title("设备列表", p))
+                        .child(card_hint("点权限标签即时生效，撤销会立刻断开该手机", p)),
                 )
                 .child(
                     div()
@@ -139,26 +320,53 @@ pub fn render(
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            div()
-                                .text_size(px(TEXT_HINT))
-                                .text_color(p.muted)
-                                .child("已撤销记录保留"),
+                            Input::new(shell.device_search.as_ref().unwrap())
+                                .flex_1()
+                                .min_w(px(160.))
+                                .max_w(px(280.)),
                         )
-                        .child(segmented(
-                            "revoked-retention",
-                            &[
-                                ("3", "3 天", retention_days == 3),
-                                ("7", "7 天", retention_days == 7),
-                                ("0", "永久", retention_days == 0),
-                            ],
-                            p,
-                            cx,
-                            set_revoked_retention,
-                        )),
+                        .child(filter_seg)
+                        .child(
+                            div().ml_auto().child(
+                                Popover::new("device-retention-menu")
+                                    .anchor(Anchor::BottomRight)
+                                    .trigger(
+                                        Button::new("device-retention-trigger")
+                                            .ghost()
+                                            .label(format!("清理策略 · {retention_label}")),
+                                    )
+                                    .content(move |_, _, cx| retention_menu(cx)),
+                            ),
+                        ),
                 )
                 .child(list),
         )
         .into_any_element()
+}
+
+fn kpi_tile(value: impl Into<String>, label: &str, p: &Palette) -> gpui::Div {
+    let value = value.into();
+    let size = if value.chars().count() > 6 { 15. } else { 20. };
+    card(p)
+        .flex_1()
+        .min_w(px(120.))
+        .v_flex()
+        .gap(px(2.))
+        .px(px(14.))
+        .py(px(12.))
+        .child(
+            div()
+                .text_size(px(size))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.ink)
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.muted)
+                .child(label.to_string()),
+        )
 }
 
 type DeviceEntry = (serde_json::Value, palmpad_server::Device);
@@ -167,16 +375,8 @@ fn summary_online(summary: &serde_json::Value) -> bool {
     summary["online"].as_bool().unwrap_or(false)
 }
 
-/// Online first, then most recently seen — the exact order the old shell
-/// shipped (see `sort_devices_for_ui` in the Tauri app).
-fn sorted_devices(shell: &mut ShellView, cx: &mut Context<ShellView>) -> Vec<DeviceEntry> {
-    let filter = shell
-        .device_search
-        .as_ref()
-        .map(|input| input.read(cx).value().to_string())
-        .unwrap_or_default();
-    let filter = filter.to_lowercase();
-
+/// All devices, online first then most recently seen.
+fn all_devices(cx: &mut Context<ShellView>) -> Vec<DeviceEntry> {
     let desktop = cx.global::<crate::app::DesktopApp>();
     let state = &desktop.shell.app_state;
     let mut devices: Vec<DeviceEntry> = state
@@ -184,11 +384,6 @@ fn sorted_devices(shell: &mut ShellView, cx: &mut Context<ShellView>) -> Vec<Dev
         .all()
         .into_iter()
         .map(|device| (palmpad_server::device_summary(state, &device), device))
-        .filter(|(_, device)| {
-            filter.is_empty()
-                || device.name.to_lowercase().contains(&filter)
-                || device.id.to_lowercase().contains(&filter)
-        })
         .collect();
     devices.sort_by(|(left, _), (right, _)| sort_devices_for_ui(left, right));
     devices
@@ -208,6 +403,50 @@ pub fn sort_devices_for_ui(
     })
 }
 
+fn set_device_filter(shell: &mut ShellView, key: &'static str, cx: &mut Context<ShellView>) {
+    shell.device_filter = DeviceFilter::parse(key);
+    shell.device_revoked_expanded = shell.device_filter == DeviceFilter::Revoked;
+    cx.notify();
+}
+
+fn retention_menu(cx: &mut gpui::Context<gpui_kit::component::popover::PopoverState>) -> gpui::Div {
+    let view = cx
+        .try_global::<crate::app::DesktopApp>()
+        .and_then(|d| d.shell_view.clone());
+    let current = cx
+        .try_global::<crate::app::DesktopApp>()
+        .map(|d| d.shell.settings().devices.revoked_retention_days)
+        .unwrap_or(7);
+    let p = Palette::current(cx);
+    let mut menu = div().v_flex().gap(px(2.)).p(px(6.)).w(px(190.));
+    for (key, label) in [
+        ("3", "已撤销记录保留 3 天"),
+        ("7", "已撤销记录保留 7 天"),
+        ("0", "永久保留已撤销记录"),
+    ] {
+        let days = key.parse::<u64>().unwrap_or(7);
+        let active = days == current;
+        menu = menu.child(
+            Button::new(gpui::ElementId::Name(format!("retention-{key}").into()))
+                .label(label)
+                .ghost()
+                .when(active, |btn| btn.primary())
+                .on_click({
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        if let Some(view) = &view {
+                            view.update(cx, |shell, cx| {
+                                set_revoked_retention(shell, key, cx);
+                            });
+                        }
+                    }
+                }),
+        );
+    }
+    let _ = p;
+    menu
+}
+
 fn device_card(
     online: bool,
     device: &palmpad_server::Device,
@@ -215,14 +454,15 @@ fn device_card(
     cx: &mut Context<ShellView>,
     p: &Palette,
 ) -> gpui::Div {
-    let status = if device.revoked {
+    let revoked = device.revoked;
+    let (status_text, status_bg, status_fg) = if revoked {
         (
-            revoked_status(device, retention_days),
+            revoked_status_at(device, retention_days, unix_now()),
             p.danger_soft,
             p.danger,
         )
     } else if online {
-        ("在线".to_string(), p.accent_soft, p.accent)
+        ("在线".to_string(), p.ok_soft, p.ok)
     } else {
         ("离线".to_string(), p.fill, p.muted)
     };
@@ -231,16 +471,103 @@ fn device_card(
         desktop.shell.app_state.control_owner().as_deref() == Some(device.id.as_str())
     };
 
-    let mut pills = div().flex().flex_row().flex_wrap().gap_2();
-    for (scope, label) in SCOPE_LABELS {
-        let enabled = !device.revoked;
-        let active = device.scopes.iter().any(|s| s == scope);
-        pills = pills.child(scope_pill(device, scope, label, active, enabled, cx, p));
+    let avatar_bg = if revoked {
+        p.danger_soft
+    } else if online {
+        p.ok_soft
+    } else {
+        p.fill
+    };
+    let avatar_fg = if revoked {
+        p.danger
+    } else if online {
+        p.ok
+    } else {
+        p.muted
+    };
+    let avatar = div()
+        .relative()
+        .size(px(38.))
+        .rounded(px(RADIUS_MD))
+        .bg(avatar_bg)
+        .text_color(avatar_fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(16.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(device.name.chars().next().unwrap_or('?').to_string())
+        .when(online && !revoked, |avatar| {
+            avatar.child(
+                div()
+                    .absolute()
+                    .bottom(px(-1.))
+                    .right(px(-1.))
+                    .size(px(11.))
+                    .rounded_full()
+                    .bg(p.ok)
+                    .border_2()
+                    .border_color(p.surface),
+            )
+        });
+
+    let short_id: String = device.id.chars().take(6).collect();
+    let id_clone = device.id.clone();
+    let name_clone = device.name.clone();
+    let menu_id = device.id.clone();
+    let menu_name = device.name.clone();
+    let card_id = device.id.clone();
+    let menu = if revoked {
+        None
+    } else {
+        Some(
+            Popover::new(gpui::ElementId::Name(
+                format!("device-menu-{menu_id}").into(),
+            ))
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new(gpui::ElementId::Name(
+                    format!("device-more-{card_id}").into(),
+                ))
+                .ghost()
+                .icon(gpui_kit::assets::IconName::Ellipsis),
+            )
+            .content(move |_, _, cx| device_menu(cx, &menu_id, &menu_name)),
+        )
+    };
+
+    let mut scope_rows = div().v_flex().gap_2();
+    for (group_name, scopes) in SCOPE_GROUPS {
+        let mut badges = div().flex().flex_row().flex_wrap().gap_1();
+        for (scope, label) in scopes {
+            let active = device.scopes.iter().any(|s| s == scope);
+            badges = badges.child(scope_badge(
+                &id_clone, scope, label, active, !revoked, cx, p,
+            ));
+        }
+        scope_rows = scope_rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(30.))
+                        .flex_none()
+                        .pt(px(1.))
+                        .text_size(px(TEXT_BADGE))
+                        .text_color(p.muted)
+                        .child(group_name),
+                )
+                .child(badges),
+        );
     }
 
-    card(p)
+    let row = card(p)
         .v_flex()
         .gap_3()
+        .when(revoked, |card| card.opacity(0.82))
         .child(
             div()
                 .flex()
@@ -248,31 +575,28 @@ fn device_card(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(
-                    // Avatar: first letter, orange for online.
-                    div()
-                        .size(px(38.))
-                        .rounded(px(RADIUS_MD))
-                        .bg(if online { p.accent_soft } else { p.fill })
-                        .text_color(if online { p.accent } else { p.muted })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(device.name.chars().next().unwrap_or('?').to_string()),
-                )
+                .child(avatar)
                 .child(
                     div()
                         .v_flex()
                         .flex_1()
-                        .min_w(px(140.))
+                        .min_w(px(120.))
                         .child(
                             div()
-                                .text_size(px(TEXT_TITLE))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .overflow_hidden()
-                                .child(device.name.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_TITLE))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .overflow_hidden()
+                                        .child(device.name.clone()),
+                                )
+                                .when(controlling, |row| {
+                                    row.child(pill("控制中", p.accent_soft, p.accent_text))
+                                }),
                         )
                         .child(
                             div()
@@ -280,45 +604,35 @@ fn device_card(
                                 .text_color(p.muted)
                                 .font_family(mono_font_family(cx))
                                 .overflow_hidden()
-                                .child(device.id.clone()),
+                                .child(format!("ID · {short_id}")),
                         ),
                 )
-                .child(pill(status.0, status.1, status.2))
-                .when(controlling, |row| {
-                    row.child(pill("控制中", p.accent_soft, p.accent))
-                })
+                .child(pill(status_text, status_bg, status_fg))
                 .child(
                     div()
                         .ml_auto()
-                        .text_size(px(TEXT_HINT))
-                        .text_color(p.muted)
-                        .child(format!("最近活跃 {}", last_seen_text(device.last_seen))),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_HINT))
+                                .text_color(p.muted)
+                                .child(format!("刚刚活跃 {}", last_seen_text(device.last_seen))),
+                        )
+                        .children(menu),
                 ),
         )
-        .child(pills)
-        .when(!device.revoked, |card| {
-            card.child(
-                div().child(
-                    Button::new(gpui::ElementId::Name(
-                        format!("revoke-{}", device.id).into(),
-                    ))
-                    .danger()
-                    .label("撤销此设备")
-                    .on_click(cx.listener({
-                        let id = device.id.clone();
-                        let name = device.name.clone();
-                        move |shell, _, _, cx| {
-                            shell.pending_revoke = Some((id.clone(), name.clone()));
-                            cx.notify();
-                        }
-                    })),
-                ),
-            )
-        })
+        .child(scope_rows);
+    let _ = name_clone;
+    row
 }
 
-fn scope_pill(
-    device: &palmpad_server::Device,
+/// One grouped scope toggle badge: filled accent tint + check when on, outline
+/// grey + dash when off. Disabled once the device is revoked.
+fn scope_badge(
+    device_id: &str,
     scope: &'static str,
     label: &'static str,
     active: bool,
@@ -326,36 +640,135 @@ fn scope_pill(
     cx: &mut Context<ShellView>,
     p: &Palette,
 ) -> gpui::AnyElement {
-    let id = device.id.clone();
+    let id = device_id.to_owned();
     let base = div()
         .id(gpui::ElementId::Name(
-            format!("scope-{}-{scope}", id).into(),
+            format!("scope-{device_id}-{scope}").into(),
         ))
-        .px(px(12.))
-        .py(px(5.))
-        .rounded_full()
-        .text_size(px(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(if active { p.accent } else { p.line })
+        .text_size(px(TEXT_BADGE));
+    let base = if active {
+        base.bg(p.accent_soft).text_color(p.accent_text)
+    } else {
+        base.bg(p.surface).text_color(p.muted)
+    };
+    let base = base
+        .child(
+            div().flex().items_center().justify_center().child(
+                gpui_kit::component::Icon::new(if active {
+                    gpui_kit::assets::IconName::Check
+                } else {
+                    gpui_kit::assets::IconName::Minus
+                })
+                .size(px(10.))
+                .text_color(if active { p.accent_text } else { p.muted }),
+            ),
+        )
         .child(label);
     if !enabled {
-        return base.bg(p.fill).text_color(p.muted).into_any_element();
+        return base.opacity(0.55).into_any_element();
     }
     base.cursor_pointer()
-        .when(active, |pill_el| {
-            pill_el.bg(p.accent_soft).text_color(p.accent)
-        })
-        .when(!active, |pill_el| {
-            pill_el
-                .bg(p.fill)
-                .text_color(p.ink_2)
-                .hover(|s| s.bg(p.surface_3))
-        })
+        .hover(|s| s.bg(if active { p.accent_soft } else { p.fill }))
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(move |shell, _, _, cx| {
-                toggle_scope(shell, &id, scope, cx);
-            }),
+            cx.listener(move |shell, _, _, cx| toggle_scope(shell, &id, scope, cx)),
         )
         .into_any_element()
+}
+
+/// The card overflow menu: presets, copy full ID and the (now safely buried)
+/// revoke action.
+fn device_menu(
+    cx: &mut gpui::Context<gpui_kit::component::popover::PopoverState>,
+    id: &str,
+    name: &str,
+) -> gpui::Div {
+    let p = Palette::current(cx);
+    let view = cx
+        .try_global::<crate::app::DesktopApp>()
+        .and_then(|d| d.shell_view.clone());
+    let id_owned = id.to_owned();
+    let name_owned = name.to_owned();
+    let mut menu = div().v_flex().gap(px(2.)).p(px(6.)).w(px(200.));
+    for (key, label) in [("input", "仅允许输入"), ("all", "开放全部权限")] {
+        menu = menu.child(
+            Button::new(gpui::ElementId::Name(format!("preset-{key}").into()))
+                .label(label)
+                .ghost()
+                .on_click({
+                    let view = view.clone();
+                    let id = id_owned.clone();
+                    move |_, _, cx| {
+                        if let Some(view) = &view {
+                            view.update(cx, |shell, cx| apply_scope_preset(shell, &id, key, cx));
+                        }
+                    }
+                }),
+        );
+    }
+    menu = menu.child(
+        Button::new("copy-device-id")
+            .label("复制设备 ID")
+            .icon(gpui_kit::assets::IconName::Copy)
+            .ghost()
+            .on_click({
+                let id = id_owned.clone();
+                move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone()));
+                }
+            }),
+    );
+    menu = menu.child(div().h(px(1.)).w_full().bg(p.line));
+    let revoke_view = view.clone();
+    let revoke_id = id_owned.clone();
+    menu = menu.child(
+        Button::new("menu-revoke-device")
+            .label("撤销此设备…")
+            .ghost()
+            .on_click(move |_, _, cx| {
+                if let Some(view) = &revoke_view {
+                    let id = revoke_id.clone();
+                    let name = name_owned.clone();
+                    view.update(cx, |shell, cx| {
+                        shell.pending_revoke = Some((id, name));
+                        cx.notify();
+                    });
+                }
+            }),
+    );
+    menu
+}
+
+fn apply_scope_preset(shell: &mut ShellView, id: &str, preset: &str, cx: &mut Context<ShellView>) {
+    let scopes: Vec<String> = if preset == "input" {
+        ["text", "pointer", "commands"]
+            .iter()
+            .map(|scope| (*scope).to_string())
+            .collect()
+    } else {
+        SCOPES.iter().map(|scope| (*scope).to_string()).collect()
+    };
+    let result = {
+        let desktop = cx.global::<crate::app::DesktopApp>();
+        desktop.shell.app_state.set_scopes(id, &scopes)
+    };
+    if result.is_none() {
+        shell.error = Some("设备不存在或权限不合法".to_string());
+    } else {
+        shell.error = None;
+        shell.saved_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+    }
+    cx.notify();
 }
 
 /// Toggle one scope and save immediately (no reconnect needed on the phone).
@@ -403,10 +816,6 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn revoked_status(device: &palmpad_server::Device, retention_days: u64) -> String {
-    revoked_status_at(device, retention_days, unix_now())
-}
-
 /// "已撤销 · N 天后移除" for a revoked card. The timestamp is the moment the
 /// phone's record will be purged; a legacy row without `revoked_at` falls back
 /// to its last-seen time (the store backfills it on the next start anyway).
@@ -420,7 +829,6 @@ fn revoked_status_at(device: &palmpad_server::Device, retention_days: u64, now: 
     if remaining == 0 {
         return "已撤销 · 即将移除".to_string();
     }
-    // Round up so the last partial day still reads as "1 天后移除".
     let days_left = remaining.div_ceil(86_400);
     format!("已撤销 · {days_left} 天后移除")
 }
@@ -463,12 +871,8 @@ fn set_revoked_retention(shell: &mut ShellView, key: &'static str, cx: &mut Cont
     }
     cx.notify();
 }
+
 /// Full-window revoke confirmation overlay.
-///
-/// Must be rendered at the shell root (not inside the scrolling page): the
-/// page can be several screens tall, so an overlay anchored to its content
-/// would center the modal card off-screen and leave only the dim backdrop in
-/// the viewport with every click swallowed.
 pub fn revoke_overlay(
     shell: &mut ShellView,
     cx: &mut Context<ShellView>,
@@ -480,17 +884,40 @@ pub fn revoke_overlay(
         desktop.shell.app_state.is_online(&id)
     };
     let body = if online {
-        format!("「{name}」当前在线，撤销后将立刻断开它的连接并删除配对。")
+        format!("「{name}」当前在线，撤销后将立刻断开连接并删除配对，该手机需要重新扫码才能连接。")
     } else {
-        format!("撤销「{name}」后，它需要重新扫码配对才能连接。")
+        format!("撤销「{name}」后，它需要重新扫码配对才能连接。此操作不可撤销。")
     };
 
-    Some(modal_overlay(
+    let dismiss = cx.listener(|shell, _, _, cx| {
+        shell.pending_revoke = None;
+        cx.notify();
+    });
+    Some(modal_overlay_dismiss(
         "revoke",
         p,
         div()
+            .v_flex()
+            .gap_3()
             .child(modal_title("撤销设备"))
-            .child(div().text_size(px(13.)).text_color(p.ink_2).child(body))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(pill(
+                        if online { "在线" } else { "离线" },
+                        if online { p.ok_soft } else { p.fill },
+                        if online { p.ok } else { p.muted },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .text_color(p.ink_2)
+                            .child(body),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -508,21 +935,21 @@ pub fn revoke_overlay(
                     .child(
                         Button::new("confirm-revoke")
                             .danger()
-                            .label("确认撤销")
+                            .label("撤销设备")
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 let desktop = cx.global::<crate::app::DesktopApp>();
                                 desktop.shell.app_state.revoke_device(&id);
                                 shell.pending_revoke = None;
+                                shell.saved_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(1800),
+                                );
                                 cx.notify();
                             })),
                     ),
             ),
+        dismiss,
     ))
-}
-
-#[allow(unused)]
-fn _label_check() {
-    let _ = Label::new("");
 }
 
 #[cfg(test)]
@@ -553,7 +980,6 @@ mod tests {
             revoked_status_at(&device, 7, 1_000_000 + 7 * 86_400),
             "已撤销 · 即将移除"
         );
-        // A partial final day still reads as one day.
         assert_eq!(
             revoked_status_at(&device, 7, 1_000_000 + 7 * 86_400 - 1),
             "已撤销 · 1 天后移除"

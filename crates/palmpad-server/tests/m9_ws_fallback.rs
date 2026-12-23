@@ -456,6 +456,10 @@ async fn ws_video_requires_scope_and_backend() {
     let server = start_server(None, None).await;
     let keys = StaticKeypair::generate().unwrap();
     let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into()])
+        .unwrap();
 
     // No video scope -> permission error.
     send_lane(
@@ -506,6 +510,10 @@ async fn ws_mic_requires_scope_and_available_backend() {
     let server = start_server(None, None).await;
     let keys = StaticKeypair::generate().unwrap();
     let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into()])
+        .unwrap();
 
     send_lane(
         &mut paired.ws,
@@ -805,7 +813,9 @@ async fn idle_screen_capture_stops_when_the_last_viewer_leaves() {
         .set_scopes(&paired.device_id, &["text".into(), "video".into()])
         .unwrap();
 
-    server.state.set_video_grace_period(Duration::from_millis(150));
+    server
+        .state
+        .set_video_grace_period(Duration::from_millis(150));
     let supervisor = tokio::spawn(video_idle::run(server.state.clone()));
 
     // Phone passively enables capture via VideoStart (WS fallback).

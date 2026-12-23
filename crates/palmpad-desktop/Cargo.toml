@@ -30,6 +30,7 @@ anyhow = "1"
 async-channel = "2"
 axum.workspace = true
 tokio.workspace = true
+time = { version = "0.3", features = ["std", "local-offset"] }
 
 # Window-control X11 calls (window_ctl.rs) and the HUD XShape work. On Windows
 # x11rb's `allow-unsafe-code` feature emits `#[link(name = "xcb")]` even though

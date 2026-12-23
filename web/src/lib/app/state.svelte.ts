@@ -167,7 +167,9 @@ export class AppState {
   appsOpen = $state(false);
   historyOpen = $state(false);
   composerPanel = $state<"keyboard" | null>(null);
-  composerH = $state(198);
+  composerExpanded = $state(false);
+  composerH = $state(112);
+  dictationSeconds = $state(0);
   kbInset = $state(0);
   submitBusy = $state(false);
   coach = $state(false);

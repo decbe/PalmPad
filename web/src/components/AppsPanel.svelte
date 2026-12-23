@@ -10,6 +10,21 @@
   }
 
   let { apps, busy, error, onActivate, onClose }: Props = $props();
+  let query = $state("");
+
+  const filtered = $derived.by(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return apps;
+    return apps.filter((app) => app.name.toLowerCase().includes(needle));
+  });
+
+  function hueClass(id: string): string {
+    let hash = 0;
+    for (let index = 0; index < id.length; index += 1) {
+      hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
+    }
+    return `hue-${hash % 4}`;
+  }
 </script>
 
 <div class="apps-panel">
@@ -32,26 +47,44 @@
         在电脑控制台的「应用快捷方式」里选好后再连接。
       </p>
     {:else}
-      <div class="apps-grid">
-        {#each apps as app (app.id)}
-          <button
-            type="button"
-            class="app-item"
-            class:busy={busy !== ""}
-            disabled={busy !== ""}
-            onclick={() => onActivate(app.id)}
-          >
-            <span class="app-tile">
-              {#if app.icon}
-                <img src={app.icon} alt="" decoding="async" />
-              {:else}
-                {(app.name.trim()[0] || "A").toUpperCase()}
-              {/if}
-            </span>
-            <span class="app-name">{busy === app.id ? "启动中…" : app.name}</span>
-          </button>
-        {/each}
-      </div>
+      {#if apps.length > 6}
+        <div class="apps-filter">
+          <input
+            type="search"
+            placeholder="筛选应用…"
+            bind:value={query}
+            aria-label="筛选应用"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+        </div>
+      {/if}
+      {#if filtered.length === 0}
+        <p class="apps-empty">没有匹配的应用</p>
+      {:else}
+        <div class="apps-grid">
+          {#each filtered as app (app.id)}
+            <button
+              type="button"
+              class="app-item"
+              class:busy={busy === app.id}
+              class:dimmed={busy !== "" && busy !== app.id}
+              disabled={busy !== ""}
+              onclick={() => onActivate(app.id)}
+            >
+              <span class="app-tile" class:launching={busy === app.id}>
+                {#if app.icon}
+                  <img src={app.icon} alt="" decoding="async" />
+                {:else}
+                  <span class="app-tile-fallback {hueClass(app.id)}">{(app.name.trim()[0] || "A").toUpperCase()}</span>
+                {/if}
+              </span>
+              <span class="app-name">{busy === app.id ? "正在打开…" : app.name}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
     {/if}
   </div>
 </div>

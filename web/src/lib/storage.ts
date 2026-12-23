@@ -74,9 +74,21 @@ export function forget(): void {
 }
 
 export type ThemeMode = "auto" | "dark" | "light";
+export type AccentId = "cupertino" | "google" | "graphite" | "iris" | "sage" | "teal";
+export const ACCENT_IDS: AccentId[] = [
+  "cupertino",
+  "google",
+  "graphite",
+  "iris",
+  "sage",
+  "teal",
+];
 
 export interface LocalPrefs {
   theme: ThemeMode;
+  accent: AccentId;
+  followPcAccent: boolean;
+  detailedTelemetry: boolean;
   scrollRail: boolean;
   haptics: boolean;
   /** Row font size of the ambient history list. */
@@ -89,6 +101,9 @@ export interface LocalPrefs {
 
 export const DEFAULT_PREFS: LocalPrefs = {
   theme: "auto",
+  accent: "cupertino",
+  followPcAccent: true,
+  detailedTelemetry: false,
   scrollRail: true,
   haptics: true,
   historyFont: "m",
@@ -106,6 +121,15 @@ export function loadPrefs(): LocalPrefs {
         parsed.theme === "dark" || parsed.theme === "light" || parsed.theme === "auto"
           ? parsed.theme
           : "auto",
+      accent:
+        typeof parsed.accent === "string" &&
+        (ACCENT_IDS as string[]).includes(parsed.accent)
+          ? (parsed.accent as AccentId)
+          : "cupertino",
+      followPcAccent:
+        typeof parsed.followPcAccent === "boolean" ? parsed.followPcAccent : true,
+      detailedTelemetry:
+        typeof parsed.detailedTelemetry === "boolean" ? parsed.detailedTelemetry : false,
       scrollRail: typeof parsed.scrollRail === "boolean" ? parsed.scrollRail : true,
       haptics: typeof parsed.haptics === "boolean" ? parsed.haptics : true,
       historyFont: isHistoryFont(parsed.historyFont) ? parsed.historyFont : "m",

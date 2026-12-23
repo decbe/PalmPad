@@ -37,6 +37,12 @@ pub enum UiEvent {
     ShowMain,
     /// Tray check item toggled the desktop HUD switch.
     ToggleInputHudFromTray,
+    /// Tray menu asked to take control back from a phone.
+    ReclaimControlFromTray,
+    /// Tray menu asked to start/stop screen sharing.
+    ToggleScreenShareFromTray,
+    /// Tray menu asked for a fresh pairing QR token.
+    RotatePairingFromTray,
     /// Tray menu asked to restart the shell process.
     RestartApp,
 }

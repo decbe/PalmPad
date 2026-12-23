@@ -401,13 +401,13 @@ pub fn hide(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
             tracing::info!("bare Wayland cannot hide windows; keeping the console visible");
             return false;
         }
-        return match handle.update(cx, |_, window, _| hide_current(window)) {
+        match handle.update(cx, |_, window, _| hide_current(window)) {
             Ok(hidden) => hidden,
             Err(error) => {
                 tracing::warn!(%error, "cannot update the window while hiding it");
                 false
             }
-        };
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {

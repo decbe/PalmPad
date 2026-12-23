@@ -379,7 +379,7 @@ export function resetPairing(): void {
 
 export function init(): () => void {
   setReconnectRunner(() => { void connect.reconnectNow(); });
-  shell.applyTheme(app.prefs.theme);
+  shell.applyTheme(app.prefs.theme, app.prefs.accent);
   app.stored = loadState();
   app.knownServers = loadServers();
   if (app.knownServers.length === 0 && app.stored.deviceId && app.stored.serverPublicKey) {
@@ -450,7 +450,7 @@ export function init(): () => void {
       } catch {
         // Nothing to persist.
       }
-    }, 3200);
+    }, 4000);
   }
 
   app.fullscreenSupported = Boolean(

@@ -1,25 +1,31 @@
-//! Touch & display settings: text insertion mode, touchpad feel (presets +
-//! live sliders), the desktop HUD controls and the phone HUD studio with a
-//! native mini-phone preview.
+//! Touch & display settings: appearance & accent palette, text insertion
+//! mode, touchpad feel (presets + live sliders), the desktop HUD controls and
+//! the phone HUD / magnifier studio with a native mini-phone preview.
 
 use gpui::prelude::*;
 use gpui::{div, px, Context, Window};
 use gpui_kit::base::slider::SliderState;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
 use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
-use crate::ui::components::{card, card_hint, card_title, icon_text, segmented, setting_row};
-use crate::ui::theme::Palette;
+use super::shell::ThemePref;
+use crate::ui::components::{card, card_hint, card_title, segmented, setting_row};
+use crate::ui::theme::{
+    mono_font_family, AccentTheme, Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_BODY, TEXT_HINT,
+};
 
 const PRECISION: (f32, f32, f32) = (1.15, 0.15, 0.);
 const BALANCED: (f32, f32, f32) = (1.6, 0.35, 0.);
 const FAST: (f32, f32, f32) = (2.35, 0.75, 0.25);
+type PointerPreset = (f32, f32, f32);
+type PresetEntry = (&'static str, &'static str, Option<PointerPreset>, bool);
 
 pub fn render(
     shell: &mut ShellView,
@@ -28,18 +34,161 @@ pub fn render(
     p: &Palette,
     _layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
-    div()
-        .v_flex()
-        .gap(px(18.))
+    let mut root = div().v_flex().gap(px(16.));
+    if shell.saved_recently() {
+        root = root.child(
+            div().flex().flex_row().justify_end().child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(p.ok_soft)
+                    .text_color(p.ok)
+                    .text_size(px(TEXT_BADGE))
+                    .child("设置已保存 · 已同步至在线设备"),
+            ),
+        );
+    }
+    root.child(appearance_card(shell, cx, p))
         .child(text_card(shell, cx, p))
         .child(touchpad_card(shell, cx, p))
-        .child(magnifier_card(shell, cx, p))
         .child(input_hud_card(shell, cx, p))
         .child(phone_hud_card(shell, cx, p))
         .into_any_element()
 }
 
-fn text_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
+// ---- appearance ----------------------------------------------------------
+
+fn appearance_card(
+    shell: &mut ShellView,
+    cx: &mut Context<ShellView>,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let dark = Theme::global(cx).mode == ThemeMode::Dark;
+    let pref = shell.theme_pref;
+    let appearance = segmented(
+        "desktop-theme",
+        &[
+            ("auto", "跟随系统", pref == ThemePref::Auto),
+            ("light", "浅色", pref == ThemePref::Light),
+            ("dark", "深色", pref == ThemePref::Dark),
+        ],
+        p,
+        cx,
+        set_theme_pref,
+    );
+
+    let mut swatches = div().flex().flex_row().flex_wrap().gap_2();
+    for accent in AccentTheme::ALL {
+        let active = shell.accent_theme == accent;
+        let id = format!("settings-accent-{}", accent.as_str());
+        swatches = swatches.child(
+            div()
+                .id(id)
+                .cursor_pointer()
+                .flex_1()
+                .min_w(px(136.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(if active { p.accent } else { p.line })
+                .when(active, |card| card.bg(p.accent_soft))
+                .when(!active, |card| card.bg(p.surface).hover(|s| s.bg(p.fill)))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |shell, _, _, cx| shell.set_accent_theme(accent, cx)),
+                )
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(gpui::rgb(accent.swatch(dark)))
+                        .border_1()
+                        .border_color(gpui::white().opacity(0.35)),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .text_color(if active { p.accent_text } else { p.ink })
+                                .child(accent.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_BADGE))
+                                .text_color(p.muted)
+                                .child(accent.hint()),
+                        ),
+                )
+                .when(active, |card| {
+                    card.child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check)
+                            .size(px(14.))
+                            .text_color(p.accent_text),
+                    )
+                }),
+        );
+    }
+
+    let sync = Switch::new("sync-accent")
+        .checked(shell.sync_accent)
+        .on_click(cx.listener(|shell, _, _, cx| {
+            shell.set_sync_accent(!shell.sync_accent, cx);
+        }));
+
+    card(p)
+        .v_flex()
+        .gap_3()
+        .child(card_title("外观与配色", p))
+        .child(card_hint(
+            "配色全部通过 WCAG AA 对比度校验，改动立即应用并记住",
+            p,
+        ))
+        .child(setting_row(
+            "界面外观",
+            "深浅模式可跟随系统自动切换",
+            appearance,
+            p,
+        ))
+        .child(div().h(px(1.)).w_full().bg(p.line))
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child("强调色"),
+                )
+                .child(swatches),
+        )
+        .child(div().h(px(1.)).w_full().bg(p.line))
+        .child(setting_row(
+            "同步配色到手机",
+            if shell.sync_accent {
+                "手机端会跟随桌面配色；关闭后手机独立设置"
+            } else {
+                "已关闭，手机保留自己的配色"
+            },
+            sync.into_any_element(),
+            p,
+        ))
+        .into_any_element()
+}
+
+// ---- text ----------------------------------------------------------------
+
+fn text_card(_shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
     let (insert_mode, send_mode) = {
         let desktop = cx.global::<crate::app::DesktopApp>();
         let settings = desktop.shell.app_state.settings();
@@ -87,93 +236,104 @@ fn text_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) ->
         set_send_mode,
     );
 
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(card_title("文本上屏与发送", p));
-    if shell.saved_recently() {
-        header = header.child(
-            div()
-                .px(px(10.))
-                .py(px(4.))
-                .rounded_full()
-                .bg(p.accent_soft)
-                .text_color(p.accent)
-                .text_size(px(11.))
-                .child(icon_text(
-                    gpui_kit::assets::IconName::Check,
-                    "已同步至在线设备",
-                    p.accent,
-                    12.,
-                )),
-        );
-    }
-
     card(p)
         .v_flex()
-        .gap(px(12.))
-        .child(header)
-        .child(
-            div()
-                .v_flex()
-                .gap(px(12.))
-                .child(setting_row(
-                    "上屏方式",
-                    "粘贴最快；逐键输入兼容性最好；直接注入不经剪贴板",
-                    insert_control,
-                    p,
-                ))
-                .child(div().h(px(1.)).w_full().bg(p.line))
-                .child(setting_row(
-                    "手机默认发送",
-                    "自动发送立即上屏；手动确认先留在手机",
-                    send_control,
-                    p,
-                )),
-        )
+        .gap_3()
+        .child(card_title("文本上屏与发送", p))
+        .child(card_hint(
+            "手机发来的文字如何进入电脑，以及手机默认的发送方式",
+            p,
+        ))
+        .child(setting_row(
+            "上屏方式",
+            "粘贴最快；逐键输入兼容性最好；直接注入不经剪贴板",
+            insert_control,
+            p,
+        ))
+        .child(div().h(px(1.)).w_full().bg(p.line))
+        .child(setting_row(
+            "手机默认发送",
+            "自动发送立即上屏；手动确认先留在手机输入框",
+            send_control,
+            p,
+        ))
         .into_any_element()
 }
+
+// ---- touchpad ------------------------------------------------------------
 
 fn touchpad_card(
     shell: &mut ShellView,
     cx: &mut Context<ShellView>,
     p: &Palette,
 ) -> gpui::AnyElement {
-    let presets = [
-        ("precision", "精准办公", PRECISION),
-        ("balanced", "均衡默认", BALANCED),
-        ("fast", "大屏极速", FAST),
-    ];
     let near = |a: f32, b: f32| (a - b).abs() < 0.03;
-    let mut preset_row = div().flex().flex_row().flex_wrap().gap_2();
-    for (key, label, values) in presets {
-        let active = near(shell.pointer_sensitivity, values.0)
-            && near(shell.pointer_acceleration, values.1)
-            && near(shell.pointer_inertia, values.2);
-        preset_row = preset_row.child(
-            Button::new(gpui::ElementId::Name(format!("preset-{key}").into()))
-                .label(label)
-                .when(active, |btn| btn.primary())
-                .on_click(cx.listener(move |shell, _, window, cx| {
+    let precision = near(shell.pointer_sensitivity, PRECISION.0)
+        && near(shell.pointer_acceleration, PRECISION.1)
+        && near(shell.pointer_inertia, PRECISION.2);
+    let balanced = near(shell.pointer_sensitivity, BALANCED.0)
+        && near(shell.pointer_acceleration, BALANCED.1)
+        && near(shell.pointer_inertia, BALANCED.2);
+    let fast = near(shell.pointer_sensitivity, FAST.0)
+        && near(shell.pointer_acceleration, FAST.1)
+        && near(shell.pointer_inertia, FAST.2);
+    let custom = !precision && !balanced && !fast;
+
+    let mut preset_track = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(RADIUS_MD))
+        .bg(p.fill)
+        .border_1()
+        .border_color(p.line);
+    let preset_items: [PresetEntry; 4] = [
+        ("precision", "精准办公", Some(PRECISION), precision),
+        ("balanced", "均衡默认", Some(BALANCED), balanced),
+        ("fast", "大屏极速", Some(FAST), fast),
+        ("custom", "自定义", None, custom),
+    ];
+    for (key, label, values, active) in preset_items {
+        let chip = div()
+            .id(gpui::ElementId::Name(format!("touch-preset-{key}").into()))
+            .px(px(14.))
+            .py(px(6.))
+            .rounded(px(RADIUS_SM))
+            .text_size(px(TEXT_BODY))
+            .when(active, |chip| {
+                chip.bg(p.surface)
+                    .border_1()
+                    .border_color(p.line)
+                    .text_color(p.accent_text)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+            })
+            .when(!active, |chip| {
+                chip.text_color(p.ink_2).hover(|s| s.bg(p.surface_3))
+            })
+            .child(label.to_string());
+        preset_track = preset_track.child(match values {
+            Some(values) => chip.cursor_pointer().on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
                     apply_preset(shell, values, window, cx);
-                })),
-        );
+                }),
+            ),
+            None => chip,
+        });
     }
 
-    let slider_row = |id: &'static str,
-                      label: &'static str,
+    let slider_row = |label: &'static str,
                       value: f32,
+                      min_label: &'static str,
+                      max_label: &'static str,
                       state: &gpui::Entity<SliderState>,
                       p: &Palette| {
-        // Two rows instead of three fixed-width columns: the label/value line
-        // can shrink and the track always fills the card, so nothing is
-        // clipped at the 560px minimum window width.
         div()
             .v_flex()
-            .gap_1()
+            .gap(px(4.))
             .child(
                 div()
                     .flex()
@@ -181,138 +341,97 @@ fn touchpad_card(
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(div().text_size(px(13.)).child(label))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .text_color(p.ink)
+                            .child(label),
+                    )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(12.))
+                            .font_family(mono_font_family(cx))
+                            .text_size(px(TEXT_HINT))
                             .text_color(p.muted)
                             .child(format!("{value:.2}")),
                     ),
             )
             .child(Slider::new(state).w_full())
-            .when(id.is_empty(), |row| row.child(""))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_size(px(TEXT_BADGE))
+                    .text_color(p.muted)
+                    .child(min_label)
+                    .child(max_label),
+            )
     };
+
+    let gestures = Switch::new("pointer-gestures")
+        .checked(shell.pointer_gestures)
+        .on_click(cx.listener(|shell, _, _, cx| {
+            shell.pointer_gestures = !shell.pointer_gestures;
+            let (sensitivity, acceleration, inertia, gestures) = (
+                shell.pointer_sensitivity,
+                shell.pointer_acceleration,
+                shell.pointer_inertia,
+                shell.pointer_gestures,
+            );
+            let desktop = cx.global_mut::<crate::app::DesktopApp>();
+            if let Err(error) =
+                store_pointer(&desktop.shell, sensitivity, acceleration, inertia, gestures)
+            {
+                shell.error = Some(error);
+            } else {
+                shell.saved_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+            }
+            cx.notify();
+        }));
 
     card(p)
         .v_flex()
         .gap_3()
         .child(card_title("触控板手感", p))
         .child(card_hint("拖动即时生效，松手保存并同步到在线手机", p))
-        .child(preset_row)
+        .child(preset_track)
         .child(slider_row(
-            "sensitivity",
             "灵敏度",
             shell.pointer_sensitivity,
+            "稳",
+            "快",
             &shell.sensitivity.clone(),
             p,
         ))
         .child(slider_row(
-            "acceleration",
             "加速度",
             shell.pointer_acceleration,
+            "线性",
+            "加速",
             &shell.acceleration.clone(),
             p,
         ))
         .child(slider_row(
-            "inertia",
             "惯性",
             shell.pointer_inertia,
+            "即停",
+            "滑行",
             &shell.inertia.clone(),
             p,
         ))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(crate::ui::theme::TEXT_BODY))
-                        .child("边缘手势"),
-                )
-                .child(
-                    Switch::new("pointer-gestures")
-                        .checked(shell.pointer_gestures)
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.pointer_gestures = !shell.pointer_gestures;
-                            let (sensitivity, acceleration, inertia, gestures) = (
-                                shell.pointer_sensitivity,
-                                shell.pointer_acceleration,
-                                shell.pointer_inertia,
-                                shell.pointer_gestures,
-                            );
-                            let desktop = cx.global_mut::<crate::app::DesktopApp>();
-                            if let Err(error) = store_pointer(
-                                &desktop.shell,
-                                sensitivity,
-                                acceleration,
-                                inertia,
-                                gestures,
-                            ) {
-                                shell.error = Some(error);
-                            } else {
-                                shell.saved_until = Some(
-                                    std::time::Instant::now()
-                                        + std::time::Duration::from_millis(1800),
-                                );
-                            }
-                            cx.notify();
-                        })),
-                )
-                .when(shell.saved_recently(), |row| {
-                    row.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.accent)
-                            .child(icon_text(
-                                gpui_kit::assets::IconName::Check,
-                                "已同步至在线设备",
-                                p.accent,
-                                13.,
-                            )),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-fn magnifier_card(
-    shell: &mut ShellView,
-    cx: &mut Context<ShellView>,
-    p: &Palette,
-) -> gpui::AnyElement {
-    let size = shell.magnifier_size;
-    let control = segmented(
-        "magnifier-size",
-        &[
-            ("small", "小", size == palmpad_server::MagnifierSize::Small),
-            (
-                "medium",
-                "中",
-                size == palmpad_server::MagnifierSize::Medium,
-            ),
-            ("large", "大", size == palmpad_server::MagnifierSize::Large),
-        ],
-        p,
-        cx,
-        set_magnifier_size,
-    );
-    card(p)
-        .v_flex()
-        .gap(px(12.))
-        .child(card_title("屏幕放大镜", p))
-        .child(card_hint("改动即时同步到在线手机", p))
+        .child(div().h(px(1.)).w_full().bg(p.line))
         .child(setting_row(
-            "放大镜尺寸",
-            "手指放大镜与鼠标跟随放大镜共用此尺寸",
-            control,
+            "边缘手势",
+            "从手机屏幕边缘滑动，触发电脑上的返回、主页等手势",
+            gestures.into_any_element(),
             p,
         ))
         .into_any_element()
 }
+
+// ---- desktop input HUD ---------------------------------------------------
 
 fn input_hud_card(
     _shell: &mut ShellView,
@@ -339,78 +458,100 @@ fn input_hud_card(
         position_text.push_str(" · 已锁定");
     }
 
+    let enable_switch = Switch::new("input-hud-enabled")
+        .checked(hud_enabled)
+        .on_click(cx.listener(|shell, _, _, cx| {
+            let current = cx
+                .global::<crate::app::DesktopApp>()
+                .hud_enabled
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if let Err(error) = crate::app::apply_input_hud_enabled(cx, !current) {
+                shell.error = Some(error);
+            }
+            cx.notify();
+        }));
+
+    let controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            Button::new("hud-demo")
+                .label("预览效果")
+                .disabled(!hud_enabled)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    let text = "PalmPad 桌面输入预览 · 手机输入会显示在这里";
+                    let hud = {
+                        let desktop = cx.global_mut::<crate::app::DesktopApp>();
+                        desktop.hud_preview = text.to_string();
+                        desktop.hud.clone()
+                    };
+                    if let Some(hud) = hud.filter(|hud| hud.enabled()) {
+                        hud.set_text(cx, text.to_string());
+                    }
+                    let _ = shell;
+                })),
+        )
+        .child(
+            Button::new("hud-reset")
+                .label("恢复默认位置")
+                .disabled(!hud_enabled)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    let hud = cx.global::<crate::app::DesktopApp>().hud.clone();
+                    let mut settings = {
+                        let desktop = cx.global::<crate::app::DesktopApp>();
+                        desktop.shell.settings()
+                    };
+                    settings.input_hud.position = None;
+                    let store = {
+                        let desktop = cx.global_mut::<crate::app::DesktopApp>();
+                        desktop.shell.store_settings(settings)
+                    };
+                    if let Err(error) = store {
+                        shell.error = Some(error);
+                        return;
+                    }
+                    if let Some(hud) = hud {
+                        hud.place(cx, None);
+                    }
+                    cx.notify();
+                })),
+        );
+
     card(p)
         .v_flex()
         .gap_3()
-        .child(card_title("桌面输入 HUD", p))
-        .child(card_hint("鼠标移入浮层拖动位置，点「锁定」固定", p))
+        .child(card_title("桌面输入浮窗", p))
+        .child(card_hint(
+            "在电脑桌面上显示手机正在输入的文字，拖动可移动位置",
+            p,
+        ))
         .when(!capabilities.keep_above, |card| {
             card.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_HINT))
                     .text_color(p.warn)
                     .child("当前为纯 Wayland 会话：无法强制置顶与自定义位置，预览仍可用"),
             )
         })
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(div().text_size(px(13.)).child("启用桌面预览浮层"))
-                .child(
-                    Switch::new("input-hud-enabled")
-                        .checked(hud_enabled)
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            let current = cx
-                                .global::<crate::app::DesktopApp>()
-                                .hud_enabled
-                                .load(std::sync::atomic::Ordering::SeqCst);
-                            // Called from this view's listener: use the
-                            // non-reentrant variant and notify ourselves.
-                            if let Err(error) = crate::app::apply_input_hud_enabled(cx, !current) {
-                                shell.error = Some(error);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(position_text),
-                ),
-        )
-        .child(
-            div().flex().flex_row().gap_2().child(
-                Button::new("hud-reset")
-                    .label("恢复默认位置")
-                    .disabled(!hud_enabled)
-                    .on_click(cx.listener(|shell, _, _, cx| {
-                        let hud = cx.global::<crate::app::DesktopApp>().hud.clone();
-                        let mut settings = {
-                            let desktop = cx.global::<crate::app::DesktopApp>();
-                            desktop.shell.settings()
-                        };
-                        settings.input_hud.position = None;
-                        let store = {
-                            let desktop = cx.global_mut::<crate::app::DesktopApp>();
-                            desktop.shell.store_settings(settings)
-                        };
-                        if let Err(error) = store {
-                            shell.error = Some(error);
-                            return;
-                        }
-                        if let Some(hud) = hud {
-                            hud.place(cx, None);
-                        }
-                        cx.notify();
-                    })),
-            ),
-        )
+        .child(setting_row(
+            "启用桌面预览浮层",
+            position_text,
+            enable_switch.into_any_element(),
+            p,
+        ))
+        .child(div().h(px(1.)).w_full().bg(p.line))
+        .child(setting_row(
+            "位置与预览",
+            "鼠标移入浮层即可拖动，点「锁定」固定位置",
+            controls.into_any_element(),
+            p,
+        ))
         .into_any_element()
 }
+
+// ---- phone HUD + magnifier ----------------------------------------------
 
 fn phone_hud_card(
     shell: &mut ShellView,
@@ -419,126 +560,247 @@ fn phone_hud_card(
 ) -> gpui::AnyElement {
     let mode = shell.hud_mode;
     let opacity = shell.hud_opacity_value;
+    let size = shell.magnifier_size;
+    let magnifier = segmented(
+        "magnifier-size",
+        &[
+            ("small", "小", size == palmpad_server::MagnifierSize::Small),
+            (
+                "medium",
+                "中",
+                size == palmpad_server::MagnifierSize::Medium,
+            ),
+            ("large", "大", size == palmpad_server::MagnifierSize::Large),
+        ],
+        p,
+        cx,
+        set_magnifier_size,
+    );
+
     card(p)
         .v_flex()
         .gap_3()
-        .child(card_title("手机端遥测 HUD", p))
-        .child(card_hint("手机屏幕上的鼠标位置提示，改动即刻生效", p))
+        .child(card_title("手机端显示", p))
+        .child(card_hint(
+            "手机屏幕上的鼠标位置提示与放大镜，改动即刻生效",
+            p,
+        ))
+        .child(setting_row(
+            "遥测形态",
+            "在手机画面上叠加鼠标位置提示",
+            segmented(
+                "hud-mode",
+                &[
+                    ("off", "关闭", mode == palmpad_server::HudMode::Off),
+                    (
+                        "watermark",
+                        "水印",
+                        mode == palmpad_server::HudMode::Watermark,
+                    ),
+                    ("strip", "顶部细条", mode == palmpad_server::HudMode::Strip),
+                ],
+                p,
+                cx,
+                set_hud_mode,
+            ),
+            p,
+        ))
+        .child(div().h(px(1.)).w_full().bg(p.line))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(24.))
-                .flex_wrap()
+                .v_flex()
+                .gap_1()
                 .child(
                     div()
-                        .v_flex()
-                        .gap_2()
-                        .child(div().text_size(px(12.)).text_color(p.muted).child("形态"))
-                        .child(segmented(
-                            "hud-mode",
-                            &[
-                                ("off", "关闭", mode == palmpad_server::HudMode::Off),
-                                (
-                                    "watermark",
-                                    "水印",
-                                    mode == palmpad_server::HudMode::Watermark,
-                                ),
-                                ("strip", "顶部细条", mode == palmpad_server::HudMode::Strip),
-                            ],
-                            p,
-                            cx,
-                            set_hud_mode,
-                        )),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_2()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .text_color(p.muted)
+                                .text_size(px(TEXT_BODY))
+                                .text_color(p.ink)
                                 .child("不透明度"),
                         )
-                        .child(Slider::new(&shell.hud_opacity.clone()).w(px(240.)))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .font_family(mono_font_family(cx))
+                                .text_size(px(TEXT_HINT))
                                 .text_color(p.muted)
                                 .child(format!("{:.0}%", opacity * 100.)),
                         ),
+                )
+                .child(Slider::new(&shell.hud_opacity.clone()).w_full()),
+        )
+        .child(div().h(px(1.)).w_full().bg(p.line))
+        .child(setting_row(
+            "放大镜尺寸",
+            "手指放大镜与鼠标跟随放大镜共用此尺寸",
+            magnifier,
+            p,
+        ))
+        .child(mini_phone(mode, opacity, p))
+        .into_any_element()
+}
+
+/// Native mini-phone preview: a fixed dark simulated screen so the HUD is
+/// legible in both app themes, rendering the top strip / watermark live.
+fn mini_phone(mode: palmpad_server::HudMode, opacity: f32, _p: &Palette) -> gpui::AnyElement {
+    let strip_opacity = (opacity + 0.55).clamp(0.25, 1.);
+    let screen_bg = gpui::rgb(0x121418);
+    let mock_card = gpui::rgb(0x1B2029);
+    let mock_card_2 = gpui::rgb(0x232935);
+    let mut screen = div()
+        .relative()
+        .w(px(238.))
+        .h(px(196.))
+        .rounded(px(22.))
+        .bg(screen_bg)
+        .border_1()
+        .border_color(gpui::rgb(0x2E3440))
+        .overflow_hidden();
+    // Mock phone content so the preview reads as a real phone screen.
+    screen = screen
+        .child(
+            div()
+                .absolute()
+                .top(px(10.))
+                .left(px(14.))
+                .right(px(14.))
+                .flex()
+                .flex_row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(gpui::white().opacity(0.55))
+                        .child("9:41"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(gpui::white().opacity(0.4))
+                        .child("手机画面预览"),
                 ),
         )
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(24.))
-                .child(mini_phone(mode, opacity, p)),
+                .absolute()
+                .top(px(30.))
+                .left(px(14.))
+                .right(px(14.))
+                .h(px(36.))
+                .rounded(px(8.))
+                .bg(mock_card),
         )
-        .into_any_element()
-}
-
-/// Native mini-phone preview: top strip / watermark rendered live.
-fn mini_phone(mode: palmpad_server::HudMode, opacity: f32, p: &Palette) -> gpui::AnyElement {
-    let strip_opacity = (opacity + 0.55).clamp(0.2, 1.);
-    let inner = match mode {
-        palmpad_server::HudMode::Off => None,
-        palmpad_server::HudMode::Strip => Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .w_full()
-                .h(px(14.))
-                .bg(gpui::black().opacity(strip_opacity)),
-        ),
-        palmpad_server::HudMode::Watermark => Some(
-            div()
-                .absolute()
-                .bottom(px(8.))
-                .right(px(10.))
-                .text_size(px(10.))
-                .text_color(gpui::white().opacity(opacity.max(0.15)))
-                .child("PalmPad"),
-        ),
-    };
-    div()
-        .relative()
-        .w(px(220.))
-        .h(px(176.))
-        .rounded(px(20.))
-        .bg(p.ink)
-        .border_1()
-        .border_color(p.line_2)
-        .overflow_hidden()
-        .children(inner)
         .child(
             div()
                 .absolute()
-                .top(px(8.))
-                .left(px(10.))
-                .text_size(px(10.))
-                .text_color(gpui::white().opacity(0.5))
-                .child("预览"),
+                .top(px(76.))
+                .left(px(14.))
+                .w(px(120.))
+                .h(px(10.))
+                .rounded(px(4.))
+                .bg(mock_card),
         )
-        .into_any_element()
+        .child(
+            div()
+                .absolute()
+                .top(px(94.))
+                .left(px(14.))
+                .w(px(170.))
+                .h(px(10.))
+                .rounded(px(4.))
+                .bg(mock_card_2),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(112.))
+                .left(px(14.))
+                .w(px(140.))
+                .h(px(10.))
+                .rounded(px(4.))
+                .bg(mock_card),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(64.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(gpui::white().opacity(0.35)),
+                ),
+        );
+
+    match mode {
+        palmpad_server::HudMode::Off => {}
+        palmpad_server::HudMode::Strip => {
+            screen = screen.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(20.))
+                    .bg(gpui::black().opacity(strip_opacity))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .child(div().size(px(5.)).rounded_full().bg(gpui::rgb(0x34C759)))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(gpui::white().opacity(0.88))
+                            .child("已连接 · 手机控制中"),
+                    ),
+            );
+        }
+        palmpad_server::HudMode::Watermark => {
+            screen = screen.child(
+                div()
+                    .absolute()
+                    .bottom(px(18.))
+                    .right(px(12.))
+                    .text_size(px(10.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::white().opacity(opacity.max(0.2)))
+                    .child("PalmPad"),
+            );
+        }
+    }
+    screen.into_any_element()
 }
 
 // ---- actions -------------------------------------------------------------
 
+fn set_theme_pref(shell: &mut ShellView, key: &'static str, cx: &mut Context<ShellView>) {
+    let pref = match key {
+        "light" => ThemePref::Light,
+        "dark" => ThemePref::Dark,
+        _ => ThemePref::Auto,
+    };
+    shell.set_theme_pref(pref, cx);
+}
+
 fn apply_preset(
     shell: &mut ShellView,
     values: (f32, f32, f32),
-    window: &mut gpui::Window,
+    window: &mut Window,
     cx: &mut Context<ShellView>,
 ) {
     let set = |slider: &gpui::Entity<SliderState>,
                value: f32,
-               window: &mut gpui::Window,
+               window: &mut Window,
                cx: &mut Context<ShellView>| {
         slider.update(cx, |slider, cx| {
             slider.set_value(
@@ -555,9 +817,14 @@ fn apply_preset(
     shell.pointer_sensitivity = values.0;
     shell.pointer_acceleration = values.1;
     shell.pointer_inertia = values.2;
-    let gestures = shell.pointer_gestures;
     let desktop = cx.global_mut::<crate::app::DesktopApp>();
-    if let Err(error) = store_pointer(&desktop.shell, values.0, values.1, values.2, gestures) {
+    if let Err(error) = store_pointer(
+        &desktop.shell,
+        values.0,
+        values.1,
+        values.2,
+        shell.pointer_gestures,
+    ) {
         shell.error = Some(error);
     } else {
         shell.saved_until =

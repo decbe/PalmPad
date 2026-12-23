@@ -44,7 +44,145 @@ pub fn card(p: &Palette) -> gpui::Div {
         .bg(p.surface)
         .border_1()
         .border_color(p.line)
+        .shadow(vec![gpui::BoxShadow {
+            color: gpui::black().opacity(0.035),
+            offset: gpui::point(px(0.), px(1.)),
+            blur_radius: px(3.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
         .p(px(20.))
+}
+
+/// A muted 11px group heading above a set of rows or cards (Apple Settings
+/// style section label).
+pub fn section_label(text: &str, p: &Palette) -> gpui::Div {
+    div()
+        .px(px(4.))
+        .text_size(px(TEXT_BADGE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.muted)
+        .child(text.to_string())
+}
+
+/// Hairline divider used between settings rows and card sections.
+pub fn divider(p: &Palette) -> gpui::Div {
+    div().h(px(1.)).w_full().bg(p.line)
+}
+
+/// Shared empty state: icon + title + hint + optional action button.
+pub fn empty_state(
+    icon: IconName,
+    title: &str,
+    hint: &str,
+    action: Option<AnyElement>,
+    p: &Palette,
+) -> gpui::Div {
+    div()
+        .v_flex()
+        .items_center()
+        .gap_3()
+        .py(px(36.))
+        .w_full()
+        .child(
+            div()
+                .size(px(44.))
+                .rounded_full()
+                .bg(p.fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui_kit::component::Icon::new(icon)
+                        .size(px(20.))
+                        .text_color(p.muted),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(TEXT_TITLE))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .max_w(px(360.))
+                .text_center()
+                .text_size(px(TEXT_HINT))
+                .line_height(px(18.))
+                .text_color(p.muted)
+                .child(hint.to_string()),
+        )
+        .children(action)
+}
+
+/// The unified PalmPad brand mark derived from `brand/palmpad.svg`: a rounded
+/// tile holding the screen outline, eye dot and three bars, tinted by the
+/// active accent.
+pub fn brand_mark(p: &Palette, size: f32) -> gpui::Div {
+    let scale = size / 28.;
+    div()
+        .size(px(size))
+        .rounded(px(RADIUS_SM * scale))
+        .bg(p.accent_soft)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .relative()
+                .w(px(18. * scale))
+                .h(px(17. * scale))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(18. * scale))
+                        .h(px(12. * scale))
+                        .rounded(px(4. * scale))
+                        .border(px(2. * scale))
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(3.6 * scale)).rounded_full().bg(p.accent)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(3. * scale))
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(1.6 * scale))
+                        .child(
+                            div()
+                                .w(px(2.2 * scale))
+                                .h(px(4. * scale))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .opacity(0.55),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.2 * scale))
+                                .h(px(6. * scale))
+                                .rounded_full()
+                                .bg(p.accent),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.2 * scale))
+                                .h(px(4. * scale))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .opacity(0.55),
+                        ),
+                ),
+        )
 }
 
 /// A section title inside a card.
@@ -108,9 +246,18 @@ pub fn segmented<T: 'static>(
                 .text_size(px(TEXT_BODY))
                 .when(*active, |option| {
                     option
-                        .bg(p.accent_soft)
-                        .text_color(p.accent)
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.line)
+                        .text_color(p.accent_text)
                         .font_weight(gpui::FontWeight::MEDIUM)
+                        .shadow(vec![gpui::BoxShadow {
+                            color: gpui::black().opacity(0.08),
+                            offset: gpui::point(px(0.), px(1.)),
+                            blur_radius: px(3.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
                 })
                 .when(!*active, |option| {
                     option.text_color(p.ink_2).hover(|s| s.bg(p.surface_3))
@@ -213,7 +360,7 @@ pub fn help_disclosure_custom<T: 'static>(
     on_toggle: fn(&mut T, &'static str, &mut Context<T>),
     content: AnyElement,
 ) -> gpui::Div {
-    let icon_color = if open { p.accent } else { p.muted };
+    let icon_color = if open { p.accent_text } else { p.muted };
     let head = div()
         .flex()
         .flex_row()
@@ -256,11 +403,17 @@ pub fn help_disclosure_custom<T: 'static>(
 /// Wraps the control onto its own line on narrow windows.
 pub fn setting_row(
     title: &'static str,
-    hint: &'static str,
+    hint: impl Into<String>,
     control: AnyElement,
     p: &Palette,
 ) -> AnyElement {
-    setting_row_inner(title, div().child(hint_text(hint, p)), control, p).into_any_element()
+    let hint = hint.into();
+    let hint_div = div()
+        .text_size(px(TEXT_HINT))
+        .line_height(px(17.))
+        .text_color(p.muted)
+        .child(hint);
+    setting_row_inner(title, hint_div, control, p).into_any_element()
 }
 
 fn setting_row_inner(
@@ -295,14 +448,6 @@ fn setting_row_inner(
         .child(control)
 }
 
-fn hint_text(hint: &'static str, p: &Palette) -> gpui::Div {
-    div()
-        .text_size(px(TEXT_HINT))
-        .line_height(px(17.))
-        .text_color(p.muted)
-        .child(hint)
-}
-
 /// One sidebar nav row: icon + label + optional trailing badge. `index` and
 /// `on_select` follow the segmented-control pattern so pages keep their own
 /// listener wiring without component-level coupling.
@@ -318,7 +463,7 @@ pub fn nav_row<T: 'static>(
     cx: &mut Context<T>,
     on_select: fn(&mut T, usize, &mut Context<T>),
 ) -> AnyElement {
-    let ink = if active { p.accent } else { p.ink_2 };
+    let ink = if active { p.accent_text } else { p.ink_2 };
     div()
         .id(ElementId::Name(format!("nav-{id}").into()))
         .flex()
@@ -332,7 +477,7 @@ pub fn nav_row<T: 'static>(
         .cursor_pointer()
         .when(active, |item| {
             item.bg(p.accent_soft)
-                .text_color(p.accent)
+                .text_color(p.accent_text)
                 .font_weight(FontWeight::MEDIUM)
         })
         .when(!active, |item| {
@@ -375,7 +520,9 @@ pub fn compact_nav_chip<T: 'static>(
         .rounded(px(RADIUS_SM))
         .text_size(px(TEXT_HINT))
         .cursor_pointer()
-        .when(active, |item| item.bg(p.accent_soft).text_color(p.accent))
+        .when(active, |item| {
+            item.bg(p.accent_soft).text_color(p.accent_text)
+        })
         .when(!active, |item| item.hover(|s| s.bg(p.fill)))
         .on_mouse_down(
             MouseButton::Left,
@@ -411,18 +558,47 @@ pub fn label_button(
 
 /// The shared modal frame: dimmed backdrop + centered surface card (440 px,
 /// radius XL, the usual elevated shadow).
-/// `content` holds title, body and action rows; clicks on the backdrop and
-/// the card itself are swallowed so the page behind is never hit.
+/// `content` holds title, body and action rows; clicks are swallowed so the
+/// page behind is never hit. Use [`modal_overlay_dismiss`] when clicking the
+/// backdrop should cancel a non-blocking confirmation.
 pub fn modal_overlay(id: &'static str, p: &Palette, content: gpui::Div) -> AnyElement {
+    modal_overlay_inner(id, p, content, None)
+}
+
+/// [`modal_overlay`] with a dismissible backdrop.
+pub fn modal_overlay_dismiss<F>(
+    id: &'static str,
+    p: &Palette,
+    content: gpui::Div,
+    on_dismiss: F,
+) -> AnyElement
+where
+    F: Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+{
+    modal_overlay_inner(id, p, content, Some(Box::new(on_dismiss)))
+}
+
+type ModalDismiss = Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>;
+
+fn modal_overlay_inner(
+    id: &'static str,
+    p: &Palette,
+    content: gpui::Div,
+    on_dismiss: Option<ModalDismiss>,
+) -> AnyElement {
     let _ = id;
-    div()
+    let backdrop = div()
         .absolute()
         .inset_0()
         .bg(gpui::black().opacity(0.35))
         .flex()
         .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {})
+        .justify_center();
+    let backdrop = match on_dismiss {
+        Some(handler) => backdrop.on_mouse_down(MouseButton::Left, handler),
+        None => backdrop.on_mouse_down(MouseButton::Left, |_, _, _| {}),
+    };
+    backdrop
         .child(
             div()
                 .w_full()

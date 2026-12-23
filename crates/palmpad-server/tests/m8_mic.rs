@@ -510,7 +510,9 @@ async fn mic_offer_requires_scope_and_available_virtual_mic() {
     let mut phone = pair(&server, &keys).await;
     let (_browser, offer_sdp) = BrowserOffer::new_mic().await;
 
-    // Default scopes exclude `mic`.
+    // New devices start with every scope; narrow it so this test still
+    // exercises the permission gate for `mic`.
+    server.state.set_scopes(&phone.device_id, &["text".into()]);
     match offer_mic(&mut phone, &offer_sdp, "mic-denied").await {
         ControlMessage::RtcError(error) => {
             assert_eq!(error.code, "permission");

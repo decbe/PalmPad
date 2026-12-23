@@ -3,7 +3,7 @@
 //! the bridge's event channel into the UI.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -15,8 +15,62 @@ use crate::bridge::{PairingBridge, ShellFocus, UiEvent};
 use crate::platform::Backend;
 use crate::platform::{hud_window::HudWindow, window_ctl};
 use crate::runtime::{self, Shell};
-use crate::ui::theme::apply_theme;
-use crate::ui::views::shell::{ShellView, ThemePref};
+use crate::ui::theme::{apply_theme, AccentTheme};
+use crate::ui::views::shell::{ShellView, Tab, ThemePref};
+
+// Console page shortcuts. Both modifiers are bound so the same keystroke
+// works on macOS (⌘) and Linux/Windows (Ctrl).
+gpui::actions!(
+    palmpad,
+    [
+        OpenTabOverview,
+        OpenTabDevices,
+        OpenTabSettings,
+        OpenTabApps,
+        OpenTabShortcuts,
+        OpenTabAudit,
+    ]
+);
+
+fn switch_tab(cx: &mut App, tab: Tab) {
+    let handle = cx.active_window().or_else(|| {
+        cx.try_global::<DesktopApp>()
+            .and_then(|desktop| desktop.main_window)
+    });
+    let Some(handle) = handle else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, _window, cx| {
+            let Some(view) = cx
+                .try_global::<DesktopApp>()
+                .and_then(|desktop| desktop.shell_view.clone())
+            else {
+                return;
+            };
+            view.update(cx, |shell, cx| shell.set_tab(tab, cx));
+        });
+    });
+}
+
+/// Bind Ctrl/⌘ + 1..6 to the six console pages.
+fn bind_tab_shortcuts(cx: &mut App) {
+    macro_rules! bind_tab {
+        ($ctrl:literal, $cmd:literal, $action:ident, $tab:expr) => {{
+            cx.bind_keys([
+                gpui::KeyBinding::new($ctrl, $action, None),
+                gpui::KeyBinding::new($cmd, $action, None),
+            ]);
+            cx.on_action(|_: &$action, cx| switch_tab(cx, $tab));
+        }};
+    }
+    bind_tab!("ctrl-1", "cmd-1", OpenTabOverview, Tab::Overview);
+    bind_tab!("ctrl-2", "cmd-2", OpenTabDevices, Tab::Devices);
+    bind_tab!("ctrl-3", "cmd-3", OpenTabSettings, Tab::Settings);
+    bind_tab!("ctrl-4", "cmd-4", OpenTabApps, Tab::Apps);
+    bind_tab!("ctrl-5", "cmd-5", OpenTabShortcuts, Tab::Shortcuts);
+    bind_tab!("ctrl-6", "cmd-6", OpenTabAudit, Tab::Audit);
+}
 
 /// Everything the UI needs, registered as a GPUI global.
 pub struct DesktopApp {
@@ -37,6 +91,12 @@ pub struct DesktopApp {
     pub main_window: Option<gpui::AnyWindowHandle>,
     pub shell_view: Option<Entity<ShellView>>,
     pub theme_pref: ThemePref,
+    pub accent_theme: AccentTheme,
+    pub sync_accent: bool,
+    /// Mirrors pushed to the tray menu on every refresh tick.
+    pub tray_online: Arc<AtomicUsize>,
+    pub tray_controlling: Arc<AtomicBool>,
+    pub tray_video_enabled: Arc<AtomicBool>,
     /// Last console geometry observed by the 1.5 s sampler; a change is only
     /// persisted once a second identical sample arrives (i.e. the user has
     /// stopped dragging for one interval).
@@ -71,6 +131,36 @@ pub fn control_owner_label(cx: &App) -> Option<String> {
     let desktop = cx.try_global::<DesktopApp>()?;
     let owner = desktop.shell.app_state.control_owner()?;
     Some(format!("控制中：{owner}"))
+}
+
+/// Open a local file or folder in the system file manager (used by the audit
+/// log's "打开所在目录" action). Only existing paths are launched.
+pub fn open_local_path(path: &std::path::Path) {
+    if !path.exists() {
+        tracing::warn!(path = %path.display(), "refusing to open a missing path");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("explorer");
+        command.arg(path);
+        command
+    };
+    if let Err(error) = command.spawn() {
+        tracing::warn!(%error, "cannot open local path");
+    }
 }
 
 pub fn open_browser(url: &str) {
@@ -108,15 +198,75 @@ impl DesktopApp {
             .unwrap_or(ThemePref::Auto)
     }
 
-    pub fn persist_theme(&mut self, pref: ThemePref) {
-        self.theme_pref = pref;
-        let mut settings = self.shell.settings();
+    pub fn load_accent_theme(settings: &palmpad_server::Settings) -> AccentTheme {
         settings
             .extra
-            .insert("desktop_theme".into(), serde_json::json!(pref.as_str()));
+            .get("desktop_accent")
+            .and_then(|value| value.as_str())
+            .and_then(AccentTheme::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn load_sync_accent(settings: &palmpad_server::Settings) -> bool {
+        settings
+            .extra
+            .get("sync_accent_to_phone")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn write_theme_settings(&mut self) {
+        let mut settings = self.shell.settings();
+        settings.extra.insert(
+            "desktop_theme".into(),
+            serde_json::json!(self.theme_pref.as_str()),
+        );
+        settings.extra.insert(
+            "desktop_accent".into(),
+            serde_json::json!(self.accent_theme.as_str()),
+        );
+        settings.extra.insert(
+            "sync_accent_to_phone".into(),
+            serde_json::json!(self.sync_accent),
+        );
         if let Err(error) = self.shell.store_settings(settings) {
             tracing::warn!(%error, "cannot persist the theme preference");
         }
+    }
+
+    /// Push the current accent (and appearance) to every live phone when the
+    /// user enabled sync. Older phones ignore the unknown config key.
+    pub fn broadcast_theme(&self) {
+        if !self.sync_accent {
+            return;
+        }
+        self.shell
+            .app_state
+            .broadcast(palmpad_core::ControlMessage::Config(palmpad_core::Config {
+                key: "theme".into(),
+                value: serde_json::json!({
+                    "accent": self.accent_theme.as_str(),
+                    "mode": self.theme_pref.as_str(),
+                }),
+            }));
+    }
+
+    pub fn persist_theme(&mut self, pref: ThemePref) {
+        self.theme_pref = pref;
+        self.write_theme_settings();
+        self.broadcast_theme();
+    }
+
+    pub fn persist_accent(&mut self, accent: AccentTheme) {
+        self.accent_theme = accent;
+        self.write_theme_settings();
+        self.broadcast_theme();
+    }
+
+    pub fn persist_sync_accent(&mut self, sync: bool) {
+        self.sync_accent = sync;
+        self.write_theme_settings();
+        self.broadcast_theme();
     }
 
     /// Handle one UI event on the main thread.
@@ -210,6 +360,37 @@ impl DesktopApp {
             UiEvent::ControlChanged => {
                 if let Some(view) = shell_view(cx) {
                     view.update(cx, |shell, cx| shell.refresh_control(cx));
+                }
+            }
+            UiEvent::ReclaimControlFromTray => {
+                if let Some(view) = shell_view(cx) {
+                    view.update(cx, |shell, cx| shell.reclaim_control(cx));
+                }
+            }
+            UiEvent::ToggleScreenShareFromTray => {
+                let (state, backend) = match cx.try_global::<DesktopApp>() {
+                    Some(desktop) => (
+                        desktop.shell.app_state.clone(),
+                        desktop.shell.app_state.video_backend(),
+                    ),
+                    None => return,
+                };
+                if let Some(backend) = backend {
+                    let next = !backend.status().enabled;
+                    backend.set_enabled(next);
+                    palmpad_server::rtc::on_sharing_changed(&state, next);
+                    if let Some(view) = shell_view(cx) {
+                        view.update(cx, |shell, cx| shell.refresh_live(cx));
+                    }
+                }
+            }
+            UiEvent::RotatePairingFromTray => {
+                let main = cx.try_global::<DesktopApp>().and_then(|d| d.main_window);
+                if let Some(handle) = main {
+                    window_ctl::show_and_focus(handle, cx);
+                }
+                if let Some(view) = shell_view(cx) {
+                    view.update(cx, |shell, cx| shell.rotate_pairing(cx));
                 }
             }
         }
@@ -345,11 +526,17 @@ pub fn run() -> anyhow::Result<()> {
 
     let hud_enabled = Arc::new(AtomicBool::new(shell.settings().input_hud.enabled));
     let tray_ready = Arc::new(AtomicBool::new(false));
+    let tray_online = Arc::new(AtomicUsize::new(0));
+    let tray_controlling = Arc::new(AtomicBool::new(false));
+    let tray_video_enabled = Arc::new(AtomicBool::new(false));
 
     if crate::tray::enabled() {
         let commands = crate::tray::TrayCommands {
             events: events_tx.clone(),
             hud_enabled: hud_enabled.clone(),
+            online: tray_online.clone(),
+            controlling: tray_controlling.clone(),
+            video_enabled: tray_video_enabled.clone(),
         };
         if let Err(error) = crate::tray::setup(commands) {
             tracing::warn!(
@@ -363,6 +550,8 @@ pub fn run() -> anyhow::Result<()> {
 
     let bind = shell.bind.clone();
     let theme_pref = DesktopApp::load_theme_pref(&shell.settings());
+    let accent_theme = DesktopApp::load_accent_theme(&shell.settings());
+    let sync_accent = DesktopApp::load_sync_accent(&shell.settings());
     let initial_console = shell.settings().console_window;
 
     crate::single_instance::bind({
@@ -380,12 +569,14 @@ pub fn run() -> anyhow::Result<()> {
     app.run(move |cx| {
         register_bundled_fonts(cx);
         gpui_kit::init(cx);
+        bind_tab_shortcuts(cx);
         apply_theme(
             match theme_pref {
                 ThemePref::Light => ThemeMode::Light,
                 ThemePref::Dark => ThemeMode::Dark,
                 ThemePref::Auto => ThemeMode::Light, // refined by system sync below
             },
+            accent_theme,
             cx,
         );
 
@@ -404,6 +595,11 @@ pub fn run() -> anyhow::Result<()> {
             main_window: None,
             shell_view: None,
             theme_pref,
+            accent_theme,
+            sync_accent,
+            tray_online: tray_online.clone(),
+            tray_controlling: tray_controlling.clone(),
+            tray_video_enabled: tray_video_enabled.clone(),
             console_observed: initial_console.bounds,
             console_persisted: initial_console,
             last_device_purge: std::time::Instant::now(),

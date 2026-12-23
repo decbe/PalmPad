@@ -1,18 +1,54 @@
 import { app } from "./state.svelte.js";
-import { type LocalPrefs, type ThemeMode } from "../storage";
+import { ACCENT_IDS, type AccentId, type LocalPrefs, type ThemeMode } from "../storage";
 
-export function applyTheme(mode: ThemeMode): void {
+export interface AccentOption {
+  id: AccentId;
+  label: string;
+  hint: string;
+  light: string;
+  dark: string;
+}
+
+export const ACCENTS: AccentOption[] = [
+  { id: "cupertino", label: "苹果蓝", hint: "清澈专业", light: "#0066CC", dark: "#409CFF" },
+  { id: "google", label: "晴空蓝", hint: "温和明亮", light: "#1A73E8", dark: "#8AB4F8" },
+  { id: "graphite", label: "石墨黑", hint: "极致单色", light: "#18181B", dark: "#F4F4F5" },
+  { id: "iris", label: "靛紫", hint: "紫蓝研发感", light: "#4F46E5", dark: "#818CF8" },
+  { id: "sage", label: "鼠尾草", hint: "柔和护眼", light: "#2D6A5A", dark: "#6FBFA6" },
+  { id: "teal", label: "海雾青", hint: "冷静通透", light: "#0E7490", dark: "#4CC9E0" },
+];
+
+export function effectiveDark(mode: ThemeMode): boolean {
+  if (mode === "dark") return true;
+  if (mode === "light") return false;
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  );
+}
+
+function updateChrome(mode: ThemeMode, accent: AccentId): void {
   if (typeof document === "undefined") return;
-  if (mode === "auto") {
-    document.documentElement.removeAttribute("data-theme");
-  } else {
-    document.documentElement.setAttribute("data-theme", mode);
-  }
+  const dark = effectiveDark(mode);
+  const google = accent === "google";
+  const bg = dark ? (google ? "#111318" : "#0B0B0C") : google ? "#F8F9FA" : "#F5F5F7";
+  const meta = document.getElementById("theme-color");
+  if (meta) meta.setAttribute("content", bg);
+}
+
+export function applyTheme(mode: ThemeMode, accent: AccentId = app.prefs.accent): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (mode === "auto") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", mode);
+  root.setAttribute("data-accent", (ACCENT_IDS as string[]).includes(accent) ? accent : "cupertino");
+  updateChrome(mode, accent);
 }
 
 export function savePrefs(next: LocalPrefs): void {
   app.prefs = next;
-  applyTheme(next.theme);
+  applyTheme(next.theme, next.accent);
   try {
     localStorage.setItem("palmpad.prefs", JSON.stringify(next));
   } catch {
@@ -51,6 +87,18 @@ export function spawnRipple(x: number, y: number, kind: "left" | "right" | "midd
   setTimeout(() => {
     app.ripples = app.ripples.filter((r) => r.id !== id);
   }, 450);
+}
+
+let coachTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Replay the first-run pad gesture coach card for four seconds. */
+export function showCoachAgain(): void {
+  app.coach = true;
+  if (coachTimer) clearTimeout(coachTimer);
+  coachTimer = setTimeout(() => {
+    app.coach = false;
+    coachTimer = null;
+  }, 4000);
 }
 
 export function openSheet(kind: "error" | "session"): void {

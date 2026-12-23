@@ -18,6 +18,28 @@ export function appendDictatedText(recognized: string): void {
   shell.haptic(8);
 }
 
+export function expandComposer(): void {
+  app.composerPanel = null;
+  app.composerExpanded = true;
+}
+
+export function collapseComposer(): void {
+  app.composerPanel = null;
+  app.composerExpanded = false;
+  app.textareaEl?.blur();
+}
+
+export function toggleAutoSend(): void {
+  shell.haptic(5);
+  app.autoSend = !app.autoSend;
+  app.notice = app.autoSend ? "自动发送已开启" : "已切换为手动上屏";
+}
+
+export function cancelDictation(): void {
+  shell.haptic(5);
+  app.dictation.cancel();
+}
+
 export function toggleDictation(): void {
   if (!app.connected || !app.client) {
     app.notice = "未连接电脑";
@@ -98,6 +120,7 @@ export function toggleKeyboard(): void {
 
 export function onComposerFocus(): void {
   app.composerPanel = null;
+  app.composerExpanded = true;
 }
 
 export function onComposerKeydown(event: KeyboardEvent): void {
@@ -118,6 +141,49 @@ export function openHistoryFromComposer(): void {
   app.composerPanel = null;
   app.historyOpen = true;
   app.client?.requestHistory(80);
+}
+
+/** Re-fill the composer from a history entry without sending it yet. */
+export function refillDraft(text: string): void {
+  app.text = text;
+  app.previewActive = text.trim().length > 0;
+  app.composerExpanded = true;
+  app.composerPanel = null;
+  syncTextareaHeight();
+  schedulePreview(150);
+  setTimeout(() => app.textareaEl?.focus({ preventScroll: true }), 60);
+}
+
+/** Re-send a history entry through the normal commit pipeline. */
+export async function resendText(text: string): Promise<void> {
+  if (!app.connected || !app.client || app.submitBusy) return;
+  if (input.inputBlocked()) return;
+  app.error = "";
+  app.submitBusy = true;
+  try {
+    const result = await app.client.commit(newId(), text, app.autoSend, []);
+    if (result.status !== "failed") {
+      app.counters.commits += 1;
+      app.notice = "已重新发送";
+      if (result.entryId !== undefined && result.at !== undefined) {
+        app.historyEntries = mergeEntries(app.historyEntries, [
+          {
+            id: result.entryId,
+            app: result.app ?? "",
+            text,
+            status: result.status,
+            at: result.at,
+          },
+        ]);
+      }
+    } else {
+      app.error = result.detail ?? "填入失败";
+    }
+  } catch (cause) {
+    app.error = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    app.submitBusy = false;
+  }
 }
 
 export function pickFiles(): void {
@@ -306,9 +372,28 @@ export async function submitDraft(force: boolean): Promise<void> {
   }
 }
 
+let dictationTimer: ReturnType<typeof setInterval> | null = null;
+function syncDictationTimer(state: string): void {
+  if (state === "recording") {
+    if (!dictationTimer) {
+      app.dictationSeconds = 0;
+      dictationTimer = setInterval(() => {
+        app.dictationSeconds += 1;
+      }, 1000);
+    }
+  } else {
+    if (dictationTimer) {
+      clearInterval(dictationTimer);
+      dictationTimer = null;
+    }
+    app.dictationSeconds = 0;
+  }
+}
+
 app.dictation = new DictationController({
   onState: (state) => {
     app.dictationState = state;
+    syncDictationTimer(state);
   },
   onText: (recognized) => {
     appendDictatedText(recognized);

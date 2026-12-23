@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     MAX_LABEL_LENGTH,
     MAX_SHORTCUTS,
@@ -31,11 +31,29 @@
     mods: ShortcutModifiers;
   }
 
+  interface Template {
+    label: string;
+    key: string;
+    mods: ShortcutModifiers;
+  }
+
+  const TEMPLATES: Template[] = [
+    { label: "终端新标签", key: "t", mods: { ctrl: true, alt: false, shift: true, meta: false } },
+    { label: "关闭窗口", key: "f4", mods: { ctrl: false, alt: true, shift: false, meta: false } },
+    { label: "关闭标签", key: "w", mods: { ctrl: true, alt: false, shift: false, meta: false } },
+    { label: "显示桌面", key: "d", mods: { ctrl: false, alt: false, shift: false, meta: true } },
+    { label: "页内查找", key: "f", mods: { ctrl: true, alt: false, shift: false, meta: false } },
+  ];
+
   // The sheet is mounted per open; snapshot the local list once as its draft.
   let draft = $state<ShortcutBinding[]>(
     untrack(() => shortcuts.map((item) => ({ ...item, mods: { ...item.mods } }))),
   );
   let form = $state<EditForm | null>(null);
+  let activeGroup = $state(0);
+  let formError = $state("");
+  let undoSnapshot = $state<ShortcutBinding[] | null>(null);
+  let undoTimer: ReturnType<typeof setTimeout> | null = null;
 
   const canConfirm = $derived(form !== null && isShortcutKey(form.key));
   const preview = $derived(
@@ -43,9 +61,16 @@
       ? formatShortcut({ key: form.key, mods: form.mods })
       : "",
   );
+  const previewKeys = $derived(preview ? preview.split(" + ") : []);
+
+  onDestroy(() => {
+    if (undoTimer) clearTimeout(undoTimer);
+  });
 
   function startAdd(): void {
     if (draft.length >= MAX_SHORTCUTS) return;
+    activeGroup = 0;
+    formError = "";
     form = {
       index: null,
       id: nextShortcutId(draft.map((item) => item.id)),
@@ -58,6 +83,11 @@
   function startEdit(index: number): void {
     const item = draft[index];
     if (!item) return;
+    const groupIndex = SHORTCUT_KEY_GROUPS.findIndex((group) =>
+      group.keys.some((option) => option.key === item.key),
+    );
+    activeGroup = Math.max(0, groupIndex);
+    formError = "";
     form = {
       index,
       id: item.id,
@@ -70,15 +100,43 @@
   function toggleMod(name: ShortcutModifierName): void {
     if (!form) return;
     form.mods[name] = !form.mods[name];
+    formError = "";
+  }
+
+  function applyTemplate(template: Template): void {
+    if (!form) return;
+    form.key = template.key;
+    form.mods = { ...template.mods };
+    formError = "";
+  }
+
+  function pickKey(key: string): void {
+    if (!form) return;
+    form.key = key;
+    formError = "";
   }
 
   function confirmForm(): void {
     if (!form || !isShortcutKey(form.key)) return;
+    const mods = normalizeShortcutMods(form.mods);
+    const duplicate = draft.some(
+      (item, index) =>
+        index !== form?.index &&
+        item.key === form?.key &&
+        item.mods.ctrl === mods.ctrl &&
+        item.mods.alt === mods.alt &&
+        item.mods.shift === mods.shift &&
+        item.mods.meta === mods.meta,
+    );
+    if (duplicate) {
+      formError = "已存在相同的快捷键组合";
+      return;
+    }
     const label = sanitizeShortcutLabel(form.label);
     const binding: ShortcutBinding = {
       id: form.id,
       key: form.key,
-      mods: normalizeShortcutMods(form.mods),
+      mods,
     };
     if (label) binding.label = label;
     if (form.index === null) {
@@ -88,12 +146,27 @@
       draft = draft.map((item, index) => (index === target ? binding : item));
     }
     form = null;
+    formError = "";
   }
 
   function removeAt(index: number): void {
     const target = draft[index];
     if (!target) return;
+    undoSnapshot = draft.map((item) => ({ ...item, mods: { ...item.mods } }));
     draft = draft.filter((_, itemIndex) => itemIndex !== index);
+    if (undoTimer) clearTimeout(undoTimer);
+    undoTimer = setTimeout(() => {
+      undoSnapshot = null;
+      undoTimer = null;
+    }, 3500);
+  }
+
+  function undoRemove(): void {
+    if (!undoSnapshot) return;
+    draft = undoSnapshot;
+    undoSnapshot = null;
+    if (undoTimer) clearTimeout(undoTimer);
+    undoTimer = null;
   }
 
   function removeFromForm(): void {
@@ -111,7 +184,16 @@
       })),
     );
   }
+
+  function onKeydown(event: KeyboardEvent): void {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    if (form) form = null;
+    else onClose();
+  }
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <div class="shortcuts-sheet" role="dialog" aria-modal="true" aria-label="自定义快捷键">
   <header class="shortcuts-head">
@@ -158,7 +240,32 @@
     >
       <div class="shortcut-form-scroll">
         <div class="shortcut-preview" class:empty={!preview}>
-          {preview || "选择按键后预览组合键"}
+          {#if previewKeys.length > 0}
+            <span class="keycap-row">
+              {#each previewKeys as part, index (index)}
+                {#if index > 0}<span class="keycap-plus">+</span>{/if}
+                <kbd class="keycap">{part}</kbd>
+              {/each}
+            </span>
+          {:else}
+            选择按键后预览组合键
+          {/if}
+        </div>
+
+        <div class="shortcut-templates">
+          <span class="shortcut-field-label">常用模板</span>
+          <div class="template-chips">
+            {#each TEMPLATES as template (template.label)}
+              <button
+                type="button"
+                class="template-chip"
+                title={formatShortcut({ key: template.key, mods: template.mods })}
+                onclick={() => applyTemplate(template)}
+              >
+                {template.label}
+              </button>
+            {/each}
+          </div>
         </div>
 
         <label class="shortcut-field">
@@ -192,19 +299,40 @@
           </div>
         </fieldset>
 
-        <label class="shortcut-field">
-          <span>目标键</span>
-          <select class="shortcut-select" bind:value={form.key}>
-            <option value="" disabled>选择按键</option>
-            {#each SHORTCUT_KEY_GROUPS as group (group.group)}
-              <optgroup label={group.group}>
-                {#each group.keys as option (option.key)}
-                  <option value={option.key}>{option.label}</option>
-                {/each}
-              </optgroup>
+        <div class="shortcut-field">
+          <span class="shortcut-field-label">目标键</span>
+          <div class="key-group-tabs" role="tablist" aria-label="按键分类">
+            {#each SHORTCUT_KEY_GROUPS as group, index (group.group)}
+              <button
+                type="button"
+                class="key-group-tab"
+                class:active={activeGroup === index}
+                role="tab"
+                aria-selected={activeGroup === index}
+                onclick={() => (activeGroup = index)}
+              >
+                {group.group}
+              </button>
             {/each}
-          </select>
-        </label>
+          </div>
+          <div class="keycap-grid" role="group" aria-label={`${SHORTCUT_KEY_GROUPS[activeGroup]?.group ?? ""}按键`}>
+            {#each SHORTCUT_KEY_GROUPS[activeGroup]?.keys ?? [] as option (option.key)}
+              <button
+                type="button"
+                class="keycap-btn"
+                class:selected={form.key === option.key}
+                aria-pressed={form.key === option.key}
+                onclick={() => pickKey(option.key)}
+              >
+                {option.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        {#if formError}
+          <p class="shortcut-form-error" role="alert">{formError}</p>
+        {/if}
       </div>
 
       <div class="shortcuts-foot">
@@ -237,9 +365,7 @@
               onclick={() => startEdit(index)}
             >
               <span class="shortcut-name">{item.label ?? formatShortcut(item)}</span>
-              {#if item.label}
-                <span class="shortcut-combo">{formatShortcut(item)}</span>
-              {/if}
+              <span class="shortcut-combo">{formatShortcut(item)}</span>
             </button>
             <button
               type="button"
@@ -261,9 +387,16 @@
         disabled={draft.length >= MAX_SHORTCUTS}
         onclick={startAdd}
       >
-        {draft.length >= MAX_SHORTCUTS ? "已达上限" : "＋ 添加快捷键"}
+        {draft.length >= MAX_SHORTCUTS ? "已达上限" : "添加快捷键"}
       </button>
     </div>
+
+    {#if undoSnapshot}
+      <div class="shortcut-undo-toast" role="status" aria-live="polite">
+        <span>已删除快捷键</span>
+        <button type="button" onclick={undoRemove}>撤销</button>
+      </div>
+    {/if}
 
     <div class="shortcuts-foot">
       <button type="button" class="ghost-btn" onclick={onClose}>取消</button>

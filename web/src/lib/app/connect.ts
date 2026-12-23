@@ -407,6 +407,24 @@ export async function connectTo(
               app.videoCursor = sanitizeVideoCursor(value);
             } else if (key === "shortcuts") {
               app.pcShortcuts = sanitizeShortcutConfig(value);
+            } else if (key === "theme" && value && typeof value === "object") {
+              if (app.prefs.followPcAccent) {
+                const record = value as Record<string, unknown>;
+                const accent =
+                  typeof record.accent === "string" &&
+                  (["cupertino", "google", "graphite", "iris", "sage", "teal"] as string[]).includes(
+                    record.accent,
+                  )
+                    ? (record.accent as typeof app.prefs.accent)
+                    : app.prefs.accent;
+                const mode =
+                  record.mode === "light" || record.mode === "dark" || record.mode === "auto"
+                    ? record.mode
+                    : app.prefs.theme;
+                if (accent !== app.prefs.accent || mode !== app.prefs.theme) {
+                  shell.savePrefs({ ...app.prefs, accent, theme: mode });
+                }
+              }
             }
           },
         },

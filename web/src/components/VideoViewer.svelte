@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
 
   import type { RtcPhase } from "../lib/rtcSession";
+  import { closeVideo, toggleVideo } from "../lib/app/rtcMedia.js";
   import {
     GRIP_TAP_SLOP,
     fitContain,
@@ -759,10 +760,18 @@
       hideLoupe();
     };
   });
+
+  async function retryVideo(): Promise<void> {
+    closeVideo();
+    await toggleVideo();
+  }
 </script>
 
 <section class="video-backdrop" aria-label="屏幕画面">
-  <div class="video-frame" bind:this={frameEl} style={`aspect-ratio:${aspect}`}>
+  <div class="video-frame" class:waiting={phase !== "playing"} bind:this={frameEl} style={`aspect-ratio:${aspect}`}>
+    {#if phase !== "playing"}
+      <div class="video-skeleton" aria-hidden="true"><span></span></div>
+    {/if}
     <div class="video-stage" bind:this={stageEl}>
       <video
         bind:this={videoEl}
@@ -800,8 +809,14 @@
       {/if}
     </div>
     {#if phase !== "playing"}
-      <div class="video-status" role="status">
-        {phase === "failed" ? (detail || "屏幕连接失败") : "正在连接屏幕…"}
+      <div class="video-status" class:failed={phase === "failed"} role="status">
+        {#if phase === "failed"}
+          <span class="video-status-text">{detail || "屏幕连接失败"}</span>
+          <span class="video-status-hint">请确认电脑端已开启屏幕共享，然后重试</span>
+          <button type="button" class="video-retry-btn" onclick={() => void retryVideo()}>重试</button>
+        {:else}
+          <span class="video-status-text">正在连接屏幕…</span>
+        {/if}
       </div>
     {/if}
   </div>
