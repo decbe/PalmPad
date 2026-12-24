@@ -1,44 +1,38 @@
-//! Linux virtual microphone backed by PipeWire (`pw-loopback` + `pw-cat`).
+//! Linux virtual microphone backed by PipeWire (`pw-loopback` + a singleton
+//! `pw-cat` output pump).
 //!
-//! The persistent `Audio/Source` node (default `palmpad_mic`, description
-//! "PalmPad 手机麦克风") is created once by [`PipeWireVirtualMic::start`] and
-//! lives as long as the returned handle. Each phone-mic RTC session opens a
-//! short-lived feed: `pw-cat --playback --raw ... -` reads raw s16le PCM from
-//! stdin. PipeWire 1.4.x ignores a filename operand in raw mode, so the PCM
-//! must go through the pipe (`-`).
+//! Probing is lazy: constructing the controller only checks that the helper
+//! binaries exist. The PipeWire `Audio/Source` node (`palmpad_mic`,
+//! "PalmPad 手机麦克风") and the single `pw-cat` writer are started by
+//! [`PipeWireVirtualMic::ensure_started`] and stopped by
+//! [`PipeWireVirtualMic::stop`], driven by the server's microphone lifecycle.
 //!
-//! `write` is non-blocking: frames go into a small bounded queue drained by an
-//! owner thread. Backpressure drops the oldest queued frames instead of
-//! stalling the RTC pump.
+//! Multiple phone sessions never spawn competing `pw-cat` processes. A single
+//! long-lived owner thread owns both helpers, writes one 20 ms frame every tick
+//! from a shared soft jitter buffer, fills silence on underrun, and applies
+//! 5 ms fades at start/stop/epoch switches so downstream applications see a
+//! continuous physical-microphone-like source. Writers carry an `epoch`; a
+//! stale epoch (after a device takeover) is silently discarded.
 //!
-//! Child processes are always spawned by a long-lived owner thread (one for
-//! the persistent `pw-loopback`, one per feed for `pw-cat`) and ask Linux to
-//! SIGKILL them on parent-thread death (`PR_SET_PDEATHSIG`). `PDEATHSIG` is
-//! bound to the *spawning thread*, not the process: spawning from a short-lived
-//! tokio blocking-pool thread would kill `pw-cat` when that pool thread goes
-//! idle after ~10 s. The owner threads stay alive for the lifetime of the
-//! source/feed and kill and reap their child on stop/drop; the kernel signal
-//! covers a crash of the whole process. `open()` therefore returns only after
-//! the feed's owner thread has spawned and probed `pw-cat`.
-//!
-//! Limitations: sessions opened concurrently all feed the same `palmpad_mic`
-//! source and therefore mix; two processes using the default names (for
-//! example the desktop shell and a CLI built with `--features audio`) would
-//! create duplicate PipeWire nodes. The 150 ms startup probe only confirms a
-//! helper did not exit immediately; later failures surface through
-//! `available()` and `write()`.
+//! Child processes are spawned by the long-lived owner thread and use
+//! `PR_SET_PDEATHSIG` so a process crash reaps them. If `pw-cat` exits while
+//! the node should stay running it is restarted with 250 ms → 1 s → 3 s
+//! backoff, then the node enters `Error`. A non-blocking `flock` on
+//! `$XDG_RUNTIME_DIR/palmpad-mic.lock` prevents duplicate default node names
+//! when the desktop shell and CLI both run with audio support.
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::{AudioFormat, AudioSink, MediaError, VirtualMic};
+use crate::{AudioFormat, AudioSink, MediaError, VirtualMic, VirtualMicNodeState};
 
 /// Default PipeWire `Audio/Source` node name exposed to applications.
 pub const VIRTUAL_MIC_SOURCE: &str = "palmpad_mic";
@@ -49,12 +43,14 @@ pub const VIRTUAL_MIC_DESCRIPTION: &str = "PalmPad 手机麦克风";
 
 /// How long to watch a freshly spawned helper before accepting it as running.
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
-/// 12 × 20 ms = 240 ms of PCM buffered for the feed writer. Beyond this the
-/// oldest frames are dropped so a blocked PipeWire graph cannot add latency or
-/// block the RTC pump.
-const MAX_QUEUED_FRAMES: usize = 12;
-/// How often an owner thread checks whether its child exited on its own.
-const OWNER_POLL: Duration = Duration::from_millis(50);
+/// Target pre-buffer depth before starting playback (40 ms).
+const TARGET_BUFFER_FRAMES: usize = 2;
+/// Hard bound (8 × 20 ms = 160 ms) before dropping the oldest queued frames.
+const MAX_QUEUED_FRAMES: usize = 8;
+/// Fade-in/out length in samples (5 ms at 48 kHz).
+const RAMP_SAMPLES: usize = 240;
+/// How often the owner thread checks its children for unexpected exits.
+const TICK: Duration = Duration::from_millis(20);
 
 fn command_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -63,13 +59,16 @@ fn command_in_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn loopback_args(source_name: &str, feed_name: &str) -> Vec<String> {
+fn loopback_args(source_name: &str, feed_name: &str, description: &str) -> Vec<String> {
     vec![
         "--name".into(),
         source_name.into(),
         "--channels".into(),
         "1".into(),
-        "--channel-map".into(),
+        // PipeWire 1.0.x (Ubuntu 24.04) prints `--channel-map` in --help but
+        // rejects the long option in getopt_long; the short `-m` works on
+        // both 1.0.x and newer PipeWire.
+        "-m".into(),
         "[ MONO ]".into(),
         "--capture-props".into(),
         format!(
@@ -79,16 +78,18 @@ fn loopback_args(source_name: &str, feed_name: &str) -> Vec<String> {
         "--playback-props".into(),
         format!(
             "media.class=Audio/Source node.name={source_name} \
-             node.description=\"{VIRTUAL_MIC_DESCRIPTION}\" audio.position=[MONO]"
+             node.description=\"{description}\" audio.position=[MONO]"
         ),
     ]
 }
 
-fn feed_args(format: AudioFormat, feed_name: &str) -> Vec<String> {
+fn feed_args(format: AudioFormat, feed_name: &str, raw_flag: bool) -> Vec<String> {
     let latency_ms = format.frame_ms.max(1);
-    vec![
-        "--playback".into(),
-        "--raw".into(),
+    let mut args = vec!["--playback".to_owned()];
+    if raw_flag {
+        args.push("--raw".into());
+    }
+    args.extend([
         "--format".into(),
         "s16".into(),
         "--rate".into(),
@@ -100,13 +101,11 @@ fn feed_args(format: AudioFormat, feed_name: &str) -> Vec<String> {
         "--target".into(),
         feed_name.into(),
         "-".into(),
-    ]
+    ]);
+    args
 }
 
 /// Ask Linux to SIGKILL the child when the *spawning thread* exits.
-///
-/// Callers must invoke [`spawn_probed`] from a long-lived owner thread; see
-/// the module documentation.
 #[cfg(target_os = "linux")]
 fn install_parent_death_signal(command: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -136,9 +135,6 @@ fn drain_stderr(mut stderr: impl Read) {
     while matches!(stderr.read(&mut buffer), Ok(read) if read > 0) {}
 }
 
-/// Spawn a helper on the calling (long-lived owner) thread, probe it for the
-/// startup window and arrange stderr draining. `PDEATHSIG` binds to the calling
-/// thread, so never call this from a short-lived pool thread.
 fn spawn_probed(mut command: Command, label: &str) -> Result<Child, MediaError> {
     install_parent_death_signal(&mut command);
     command.stderr(Stdio::piped());
@@ -177,92 +173,319 @@ fn spawn_probed(mut command: Command, label: &str) -> Result<Child, MediaError> 
     }
 }
 
-/// Persistent PipeWire virtual microphone source (`Audio/Source`).
+fn state_code(state: VirtualMicNodeState) -> u8 {
+    match state {
+        VirtualMicNodeState::Unsupported => 0,
+        VirtualMicNodeState::Stopped => 1,
+        VirtualMicNodeState::Starting => 2,
+        VirtualMicNodeState::Running => 3,
+        VirtualMicNodeState::Degraded => 4,
+        VirtualMicNodeState::Error => 5,
+    }
+}
+
+fn state_from_code(code: u8) -> VirtualMicNodeState {
+    match code {
+        0 => VirtualMicNodeState::Unsupported,
+        2 => VirtualMicNodeState::Starting,
+        3 => VirtualMicNodeState::Running,
+        4 => VirtualMicNodeState::Degraded,
+        5 => VirtualMicNodeState::Error,
+        _ => VirtualMicNodeState::Stopped,
+    }
+}
+
+/// Shared soft jitter buffer between writers and the singleton output pump.
+struct PumpState {
+    active_epoch: Option<u64>,
+    frames: VecDeque<(u64, Vec<i16>)>,
+    stop: bool,
+    dropped: u64,
+}
+
+struct SharedPump {
+    state: Mutex<PumpState>,
+}
+
+impl SharedPump {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PumpState {
+                active_epoch: None,
+                frames: VecDeque::with_capacity(MAX_QUEUED_FRAMES),
+                stop: false,
+                dropped: 0,
+            }),
+        }
+    }
+}
+
+/// Pure clock producing one 20 ms PCM frame per tick from the shared queue.
+/// Kept independent of processes so ramp/silence behavior is unit-testable.
+struct PumpClock {
+    last_epoch: Option<u64>,
+    was_speaking: bool,
+    last_sample: i16,
+}
+
+impl PumpClock {
+    fn new() -> Self {
+        Self {
+            last_epoch: None,
+            was_speaking: false,
+            last_sample: 0,
+        }
+    }
+
+    fn render(&mut self, state: &mut PumpState, frame_len: usize) -> Vec<i16> {
+        let mut out = vec![0i16; frame_len];
+        let target = state.active_epoch;
+        if target != self.last_epoch {
+            // Drop frames from the stale epoch; fade out the previous owner's
+            // last sample instead of cutting hard to zero.
+            state.frames.retain(|(epoch, _)| Some(*epoch) == target);
+            self.last_epoch = target;
+            if self.was_speaking {
+                apply_decay(&mut out, self.last_sample, RAMP_SAMPLES);
+                self.was_speaking = false;
+                self.last_sample = 0;
+                return out;
+            }
+            self.was_speaking = false;
+            self.last_sample = 0;
+        }
+        if !self.was_speaking && state.frames.len() < TARGET_BUFFER_FRAMES {
+            // Pre-buffer two frames (40 ms) before first playback so the
+            // opening word does not stutter.
+            return out;
+        }
+        if let Some((epoch, frame)) = state.frames.pop_front() {
+            if Some(epoch) == target {
+                let copy = frame.len().min(frame_len);
+                out[..copy].copy_from_slice(&frame[..copy]);
+                if !self.was_speaking {
+                    apply_fade_in(&mut out, RAMP_SAMPLES);
+                    self.was_speaking = true;
+                }
+                self.last_sample = *out.last().unwrap_or(&0);
+            }
+        } else if self.was_speaking {
+            // Comfort silence / PLC after a brief underrun.
+            apply_decay(&mut out, self.last_sample, RAMP_SAMPLES);
+            self.was_speaking = false;
+            self.last_sample = 0;
+        }
+        out
+    }
+}
+
+fn apply_fade_in(frame: &mut [i16], ramp: usize) {
+    let ramp = ramp.min(frame.len()).max(1);
+    for (index, sample) in frame[..ramp].iter_mut().enumerate() {
+        let gain = (index + 1) as f32 / ramp as f32;
+        *sample = (*sample as f32 * gain).round() as i16;
+    }
+}
+
+fn apply_decay(frame: &mut [i16], last_sample: i16, ramp: usize) {
+    let ramp = ramp.min(frame.len()).max(1);
+    for (index, sample) in frame[..ramp].iter_mut().enumerate() {
+        let gain = (ramp - 1 - index) as f32 / ramp as f32;
+        *sample = (last_sample as f32 * gain).round() as i16;
+    }
+}
+
+fn enqueue_frame(
+    pump: &SharedPump,
+    epoch: u64,
+    samples: &[i16],
+    writer_stopped: bool,
+) -> Result<(), MediaError> {
+    if writer_stopped {
+        return Err(MediaError::Device("virtual mic writer stopped".into()));
+    }
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let mut state = pump.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.stop {
+        return Err(MediaError::Device("virtual microphone node stopped".into()));
+    }
+    if state.active_epoch != Some(epoch) {
+        // A stale writer (preempted owner) is silently discarded.
+        return Ok(());
+    }
+    while state.frames.len() >= MAX_QUEUED_FRAMES {
+        // Prefer dropping old frames; keep the newest audio timely.
+        state.frames.pop_front();
+        state.dropped = state.dropped.saturating_add(1);
+    }
+    state.frames.push_back((epoch, samples.to_vec()));
+    Ok(())
+}
+
+struct WriterHandle {
+    pump: Arc<SharedPump>,
+    epoch: u64,
+    format: AudioFormat,
+    stopped: bool,
+}
+
+impl AudioSink for WriterHandle {
+    fn format(&self) -> AudioFormat {
+        self.format
+    }
+
+    fn write(&mut self, samples: &[i16]) -> Result<(), MediaError> {
+        enqueue_frame(&self.pump, self.epoch, samples, self.stopped)
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        self.pump
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped
+    }
+}
+
+impl Drop for WriterHandle {
+    fn drop(&mut self) {
+        self.stopped = true;
+    }
+}
+
+struct ChildPipe {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl ChildPipe {
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_cat(feed_name: &str, format: AudioFormat) -> Result<ChildPipe, MediaError> {
+    let raw_flag = crate::linux::pw_supports_raw_flag("pw-cat");
+    let mut command = Command::new("pw-cat");
+    command
+        .args(feed_args(format, feed_name, raw_flag))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut child = spawn_probed(command, "pw-cat")?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(MediaError::Device("pw-cat has no stdin".into()));
+    };
+    Ok(ChildPipe { child, stdin })
+}
+
+fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+    }
+}
+
+fn open_lock_file(path: &Path) -> (bool, Option<File>) {
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+    else {
+        return (true, None);
+    };
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        (true, Some(file))
+    } else {
+        (false, None)
+    }
+}
+
+fn acquire_node_lock() -> (bool, Option<File>) {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    open_lock_file(&dir.join("palmpad-mic.lock"))
+}
+
+struct RunningNode {
+    stop: Arc<AtomicBool>,
+    owner: JoinHandle<()>,
+}
+
+/// Lazy PipeWire virtual microphone controller.
 pub struct PipeWireVirtualMic {
-    alive: Arc<AtomicBool>,
+    supported: bool,
     source_name: String,
     feed_name: String,
-    stop: Mutex<Option<mpsc::SyncSender<()>>>,
-    owner: Mutex<Option<JoinHandle<()>>>,
+    runtime: Mutex<Option<RunningNode>>,
+    state: Arc<AtomicU8>,
+    detail: Arc<Mutex<Option<String>>>,
+    pump: Arc<SharedPump>,
 }
 
 impl PipeWireVirtualMic {
-    /// Start the persistent source using the default PalmPad node names.
-    pub fn start() -> Result<Self, MediaError> {
-        Self::start_with_names(VIRTUAL_MIC_SOURCE, VIRTUAL_MIC_FEED)
-    }
-
-    fn start_with_names(source_name: &str, feed_name: &str) -> Result<Self, MediaError> {
+    /// Probe capabilities without spawning any helper process.
+    pub fn probe() -> Result<Self, MediaError> {
         if command_in_path("pw-loopback").is_none() || command_in_path("pw-cat").is_none() {
             return Err(MediaError::Unsupported);
         }
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), MediaError>>(1);
-        let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
-        let alive = Arc::new(AtomicBool::new(false));
-        let owner_alive = alive.clone();
-        let source_owned = source_name.to_owned();
-        let feed_owned = feed_name.to_owned();
-        let owner = std::thread::Builder::new()
-            .name("palmpad-mic-loopback".into())
-            .spawn(move || {
-                let mut command = Command::new("pw-loopback");
-                command
-                    .args(loopback_args(&source_owned, &feed_owned))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null());
-                let mut child = match spawn_probed(command, "pw-loopback") {
-                    Ok(child) => child,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
-                owner_alive.store(true, Ordering::Relaxed);
-                if ready_tx.send(Ok(())).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    owner_alive.store(false, Ordering::Relaxed);
-                    return;
-                }
-                loop {
-                    match stop_rx.recv_timeout(OWNER_POLL) {
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-                    match child.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) => {}
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                owner_alive.store(false, Ordering::Relaxed);
-            })
-            .map_err(|error| MediaError::Device(format!("cannot start loopback owner: {error}")))?;
+        Ok(Self {
+            supported: true,
+            source_name: VIRTUAL_MIC_SOURCE.to_owned(),
+            feed_name: VIRTUAL_MIC_FEED.to_owned(),
+            runtime: Mutex::new(None),
+            state: Arc::new(AtomicU8::new(state_code(VirtualMicNodeState::Stopped))),
+            detail: Arc::new(Mutex::new(None)),
+            pump: Arc::new(SharedPump::new()),
+        })
+    }
 
-        let ready = match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(ready) => ready,
-            Err(_) => {
-                let _ = stop_tx.send(());
-                let _ = owner.join();
-                return Err(MediaError::Device(
-                    "pw-loopback owner thread did not start".into(),
-                ));
-            }
+    /// Legacy eager start: probe + ensure the node is running.
+    pub fn start() -> Result<Self, MediaError> {
+        let mic = Self::probe()?;
+        mic.ensure_started()?;
+        Ok(mic)
+    }
+
+    /// Legacy test constructor with custom default node names.
+    pub fn start_with_names(source_name: &str, feed_name: &str) -> Result<Self, MediaError> {
+        let base = Self::probe()?;
+        let mic = Self {
+            supported: base.supported,
+            source_name: source_name.to_owned(),
+            feed_name: feed_name.to_owned(),
+            runtime: Mutex::new(None),
+            state: base.state.clone(),
+            detail: base.detail.clone(),
+            pump: base.pump.clone(),
         };
-        match ready {
-            Ok(()) => Ok(Self {
-                alive,
-                source_name: source_name.to_owned(),
-                feed_name: feed_name.to_owned(),
-                stop: Mutex::new(Some(stop_tx)),
-                owner: Mutex::new(Some(owner)),
-            }),
-            Err(error) => {
-                let _ = owner.join();
-                Err(error)
-            }
-        }
+        mic.ensure_started()?;
+        Ok(mic)
+    }
+
+    fn set_state(&self, state: VirtualMicNodeState, detail: Option<String>) {
+        *self.detail.lock().unwrap_or_else(|e| e.into_inner()) = detail;
+        self.state.store(state_code(state), Ordering::Release);
+    }
+
+    fn state(&self) -> VirtualMicNodeState {
+        state_from_code(self.state.load(Ordering::Acquire))
     }
 
     /// The PipeWire node name applications select as a microphone.
@@ -271,279 +494,338 @@ impl PipeWireVirtualMic {
     }
 }
 
+struct OwnerArgs {
+    source_name: String,
+    feed_name: String,
+    format: AudioFormat,
+    stop: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+    detail: Arc<Mutex<Option<String>>>,
+    pump: Arc<SharedPump>,
+}
+
+fn owner_main(args: OwnerArgs, ready: std::sync::mpsc::SyncSender<Result<(), MediaError>>) {
+    let OwnerArgs {
+        source_name,
+        feed_name,
+        format,
+        stop,
+        state,
+        detail,
+        pump,
+    } = args;
+    let set_state = |next: VirtualMicNodeState, detail_text: Option<String>| {
+        *detail.lock().unwrap_or_else(|e| e.into_inner()) = detail_text;
+        state.store(state_code(next), Ordering::Release);
+    };
+
+    {
+        let mut guard = pump.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = false;
+        guard.frames.clear();
+        guard.dropped = 0;
+    }
+
+    // One lock guard or suffixed names avoid duplicate default nodes.
+    let (primary_free, lock_file) = acquire_node_lock();
+    let (source, feed, description) = if primary_free {
+        (source_name, feed_name, VIRTUAL_MIC_DESCRIPTION.to_owned())
+    } else {
+        let pid = std::process::id();
+        (
+            format!("{source_name}_{pid}"),
+            format!("{feed_name}_{pid}"),
+            format!("{VIRTUAL_MIC_DESCRIPTION} ({pid})"),
+        )
+    };
+    let _lock = lock_file;
+
+    let mut command = Command::new("pw-loopback");
+    command
+        .args(loopback_args(&source, &feed, &description))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let mut loopback = match spawn_probed(command, "pw-loopback") {
+        Ok(child) => child,
+        Err(error) => {
+            set_state(VirtualMicNodeState::Error, Some(error.to_string()));
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    set_state(VirtualMicNodeState::Starting, None);
+
+    let frame_samples = format.samples_per_frame().max(1);
+    let mut clock = PumpClock::new();
+    let mut restarts = 0usize;
+    let mut ready_sent = false;
+    let result: Result<(), String> = 'pump: loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        let mut cat = match spawn_cat(&feed, format) {
+            Ok(cat) => cat,
+            Err(error) => {
+                break Err(error.to_string());
+            }
+        };
+        set_state(VirtualMicNodeState::Running, None);
+        let cat_started = Instant::now();
+        let mut first_ready = true;
+        let mut next_tick = Instant::now();
+        let last_write_error: Option<String>;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                cat.kill();
+                break 'pump Ok(());
+            }
+            if pump.state.lock().unwrap_or_else(|e| e.into_inner()).stop {
+                cat.kill();
+                break 'pump Ok(());
+            }
+            match loopback.try_wait() {
+                Ok(Some(status)) => {
+                    cat.kill();
+                    break 'pump Err(format!("pw-loopback exited ({status})"));
+                }
+                Err(error) => {
+                    cat.kill();
+                    break 'pump Err(format!("pw-loopback status failed: {error}"));
+                }
+                Ok(None) => {}
+            }
+            let frame = {
+                let mut guard = pump.state.lock().unwrap_or_else(|e| e.into_inner());
+                clock.render(&mut guard, frame_samples)
+            };
+            let mut bytes = Vec::with_capacity(frame.len() * 2);
+            for sample in &frame {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            if let Err(error) = cat.stdin.write_all(&bytes) {
+                last_write_error = Some(error.to_string());
+                cat.kill();
+                break;
+            }
+            if first_ready {
+                first_ready = false;
+                ready_sent = true;
+                let _ = ready.send(Ok(()));
+            }
+            match cat.child.try_wait() {
+                Ok(Some(status)) => {
+                    cat.kill();
+                    last_write_error = Some(format!("pw-cat exited ({status})"));
+                    break;
+                }
+                Err(error) => {
+                    cat.kill();
+                    last_write_error = Some(format!("pw-cat status failed: {error}"));
+                    break;
+                }
+                Ok(None) => {}
+            }
+            next_tick += TICK;
+            let now = Instant::now();
+            if next_tick + Duration::from_millis(40) < now {
+                next_tick = now;
+            }
+            sleep_interruptible(&stop, next_tick.saturating_duration_since(now));
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        // Unexpected pw-cat exit: restart with 250 ms → 1 s → 3 s backoff.
+        if cat_started.elapsed() >= Duration::from_secs(10) {
+            restarts = 0;
+        }
+        if restarts >= 3 {
+            break Err(last_write_error.unwrap_or_else(|| "pw-cat exited".into()));
+        }
+        let backoff = [250u64, 1_000, 3_000][restarts.min(2)];
+        let detail_text = last_write_error.unwrap_or_else(|| "pw-cat exited".into());
+        set_state(
+            VirtualMicNodeState::Degraded,
+            Some(format!("{detail_text}; restarting in {backoff}ms")),
+        );
+        restarts += 1;
+        sleep_interruptible(&stop, Duration::from_millis(backoff));
+    };
+
+    let _ = loopback.kill();
+    let _ = loopback.wait();
+    {
+        let mut guard = pump.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.frames.clear();
+        guard.active_epoch = None;
+    }
+    match result {
+        Ok(()) => {
+            if !ready_sent {
+                let _ = ready.send(Err(MediaError::Device(
+                    "virtual microphone stopped before starting".into(),
+                )));
+            }
+            set_state(VirtualMicNodeState::Stopped, None);
+        }
+        Err(error) => {
+            eprintln!("palmpad virtual microphone node failed: {error}");
+            if !ready_sent {
+                let _ = ready.send(Err(MediaError::Device(error.clone())));
+            }
+            set_state(VirtualMicNodeState::Error, Some(error));
+        }
+    }
+}
+
 impl VirtualMic for PipeWireVirtualMic {
     fn name(&self) -> &'static str {
         "pipewire (pw-loopback)"
     }
 
+    fn supported(&self) -> bool {
+        self.supported
+    }
+
     fn available(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        self.is_running()
+    }
+
+    fn node_state(&self) -> VirtualMicNodeState {
+        self.state()
+    }
+
+    fn ensure_started(&self) -> Result<(), MediaError> {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if runtime.is_some() {
+            if self.state() != VirtualMicNodeState::Error {
+                return Ok(());
+            }
+            // The owner thread already exited after exhausting its restart
+            // budget; reap it before spawning a fresh node for new demand.
+            if let Some(dead) = runtime.take() {
+                let _ = dead.owner.join();
+            }
+        }
+        if !self.supported {
+            self.set_state(VirtualMicNodeState::Unsupported, None);
+            return Err(MediaError::Unsupported);
+        }
+        self.set_state(VirtualMicNodeState::Starting, None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), MediaError>>(1);
+        let args = OwnerArgs {
+            source_name: self.source_name.clone(),
+            feed_name: self.feed_name.clone(),
+            format: AudioFormat::VOICE,
+            stop: stop.clone(),
+            state: self.state.clone(),
+            detail: self.detail.clone(),
+            pump: self.pump.clone(),
+        };
+        let owner = std::thread::Builder::new()
+            .name("palmpad-mic-owner".into())
+            .spawn(move || owner_main(args, ready_tx))
+            .map_err(|error| {
+                self.set_state(
+                    VirtualMicNodeState::Error,
+                    Some(format!("cannot start mic owner: {error}")),
+                );
+                MediaError::Device(format!("cannot start mic owner: {error}"))
+            })?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {
+                *runtime = Some(RunningNode { stop, owner });
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                let _ = owner.join();
+                *runtime = None;
+                Err(error)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = owner.join();
+                *runtime = None;
+                let error = MediaError::Device("virtual microphone owner did not start".into());
+                self.set_state(VirtualMicNodeState::Error, Some(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    fn stop(&self) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(node) = runtime.take() else {
+            return;
+        };
+        node.stop.store(true, Ordering::Relaxed);
+        {
+            let mut guard = self.pump.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            guard.frames.clear();
+            guard.active_epoch = None;
+        }
+        let _ = node.owner.join();
+        if self.state() != VirtualMicNodeState::Error {
+            self.set_state(VirtualMicNodeState::Stopped, None);
+        }
+    }
+
+    fn set_active_epoch(&self, epoch: Option<u64>) {
+        let mut guard = self.pump.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active_epoch == epoch {
+            return;
+        }
+        guard.active_epoch = epoch;
+        guard
+            .frames
+            .retain(|(frame_epoch, _)| Some(*frame_epoch) == epoch);
+    }
+
+    fn detail(&self) -> Option<String> {
+        self.detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSink>, MediaError> {
-        if !self.available() {
+        let epoch = {
+            let mut guard = self.pump.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.active_epoch.is_none() {
+                guard.active_epoch = Some(0);
+            }
+            guard.active_epoch.unwrap_or(0)
+        };
+        self.open_writer(format, epoch)
+    }
+
+    fn open_writer(
+        &self,
+        format: AudioFormat,
+        epoch: u64,
+    ) -> Result<Box<dyn AudioSink>, MediaError> {
+        if format.sample_rate == 0 || format.channels == 0 {
+            return Err(MediaError::Device("invalid audio format".into()));
+        }
+        if !self.is_running() {
             return Err(MediaError::Device(
                 "virtual microphone source is not running".into(),
             ));
         }
-        if format.sample_rate == 0 || format.channels == 0 {
-            return Err(MediaError::Device("invalid audio format".into()));
-        }
-        let mut command = Command::new("pw-cat");
-        command
-            .args(feed_args(format, &self.feed_name))
-            .stdout(Stdio::null());
-        let feed = open_feed_with_command(command, "pw-cat", format)?;
-        Ok(Box::new(feed))
+        Ok(Box::new(WriterHandle {
+            pump: self.pump.clone(),
+            epoch,
+            format,
+            stopped: false,
+        }))
     }
 }
 
 impl Drop for PipeWireVirtualMic {
-    fn drop(&mut self) {
-        if let Ok(mut stop) = self.stop.lock() {
-            if let Some(tx) = stop.take() {
-                let _ = tx.send(());
-            }
-        }
-        if let Ok(mut owner) = self.owner.lock() {
-            if let Some(handle) = owner.take() {
-                let _ = handle.join();
-            }
-        }
-        self.alive.store(false, Ordering::Relaxed);
-    }
-}
-
-struct FeedState {
-    frames: VecDeque<Vec<i16>>,
-    stop: bool,
-    error: Option<String>,
-    exited: Option<String>,
-    dropped: u64,
-}
-
-impl FeedState {
-    fn new() -> Self {
-        Self {
-            frames: VecDeque::with_capacity(MAX_QUEUED_FRAMES),
-            stop: false,
-            error: None,
-            exited: None,
-            dropped: 0,
-        }
-    }
-}
-
-type SharedFeedState = Arc<(Mutex<FeedState>, Condvar)>;
-
-fn enqueue_frame(state: &SharedFeedState, samples: &[i16]) -> Result<(), MediaError> {
-    let (lock, wake) = &**state;
-    let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-    if guard.stop {
-        return Err(MediaError::Device("virtual mic feed stopped".into()));
-    }
-    if let Some(exited) = &guard.exited {
-        return Err(MediaError::Device(exited.clone()));
-    }
-    if let Some(error) = &guard.error {
-        return Err(MediaError::Device(format!(
-            "virtual mic feed write failed: {error}"
-        )));
-    }
-    if samples.is_empty() {
-        return Ok(());
-    }
-    while guard.frames.len() >= MAX_QUEUED_FRAMES {
-        guard.frames.pop_front();
-        guard.dropped = guard.dropped.saturating_add(1);
-    }
-    guard.frames.push_back(samples.to_vec());
-    wake.notify_one();
-    Ok(())
-}
-
-/// Spawn the feed's `pw-cat` on a dedicated owner thread, wait for the startup
-/// probe, then keep reading the bounded PCM queue. The owner thread also polls
-/// the child for unexpected exits and kills/reaps it on stop or error.
-fn open_feed_with_command(
-    mut command: Command,
-    label: &'static str,
-    format: AudioFormat,
-) -> Result<PipeWireFeed, MediaError> {
-    command.stdin(Stdio::piped()).stdout(Stdio::null());
-    let state: SharedFeedState = Arc::new((Mutex::new(FeedState::new()), Condvar::new()));
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), MediaError>>(1);
-    let state_thread = state.clone();
-    let slot_thread = child_slot.clone();
-    let writer = std::thread::Builder::new()
-        .name("palmpad-mic-feed".into())
-        .spawn(move || {
-            let mut child = match spawn_probed(command, label) {
-                Ok(child) => child,
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-            let Some(stdin) = child.stdin.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = ready_tx.send(Err(MediaError::Device(format!("{label} has no stdin"))));
-                return;
-            };
-            *slot_thread
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(child);
-            if ready_tx.send(Ok(())).is_err() {
-                cleanup_feed_child(&slot_thread);
-                return;
-            }
-            feed_writer(stdin, state_thread, slot_thread);
-        })
-        .map_err(|error| MediaError::Device(format!("cannot start feed owner: {error}")))?;
-
-    match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok(PipeWireFeed {
-            format,
-            state,
-            child: child_slot,
-            writer: Some(writer),
-        }),
-        Ok(Err(error)) => {
-            let _ = writer.join();
-            Err(error)
-        }
-        Err(_) => {
-            {
-                let (lock, wake) = &*state;
-                let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-                guard.stop = true;
-                wake.notify_all();
-            }
-            cleanup_feed_child(&child_slot);
-            let _ = writer.join();
-            Err(MediaError::Device(format!(
-                "{label} owner thread did not start"
-            )))
-        }
-    }
-}
-
-fn cleanup_feed_child(slot: &Arc<Mutex<Option<Child>>>) {
-    let child = slot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-fn feed_writer(
-    mut stdin: impl Write,
-    state: SharedFeedState,
-    child_slot: Arc<Mutex<Option<Child>>>,
-) {
-    let (lock, wake) = &*state;
-    loop {
-        let frame = {
-            let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-            loop {
-                if guard.stop || guard.error.is_some() || guard.exited.is_some() {
-                    break None;
-                }
-                if let Some(frame) = guard.frames.pop_front() {
-                    break Some(frame);
-                }
-                let child_exit = {
-                    let mut child_guard =
-                        child_slot.lock().unwrap_or_else(|error| error.into_inner());
-                    match child_guard.as_mut() {
-                        Some(child) => match child.try_wait() {
-                            Ok(Some(status)) => Some(format!("virtual mic feed exited ({status})")),
-                            Err(error) => Some(format!("virtual mic feed status failed: {error}")),
-                            Ok(None) => None,
-                        },
-                        None => Some("virtual mic feed stopped".into()),
-                    }
-                };
-                if let Some(message) = child_exit {
-                    guard.exited = Some(message);
-                    wake.notify_all();
-                    break None;
-                }
-                let (next, _) = wake
-                    .wait_timeout(guard, OWNER_POLL)
-                    .unwrap_or_else(|error| error.into_inner());
-                guard = next;
-            }
-        };
-        let Some(frame) = frame else {
-            break;
-        };
-        let mut bytes = Vec::with_capacity(frame.len() * 2);
-        for sample in frame {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        if let Err(error) = stdin.write_all(&bytes) {
-            let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-            if !guard.stop {
-                guard.error = Some(error.to_string());
-            }
-            wake.notify_all();
-            break;
-        }
-    }
-    drop(stdin);
-    cleanup_feed_child(&child_slot);
-}
-
-struct PipeWireFeed {
-    format: AudioFormat,
-    state: SharedFeedState,
-    child: Arc<Mutex<Option<Child>>>,
-    writer: Option<JoinHandle<()>>,
-}
-
-impl AudioSink for PipeWireFeed {
-    fn format(&self) -> AudioFormat {
-        self.format
-    }
-
-    fn write(&mut self, samples: &[i16]) -> Result<(), MediaError> {
-        enqueue_frame(&self.state, samples)
-    }
-
-    fn stop(&mut self) {
-        {
-            let (lock, wake) = &*self.state;
-            let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-            guard.stop = true;
-            guard.frames.clear();
-            wake.notify_all();
-        }
-        {
-            let mut guard = self.child.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(child) = guard.as_mut() {
-                let _ = child.kill();
-            }
-        }
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-    }
-
-    fn dropped_frames(&self) -> u64 {
-        let (lock, _) = &*self.state;
-        lock.lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .dropped
-    }
-}
-
-impl Drop for PipeWireFeed {
     fn drop(&mut self) {
         self.stop();
     }
@@ -552,11 +834,10 @@ impl Drop for PipeWireFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn loopback_creates_a_mono_source_and_feed() {
-        let args = loopback_args("palmpad_mic", "palmpad_mic_in");
+        let args = loopback_args("palmpad_mic", "palmpad_mic_in", VIRTUAL_MIC_DESCRIPTION);
         assert!(args
             .iter()
             .any(|arg| arg.contains("node.name=palmpad_mic_in")));
@@ -568,11 +849,14 @@ mod tests {
             .iter()
             .any(|arg| arg.contains("node.autoconnect=false")));
         assert!(!args.iter().any(|arg| arg.contains("node.autoconnect=true")));
+        // PipeWire 1.0.x rejects the --channel-map long option.
+        assert!(args.iter().any(|arg| arg == "-m"));
+        assert!(!args.iter().any(|arg| arg == "--channel-map"));
     }
 
     #[test]
     fn feed_uses_raw_stdin_and_the_feed_node() {
-        let args = feed_args(AudioFormat::VOICE, "palmpad_mic_in");
+        let args = feed_args(AudioFormat::VOICE, "palmpad_mic_in", true);
         assert!(args.iter().any(|arg| arg == "--raw"));
         assert!(args.iter().any(|arg| arg == "s16"));
         assert!(args.iter().any(|arg| arg == "48000"));
@@ -581,86 +865,141 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["--target", "palmpad_mic_in"]));
         assert_eq!(args.last().map(String::as_str), Some("-"));
+
+        // PipeWire 1.0.x rejects --raw and streams raw PCM for `-` directly.
+        let legacy = feed_args(AudioFormat::VOICE, "palmpad_mic_in", false);
+        assert!(!legacy.iter().any(|arg| arg == "--raw"));
+        assert_eq!(legacy.last().map(String::as_str), Some("-"));
     }
 
     #[test]
-    fn backlog_drops_the_oldest_frames_and_rejects_after_stop() {
-        let state: SharedFeedState = Arc::new((Mutex::new(FeedState::new()), Condvar::new()));
+    fn probe_does_not_spawn_when_helpers_exist() {
+        // Only validates the state machine invariant: a fresh probe is Stopped.
+        // If helpers are missing this environment is Unsupported; both are
+        // non-running states.
+        if let Ok(mic) = PipeWireVirtualMic::probe() {
+            assert!(!mic.is_running());
+            assert!(matches!(
+                mic.node_state(),
+                VirtualMicNodeState::Stopped | VirtualMicNodeState::Unsupported
+            ));
+        }
+    }
+
+    #[test]
+    fn pumper_outputs_silence_and_applies_ramp() {
+        let mut state = PumpState {
+            active_epoch: Some(7),
+            frames: VecDeque::new(),
+            stop: false,
+            dropped: 0,
+        };
+        let mut clock = PumpClock::new();
+        // Silence while idle.
+        let idle = clock.render(&mut state, 960);
+        assert_eq!(idle.len(), 960);
+        assert!(idle.iter().all(|&sample| sample == 0));
+
+        // Queue two frames (the 40 ms pre-buffer); fade-in must start near zero
+        // and ramp smoothly without a step from the previous silence.
+        let frame = vec![12_000i16; 960];
+        state.frames.push_back((7, frame.clone()));
+        state.frames.push_back((7, frame));
+        let first = clock.render(&mut state, 960);
+        assert_eq!(first.len(), 960);
+        assert!(
+            first[0].abs() < 100,
+            "fade-in starts near zero: {}",
+            first[0]
+        );
+        assert!(first[1] >= first[0], "fade-in is monotonic");
+        assert_eq!(*first.last().unwrap(), 12_000);
+        let full = clock.render(&mut state, 960);
+        assert_eq!(full[0], 12_000, "second buffered frame is full volume");
+
+        // Underrun: decay to zero smoothly with no hard cut from the last sample.
+        let decay = clock.render(&mut state, 960);
+        assert!(decay[0].abs() > 10_000, "decay starts from last level");
+        assert_eq!(decay[RAMP_SAMPLES - 1], 0);
+        assert!(decay[RAMP_SAMPLES..].iter().all(|&sample| sample == 0));
+        for pair in decay[..RAMP_SAMPLES].windows(2) {
+            assert!(
+                (i32::from(pair[0]) - i32::from(pair[1])).abs() < 200,
+                "no step discontinuity during decay"
+            );
+        }
+        let silence = clock.render(&mut state, 960);
+        assert!(silence.iter().all(|&sample| sample == 0));
+
+        // Epoch switch: stale frames are dropped, old level fades out, new
+        // owner fades in on the following tick.
+        state.frames.push_back((7, vec![9_000; 960]));
+        state.frames.push_back((7, vec![9_000; 960]));
+        let speaking = clock.render(&mut state, 960);
+        assert_eq!(*speaking.last().unwrap(), 9_000);
+        state.confirm_epoch(8);
+        state.frames.push_back((7, vec![5_000; 960]));
+        state.frames.push_back((8, vec![-8_000; 960]));
+        state.frames.push_back((8, vec![-8_000; 960]));
+        let fade_out = clock.render(&mut state, 960);
+        assert!(fade_out[0].abs() > 7_000);
+        assert_eq!(fade_out[RAMP_SAMPLES - 1], 0);
+        assert!(state.frames.iter().all(|(epoch, _)| *epoch == 8));
+        let fade_in = clock.render(&mut state, 960);
+        assert!(fade_in[0].abs() < 100);
+        assert_eq!(*fade_in.last().unwrap(), -8_000);
+        assert_eq!(state.frames.len(), 1);
+    }
+
+    impl PumpState {
+        fn confirm_epoch(&mut self, epoch: u64) {
+            self.active_epoch = Some(epoch);
+        }
+    }
+
+    #[test]
+    fn enqueue_drops_oldest_and_discards_stale_epoch() {
+        let pump = SharedPump::new();
+        pump.state.lock().unwrap().active_epoch = Some(3);
         let total = MAX_QUEUED_FRAMES + 5;
         for index in 0..total {
-            enqueue_frame(&state, &[index as i16; 4]).unwrap();
+            enqueue_frame(&pump, 3, &[index as i16; 4], false).unwrap();
         }
         {
-            let guard = state.0.lock().unwrap();
+            let guard = pump.state.lock().unwrap();
             assert_eq!(guard.frames.len(), MAX_QUEUED_FRAMES);
             assert_eq!(guard.dropped, 5);
-            assert_eq!(guard.frames.front().unwrap()[0], 5);
-            assert_eq!(guard.frames.back().unwrap()[0], (total - 1) as i16);
+            assert_eq!(guard.frames.front().unwrap().1[0], 5);
+            assert_eq!(guard.frames.back().unwrap().1[0], (total - 1) as i16);
         }
-        {
-            let mut guard = state.0.lock().unwrap();
-            guard.stop = true;
-        }
-        let error = enqueue_frame(&state, &[1; 4]).unwrap_err();
-        assert!(error.to_string().contains("stopped"), "{error}");
-
-        let exited: SharedFeedState = Arc::new((Mutex::new(FeedState::new()), Condvar::new()));
-        exited.0.lock().unwrap().exited = Some("virtual mic feed exited (signal: 9)".into());
-        let error = enqueue_frame(&exited, &[1; 4]).unwrap_err();
-        assert!(error.to_string().contains("exited"), "{error}");
-
-        let failed: SharedFeedState = Arc::new((Mutex::new(FeedState::new()), Condvar::new()));
-        failed.0.lock().unwrap().error = Some("broken pipe".into());
-        let error = enqueue_frame(&failed, &[1; 4]).unwrap_err();
-        assert!(error.to_string().contains("broken pipe"), "{error}");
+        // Stale epoch writes are silently dropped without error.
+        enqueue_frame(&pump, 2, &[99; 4], false).unwrap();
+        assert_eq!(pump.state.lock().unwrap().frames.len(), MAX_QUEUED_FRAMES);
+        // Stopped writer/node reports errors instead of panicking.
+        let error = enqueue_frame(&pump, 3, &[1; 4], true).unwrap_err();
+        assert!(error.to_string().contains("writer stopped"), "{error}");
+        pump.state.lock().unwrap().stop = true;
+        let error = enqueue_frame(&pump, 3, &[1; 4], false).unwrap_err();
+        assert!(error.to_string().contains("node stopped"), "{error}");
     }
 
     #[test]
-    fn feed_child_is_owned_by_a_long_lived_thread() {
-        let (tx, rx) = mpsc::sync_channel::<PipeWireFeed>(1);
-        let starter = std::thread::Builder::new()
-            .name("short-lived-starter".into())
-            .spawn(move || {
-                let mut command = Command::new("sleep");
-                command.arg("2");
-                let feed = open_feed_with_command(command, "fake-pw-cat", AudioFormat::VOICE)
-                    .expect("open fake feed");
-                tx.send(feed).expect("hand feed back");
-            })
-            .expect("spawn starter");
-        let mut feed = rx.recv().expect("receive feed");
-        starter.join().expect("starter finished");
-        // The starting thread is gone. PDEATHSIG bound to it would have killed
-        // the child; the dedicated owner thread keeps it alive.
-        std::thread::sleep(Duration::from_millis(300));
-        feed.write(&vec![0i16; 960])
-            .expect("owner thread keeps the child alive");
-        feed.stop();
-        let error = feed.write(&vec![0i16; 960]).unwrap_err();
-        assert!(error.to_string().contains("stopped"), "{error}");
-    }
-
-    #[test]
-    fn feed_reports_an_unexpected_child_exit() {
-        let mut command = Command::new("sleep");
-        command.arg("0.4");
-        let mut feed = open_feed_with_command(command, "fake-pw-cat", AudioFormat::VOICE)
-            .expect("open fake feed");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let exited = feed.state.0.lock().unwrap().exited.is_some();
-            if exited || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    fn node_lock_is_exclusive_across_file_handles() {
+        let dir =
+            std::env::temp_dir().join(format!("palmpad-mic-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let (first_free, first) = open_lock_file(&path);
+        assert!(first_free && first.is_some());
+        let (second_free, _second) = open_lock_file(&path);
         assert!(
-            feed.state.0.lock().unwrap().exited.is_some(),
-            "owner thread should notice child exit"
+            !second_free,
+            "a second process must not take the default node name"
         );
-        let error = feed.write(&vec![0i16; 960]).unwrap_err();
-        assert!(error.to_string().contains("exited"), "{error}");
-        feed.stop();
+        drop(first);
+        let (third_free, _third) = open_lock_file(&path);
+        assert!(third_free, "lock is released when the owner handle drops");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -673,22 +1012,26 @@ mod tests {
         let source = format!("palmpad_mic_test_{suffix}");
         let feed = format!("palmpad_mic_test_in_{suffix}");
         let mic = PipeWireVirtualMic::start_with_names(&source, &feed).expect("start virtual mic");
-        assert!(mic.available());
+        assert!(mic.is_running());
         let mut sink = mic.open(AudioFormat::VOICE).expect("open feed");
 
+        let mut record_args: Vec<&str> = Vec::new();
+        if crate::linux::pw_supports_raw_flag("pw-record") {
+            record_args.push("--raw");
+        }
+        record_args.extend([
+            "--format",
+            "s16",
+            "--rate",
+            "48000",
+            "--channels",
+            "1",
+            "--target",
+            &source,
+            "-",
+        ]);
         let mut recorder = Command::new("pw-record")
-            .args([
-                "--raw",
-                "--format",
-                "s16",
-                "--rate",
-                "48000",
-                "--channels",
-                "1",
-                "--target",
-                &source,
-                "-",
-            ])
+            .args(&record_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -731,51 +1074,5 @@ mod tests {
             / samples.len() as f64)
             .sqrt();
         assert!(rms > 1_000.0, "virtual mic tone too quiet: rms={rms:.1}");
-    }
-
-    #[test]
-    #[ignore = "needs live PipeWire and waits >12s to outlive tokio's blocking-pool idle timeout"]
-    fn live_virtual_mic_survives_blocking_pool_idle_timeout() {
-        let suffix = std::process::id();
-        let source = format!("palmpad_mic_keep_{suffix}");
-        let feed = format!("palmpad_mic_keep_in_{suffix}");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        // Both start and open run on short-lived spawn_blocking threads, as the
-        // server does. The owner threads must outlive the pool's idle timeout.
-        let mic = Arc::new(runtime.block_on(async {
-            let source = source.clone();
-            let feed = feed.clone();
-            tokio::task::spawn_blocking(move || {
-                PipeWireVirtualMic::start_with_names(&source, &feed)
-            })
-            .await
-            .expect("start task")
-            .expect("start virtual mic")
-        }));
-        let mic_for_open = mic.clone();
-        let mut sink = runtime.block_on(async move {
-            tokio::task::spawn_blocking(move || mic_for_open.open(AudioFormat::VOICE))
-                .await
-                .expect("open task")
-                .expect("open feed")
-        });
-        let frame = vec![0i16; AudioFormat::VOICE.samples_per_frame()];
-        let started = Instant::now();
-        let mut written = 0usize;
-        while started.elapsed() < Duration::from_millis(12_500) {
-            sink.write(&frame)
-                .expect("virtual mic feed died before 12s");
-            written += 1;
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(written > 500, "expected >10s of frames, wrote {written}");
-        assert!(mic.available(), "pw-loopback should still be alive");
-        sink.stop();
-        drop(mic);
-        drop(runtime);
     }
 }

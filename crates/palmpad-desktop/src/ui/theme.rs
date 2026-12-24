@@ -302,47 +302,83 @@ pub fn apply_theme(mode: ThemeMode, accent: AccentTheme, cx: &mut App) {
     let dark = matches!(mode, ThemeMode::Dark);
     let p = palette(mode, accent);
     Theme::change(mode, None, cx);
-    let theme = Theme::global_mut(cx);
-    let colors = &mut theme.colors;
-    theme.font_family = UI_FONT_FAMILY.into();
-    colors.background = p.bg;
-    colors.foreground = p.ink;
-    colors.popover = p.surface;
-    colors.popover_foreground = p.ink;
-    colors.secondary = p.fill;
-    colors.secondary_hover = p.surface_3;
-    colors.secondary_active = p.surface_3;
-    colors.secondary_foreground = p.ink;
-    colors.border = p.line;
-    colors.ring = p.accent;
-    colors.muted = p.fill;
-    colors.muted_foreground = p.muted;
-    colors.primary = p.accent;
-    colors.primary_hover = p.accent_hover;
-    colors.primary_active = p.accent_hover;
-    colors.primary_foreground = p.accent_ink;
-    colors.accent = p.accent_soft;
-    colors.accent_foreground = p.accent_text;
-    colors.danger = p.danger;
-    colors.danger_hover = p.danger.opacity(0.9);
-    colors.danger_foreground = p.on_semantic;
-    colors.success = p.ok;
-    colors.success_foreground = p.on_semantic;
-    colors.warning = p.warn;
-    colors.warning_foreground = p.on_semantic;
-    colors.input = p.surface;
-    colors.caret = p.accent;
-    colors.selection = p.accent_soft;
-    colors.link = p.accent_text;
-    colors.title_bar = if dark { p.surface } else { p.bg };
-    colors.sidebar = if dark { p.surface } else { p.bg };
-    colors.sidebar_foreground = p.ink;
-    colors.sidebar_border = p.line;
-    colors.sidebar_accent = p.accent_soft;
-    colors.sidebar_accent_foreground = p.accent_text;
-    theme.radius = px(RADIUS_MD);
-    theme.radius_lg = px(RADIUS_XL);
-    theme.shadow = true;
+    // Use Theme::update rather than mutating colors through global_mut: the
+    // component tokens (buttons, inputs, menus) are derived from colors and
+    // only reconcile through the update path. Without it stock primary
+    // buttons stay on the default neutral-900 fill instead of the accent.
+    Theme::update(cx, |theme| {
+        let colors = &mut theme.colors;
+        theme.font_family = UI_FONT_FAMILY.into();
+        colors.background = p.bg;
+        colors.foreground = p.ink;
+        colors.popover = p.surface;
+        colors.popover_foreground = p.ink;
+        colors.secondary = p.fill;
+        colors.secondary_hover = p.surface_3;
+        colors.secondary_active = p.surface_3;
+        colors.secondary_foreground = p.ink;
+        colors.border = p.line;
+        colors.ring = p.accent;
+        colors.muted = p.fill;
+        colors.muted_foreground = p.muted;
+        colors.primary = p.accent;
+        colors.primary_hover = p.accent_hover;
+        colors.primary_active = p.accent_hover;
+        colors.primary_foreground = p.accent_ink;
+        // gpui-component buttons read their own button_* tokens, not the
+        // generic primary/secondary colors. Map every variant so filled
+        // actions follow the active accent and the appearance mode.
+        colors.button = p.fill;
+        colors.button_hover = p.surface_3;
+        colors.button_active = p.surface_3;
+        colors.button_foreground = p.ink;
+        colors.button_primary = p.accent;
+        colors.button_primary_hover = p.accent_hover;
+        colors.button_primary_active = p.accent_hover;
+        colors.button_primary_foreground = p.accent_ink;
+        colors.button_secondary = p.fill;
+        colors.button_secondary_hover = p.surface_3;
+        colors.button_secondary_active = p.surface_3;
+        colors.button_secondary_foreground = p.ink;
+        colors.button_danger = p.danger;
+        colors.button_danger_hover = p.danger.opacity(0.9);
+        colors.button_danger_active = p.danger.opacity(0.85);
+        colors.button_danger_foreground = p.on_semantic;
+        colors.button_warning = p.warn;
+        colors.button_warning_hover = p.warn.opacity(0.9);
+        colors.button_warning_active = p.warn.opacity(0.85);
+        colors.button_warning_foreground = p.on_semantic;
+        colors.button_success = p.ok;
+        colors.button_success_hover = p.ok.opacity(0.9);
+        colors.button_success_active = p.ok.opacity(0.85);
+        colors.button_success_foreground = p.on_semantic;
+        colors.button_info = p.accent;
+        colors.button_info_hover = p.accent_hover;
+        colors.button_info_active = p.accent_hover;
+        colors.button_info_foreground = p.accent_ink;
+        colors.accent = p.accent_soft;
+        colors.accent_foreground = p.accent_text;
+        colors.danger = p.danger;
+        colors.danger_hover = p.danger.opacity(0.9);
+        colors.danger_foreground = p.on_semantic;
+        colors.success = p.ok;
+        colors.success_foreground = p.on_semantic;
+        colors.warning = p.warn;
+        colors.warning_foreground = p.on_semantic;
+        colors.input = p.surface;
+        colors.caret = p.accent;
+        colors.selection = p.accent_soft;
+        colors.link = p.accent_text;
+        colors.title_bar = if dark { p.surface } else { p.bg };
+        colors.sidebar = if dark { p.surface } else { p.bg };
+        colors.sidebar_foreground = p.ink;
+        colors.sidebar_border = p.line;
+        colors.sidebar_accent = p.accent_soft;
+        colors.sidebar_accent_foreground = p.accent_text;
+        theme.radius = px(RADIUS_MD);
+        theme.radius_lg = px(RADIUS_XL);
+        theme.shadow = true;
+    });
 }
 
 #[cfg(test)]

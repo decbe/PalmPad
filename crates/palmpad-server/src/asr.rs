@@ -1,34 +1,26 @@
-//! Local speech recognition through the Node helper and the transcribe-cpp +
-//! SenseVoice engine Orca already installs on this PC.
+//! Speech recognition for the phone's dictation lane.
 //!
 //! The phone sends 16 kHz mono s16le PCM over the encrypted control lane
 //! (`asr_start` / `asr_chunk` / `asr_stop`). The server buffers one utterance
-//! per device, writes it to a private temporary file, and asks a persistent
-//! Node helper ([`scripts/asr-helper.mjs`]) to transcribe it. The helper loads
-//! the model once, splits long audio into <=29 s pieces at low-energy points
-//! and reuses the loaded model across requests. Nothing leaves the PC and no
-//! API key or cloud service is involved.
+//! per device and hands it to an [`AsrEngine`].
 //!
-//! Configuration comes from the environment:
-//!
-//! - `PALMPAD_ASR_NODE`: Node.js executable (otherwise `node` from `PATH`,
-//!   then `ELECTRON_RUN_AS_NODE=1 /opt/Orca/orca-ide`)
-//! - `PALMPAD_ASR_ENGINE_PATH`: transcribe-cpp `dist/index.js`
-//! - `PALMPAD_ASR_MODEL`: SenseVoice GGUF model
-//! - `PALMPAD_ASR_HELPER`: helper script (otherwise resolved from the
-//!   installed resource dir or the checkout)
-//! - `PALMPAD_ASR_BACKEND`: `cpu` by default (GPU was unreliable on Orca hosts)
-//! - `PALMPAD_ASR=off`: disable the feature
+//! The production engine is [`ApiAsr`], an OpenAI-compatible
+//! `POST {base_url}/audio/transcriptions` client (`multipart/form-data`, WAV
+//! upload, `Authorization: Bearer`). Its configuration lives beside
+//! `settings.json` in `<data>/asr.json` (created 0600 on Unix) and is edited
+//! from the desktop console; the key is never sent to phones or audit logs.
+//! Without a complete configuration the lane is [`DisabledAsr`].
 
-use std::collections::{HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-/// Sample rate the phone resamples to and the model expects.
+use serde::{Deserialize, Serialize};
+
+/// Sample rate the phone resamples to and the engine expects.
 pub const ASR_SAMPLE_RATE: u32 = 16_000;
 /// Maximum length of one utterance; the server rejects longer recordings.
 pub const MAX_ASR_AUDIO_MS: u64 = 60_000;
@@ -37,14 +29,15 @@ pub const MAX_ASR_PCM_BYTES: usize =
     (MAX_ASR_AUDIO_MS as usize / 1000) * (ASR_SAMPLE_RATE as usize) * 2;
 /// Below ~0.2 s there is nothing to recognise.
 pub const MIN_ASR_PCM_BYTES: usize = (ASR_SAMPLE_RATE as usize / 5) * 2;
-/// A whole-job ceiling so a wedged helper cannot hold the task forever.
+/// A whole-job ceiling so a wedged engine cannot hold the task forever.
 pub const ASR_JOB_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-request HTTP timeout, comfortably inside [`ASR_JOB_TIMEOUT`].
+pub const ASR_API_TIMEOUT: Duration = Duration::from_secs(45);
+/// Shown to the phone when the desktop has not configured an API endpoint.
+pub const ASR_UNCONFIGURED_DETAIL: &str =
+    "电脑端未配置语音识别 API，请在电脑端「触控与显示」页填写";
 
-const DEFAULT_ORCA_DIR: &str = "/opt/Orca";
-const ENGINE_SUFFIX: &str = "resources/node_modules/transcribe-cpp/dist/index.js";
-const MODEL_SUFFIX: &str =
-    "orca/speech-models/sense-voice-zh-en-ja-ko-yue/SenseVoiceSmall-Q8_0.gguf";
-const DEFAULT_BACKEND: &str = "cpu";
+const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsrTranscript {
@@ -75,20 +68,19 @@ pub struct AsrStatus {
     pub detail: Option<String>,
 }
 
-/// A pluggable transcription backend. The production implementation is
-/// [`LocalAsr`]; tests use a stub.
+/// A pluggable transcription backend. Tests use stubs; production uses
+/// [`ApiAsr`], falling back to [`DisabledAsr`] when nothing is configured.
 pub trait AsrEngine: Send + Sync {
     fn status(&self) -> AsrStatus;
     /// Transcribe 16 kHz mono s16le PCM bytes.
     fn transcribe(&self, request_id: &str, pcm: &[u8]) -> Result<AsrTranscript, AsrError>;
-    /// Best-effort cancellation of a queued/running request (kills the helper
-    /// process for [`LocalAsr`]).
+    /// Best-effort cancellation of a queued/running request.
     fn cancel(&self, request_id: &str) {
         let _ = request_id;
     }
 }
 
-/// An explicitly disabled engine (`PALMPAD_ASR=off`).
+/// An explicitly disabled engine.
 pub struct DisabledAsr {
     detail: String,
 }
@@ -114,620 +106,425 @@ impl AsrEngine for DisabledAsr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NodeRuntime {
-    Node(PathBuf),
-    /// `ELECTRON_RUN_AS_NODE=1 /opt/Orca/orca-ide script`
-    Electron(PathBuf),
+/// Settings for the OpenAI-compatible transcription API. All four fields are
+/// trimmed; an all-empty config means "disabled". The key is never printed by
+/// `Debug` and only lives in `<data>/asr.json`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AsrApiConfig {
+    /// Either the API root (`https://api.openai.com/v1`) or the full
+    /// `/audio/transcriptions` endpoint.
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Optional ISO-639-1 language hint (`zh`, `en`, …); empty = auto.
+    pub language: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AsrConfig {
-    pub helper: PathBuf,
-    pub node: Option<NodeRuntime>,
-    pub node_detail: Option<String>,
-    pub engine: PathBuf,
-    pub model: PathBuf,
-    pub backend: String,
+impl std::fmt::Debug for AsrApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = if self.api_key.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("AsrApiConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &key)
+            .field("model", &self.model)
+            .field("language", &self.language)
+            .finish()
+    }
 }
 
-impl AsrConfig {
-    /// Probe the environment, Orca install and speech-model directory.
-    pub fn from_env() -> Self {
-        let helper = resolve_helper();
-        let engine = env_path("PALMPAD_ASR_ENGINE_PATH").unwrap_or_else(|| {
-            let root =
-                env_path("PALMPAD_ORCA_DIR").unwrap_or_else(|| PathBuf::from(DEFAULT_ORCA_DIR));
-            root.join(ENGINE_SUFFIX)
-        });
-        let model = env_path("PALMPAD_ASR_MODEL").unwrap_or_else(default_model_path);
-        let backend = std::env::var("PALMPAD_ASR_BACKEND")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_BACKEND.to_owned());
-        let (node, node_detail) = resolve_node();
-        Self {
-            helper,
-            node,
-            node_detail,
-            engine,
-            model,
-            backend,
+impl AsrApiConfig {
+    /// File name under `<data>/`.
+    pub const FILE_NAME: &'static str = "asr.json";
+
+    pub fn sanitized(mut self) -> Self {
+        self.base_url = self.base_url.trim().to_owned();
+        self.api_key = self.api_key.trim().to_owned();
+        self.model = self.model.trim().to_owned();
+        self.language = self.language.trim().to_owned();
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.base_url.is_empty()
+            && self.api_key.is_empty()
+            && self.model.is_empty()
+            && self.language.is_empty()
+    }
+
+    /// `Some(reason)` when a non-empty config is incomplete or malformed.
+    pub fn validation_error(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut missing = Vec::new();
+        if self.base_url.is_empty() {
+            missing.push("接口地址");
+        }
+        if self.model.is_empty() {
+            missing.push("模型");
+        }
+        if self.api_key.is_empty() {
+            missing.push("API Key");
+        }
+        if !missing.is_empty() {
+            return Some(format!("请填写{}", missing.join("、")));
+        }
+        let url = self.base_url.as_str();
+        let scheme_ok = url.starts_with("https://") || url.starts_with("http://");
+        let host = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+            .unwrap_or("");
+        if !scheme_ok || host.is_empty() || url.chars().any(char::is_whitespace) {
+            return Some("接口地址需以 https:// 或 http:// 开头，例如 https://api.openai.com/v1".into());
+        }
+        None
+    }
+
+    /// Resolve the multipart endpoint. Accepts both the API root and the full
+    /// transcriptions URL so users can paste either.
+    pub fn endpoint(&self) -> String {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.ends_with("/audio/transcriptions") {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}/audio/transcriptions")
         }
     }
-}
 
-fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-fn default_model_path() -> PathBuf {
-    if let Some(config) = env_path("XDG_CONFIG_HOME") {
-        return config.join(MODEL_SUFFIX);
-    }
-    if let Some(home) = env_path("HOME") {
-        return home.join(".config").join(MODEL_SUFFIX);
-    }
-    PathBuf::from(".config").join(MODEL_SUFFIX)
-}
-
-fn resolve_helper() -> PathBuf {
-    if let Some(value) = env_path("PALMPAD_ASR_HELPER") {
-        return value;
-    }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // Installed layout: <prefix>/bin/palmpad-desktop and
-            // <prefix>/lib/PalmPad/scripts/asr-helper.mjs.
-            candidates.push(
-                dir.join("../lib/PalmPad/scripts/asr-helper.mjs")
-                    .components()
-                    .collect::<PathBuf>(),
-            );
-            candidates.push(dir.join("scripts/asr-helper.mjs"));
-            // Dev checkout: target/{debug,release}/palmpad-desktop.
-            candidates.push(dir.join("../../scripts/asr-helper.mjs"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("scripts/asr-helper.mjs"));
-    }
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/asr-helper.mjs")
-            .components()
-            .collect::<PathBuf>(),
-    );
-    candidates
-        .iter()
-        .find(|path| path.is_file())
-        .cloned()
-        .unwrap_or_else(|| {
-            candidates
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| PathBuf::from("scripts/asr-helper.mjs"))
-        })
-}
-
-fn resolve_node() -> (Option<NodeRuntime>, Option<String>) {
-    if let Some(value) = env_path("PALMPAD_ASR_NODE") {
-        if is_executable(&value) {
-            return (Some(NodeRuntime::Node(value)), None);
-        }
-        return (
-            None,
-            Some(format!(
-                "PALMPAD_ASR_NODE 指向的 Node.js 不存在或不可执行：{}",
-                value.display()
-            )),
-        );
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("node");
-            if is_executable(&candidate) {
-                return (Some(NodeRuntime::Node(candidate)), None);
+    /// Read `<data>/asr.json`. A missing file means "not configured"; a
+    /// malformed one is logged without its content and treated as unset.
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(config) => config.sanitized(),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "asr.json is invalid; using unset config");
+                    Self::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "asr.json could not be read");
+                Self::default()
             }
         }
     }
-    let orca_root = env_path("PALMPAD_ORCA_DIR").unwrap_or_else(|| PathBuf::from(DEFAULT_ORCA_DIR));
-    let electron = orca_root.join("orca-ide");
-    if is_executable(&electron) {
-        return (Some(NodeRuntime::Electron(electron)), None);
-    }
-    (
-        None,
-        Some(
-            "未找到 Node.js：请安装 node 或设置 PALMPAD_ASR_NODE（也找不到 /opt/Orca/orca-ide）"
-                .into(),
-        ),
-    )
-}
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+    /// Write atomically. On Unix the file is created with mode 0600 because
+    /// it holds the API key.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let temp = path.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&temp);
+        write_private(&temp, text.as_bytes())?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(windows)]
-    {
-        // Windows has no executable bit in the metadata; extension checks are
-        // the platform idiom, but any readable file is accepted here so the
-        // helper path works from the bundled layout too.
-        true
-    }
-}
 
-/// The persistent Node helper: one loaded model, serialized requests.
-pub struct LocalAsr {
-    config: AsrConfig,
-    inner: Mutex<Option<HelperChild>>,
-    active: Mutex<Option<ActiveRequest>>,
-    cancelled: Mutex<HashSet<String>>,
-    seq: AtomicU64,
-}
-
-struct ActiveRequest {
-    request_id: String,
-    child: Arc<Mutex<Child>>,
-}
-
-impl ActiveRequest {
-    fn kill(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+    /// Remove the config file so no key remains on disk.
+    pub fn delete(path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }
 
-struct HelperChild {
-    stdin: ChildStdin,
-    stdout: BufReader<std::process::ChildStdout>,
-    child: Arc<Mutex<Child>>,
-    stderr: Arc<Mutex<VecDeque<String>>>,
-    seq: u64,
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all().ok();
+    Ok(())
 }
 
-impl Drop for HelperChild {
-    fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+/// Build the engine for a saved config. An empty config is the normal
+/// "disabled" state; any other error is a validation/build reason suitable
+/// for the settings page.
+pub fn engine_for_config(config: &AsrApiConfig) -> Result<Arc<dyn AsrEngine>, String> {
+    let config = config.clone().sanitized();
+    if config.is_empty() {
+        return Err(ASR_UNCONFIGURED_DETAIL.to_owned());
     }
+    let engine = ApiAsr::new(config)?;
+    Ok(Arc::new(engine))
 }
 
-/// Removes the private PCM file on every exit path, including errors.
-struct TempPcm {
-    path: PathBuf,
+/// OpenAI-compatible `/audio/transcriptions` engine.
+pub struct ApiAsr {
+    config: AsrApiConfig,
+    agent: ureq::Agent,
+    in_flight: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
-impl TempPcm {
-    fn write(bytes: &[u8], seq: u64) -> Result<Self, AsrError> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "palmpad-asr-{}-{seq}-{nanos}.s16le",
-            std::process::id()
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).map_err(|error| {
-            AsrError::new("engine_error", format!("无法创建临时录音文件：{error}"))
-        })?;
-        if let Err(error) = file.write_all(bytes).and_then(|_| file.flush()) {
-            let _ = std::fs::remove_file(&path);
-            return Err(AsrError::new(
-                "engine_error",
-                format!("无法写入临时录音文件：{error}"),
-            ));
-        }
-        Ok(Self { path })
+impl ApiAsr {
+    pub fn new(config: AsrApiConfig) -> Result<Self, String> {
+        Self::with_timeout(config, ASR_API_TIMEOUT)
     }
-}
 
-impl Drop for TempPcm {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-impl LocalAsr {
-    pub fn new(config: AsrConfig) -> Self {
-        Self {
+    pub fn with_timeout(config: AsrApiConfig, timeout: Duration) -> Result<Self, String> {
+        let config = config.sanitized();
+        if config.is_empty() {
+            return Err(ASR_UNCONFIGURED_DETAIL.to_owned());
+        }
+        if let Some(error) = config.validation_error() {
+            return Err(error);
+        }
+        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        Ok(Self {
             config,
-            inner: Mutex::new(None),
-            active: Mutex::new(None),
-            cancelled: Mutex::new(HashSet::new()),
-            seq: AtomicU64::new(1),
-        }
+            agent,
+            in_flight: Mutex::new(HashMap::new()),
+        })
     }
 
-    pub fn from_env() -> Self {
-        Self::new(AsrConfig::from_env())
-    }
-
-    pub fn config(&self) -> &AsrConfig {
+    pub fn config(&self) -> &AsrApiConfig {
         &self.config
     }
 
-    fn spawn_child(&self) -> Result<HelperChild, AsrError> {
-        let node = self.config.node.as_ref().ok_or_else(|| {
-            AsrError::new(
-                "asr_unavailable",
-                self.config
-                    .node_detail
-                    .clone()
-                    .unwrap_or_else(|| "未找到 Node.js".into()),
+    fn transcribe_request(
+        &self,
+        _request_id: &str,
+        pcm: &[u8],
+        cancelled: &AtomicBool,
+    ) -> Result<AsrTranscript, AsrError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(AsrError::new("cancelled", "cancelled"));
+        }
+        let wav = wav_bytes(pcm);
+        let boundary = random_boundary();
+        let body = multipart_body(&self.config, &wav, &boundary);
+        let url = self.config.endpoint();
+        let response = self
+            .agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", self.config.api_key))
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
             )
-        })?;
-        let mut command = match node {
-            NodeRuntime::Node(program) => {
-                let mut command = Command::new(program);
-                command.arg(&self.config.helper);
-                command
+            .set("Accept", "application/json")
+            .send_bytes(&body);
+        let response = match response {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, _response)) => {
+                return Err(status_error(status));
             }
-            NodeRuntime::Electron(program) => {
-                let mut command = Command::new(program);
-                command.env("ELECTRON_RUN_AS_NODE", "1");
-                command.arg(&self.config.helper);
-                command
+            Err(ureq::Error::Transport(transport)) => {
+                let reason = transport.to_string();
+                let lowered = reason.to_lowercase();
+                let timed_out = lowered.contains("timed out")
+                    || lowered.contains("timeout")
+                    || lowered.contains("would block");
+                let message = if timed_out {
+                    "语音识别 API 请求超时，请检查网络后重试".to_owned()
+                } else {
+                    format!("语音识别 API 请求失败：{}", truncate(&reason, 160))
+                };
+                return Err(AsrError::new(
+                    if timed_out {
+                        "engine_timeout"
+                    } else {
+                        "engine_error"
+                    },
+                    message,
+                ));
             }
         };
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            AsrError::new("engine_error", format!("无法启动语音识别辅助进程：{error}"))
-        })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AsrError::new("engine_error", "helper stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AsrError::new("engine_error", "helper stdout unavailable"))?;
-        let stderr_pipe = child
-            .stderr
-            .take()
-            .ok_or_else(|| AsrError::new("engine_error", "helper stderr unavailable"))?;
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        let stderr_for_thread = stderr.clone();
-        std::thread::Builder::new()
-            .name("palmpad-asr-stderr".into())
-            .spawn(move || {
-                for line in BufReader::new(stderr_pipe).lines().map_while(Result::ok) {
-                    if let Ok(mut lines) = stderr_for_thread.lock() {
-                        if lines.len() >= 20 {
-                            lines.pop_front();
-                        }
-                        lines.push_back(line);
-                    }
-                }
-            })
-            .map_err(|error| AsrError::new("engine_error", format!("无法启动日志线程：{error}")))?;
-        Ok(HelperChild {
-            stdin,
-            stdout: BufReader::new(stdout),
-            child: Arc::new(Mutex::new(child)),
-            stderr,
-            seq: 0,
-        })
-    }
-
-    fn stderr_tail(lines: &Arc<Mutex<VecDeque<String>>>) -> Option<String> {
-        let lines = lines.lock().ok()?;
-        let last = lines.back()?.trim();
-        if last.is_empty() {
-            None
-        } else {
-            Some(last.chars().take(300).collect())
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(AsrError::new("cancelled", "cancelled"));
         }
+        let mut raw = String::new();
+        response
+            .into_reader()
+            .take(MAX_RESPONSE_BYTES)
+            .read_to_string(&mut raw)
+            .map_err(|error| {
+                AsrError::new(
+                    "engine_error",
+                    format!(
+                        "读取语音识别 API 响应失败：{}",
+                        truncate(&error.to_string(), 120)
+                    ),
+                )
+            })?;
+        parse_transcription(&raw)
     }
 }
 
-impl AsrEngine for LocalAsr {
+impl AsrEngine for ApiAsr {
     fn status(&self) -> AsrStatus {
-        let detail = if !self.config.helper.is_file() {
-            Some(format!(
-                "未找到语音识别辅助脚本：{}（可用 PALMPAD_ASR_HELPER 指定）",
-                self.config.helper.display()
-            ))
-        } else if self.config.node.is_none() {
-            Some(
-                self.config
-                    .node_detail
-                    .clone()
-                    .unwrap_or_else(|| "未找到 Node.js（可用 PALMPAD_ASR_NODE 指定）".into()),
-            )
-        } else if !self.config.engine.is_file() {
-            Some(format!(
-                "未找到本地语音识别引擎 transcribe-cpp：{}（可用 PALMPAD_ASR_ENGINE_PATH 指定）",
-                self.config.engine.display()
-            ))
-        } else if !self.config.model.is_file() {
-            Some(format!(
-                "未找到本地语音识别模型 SenseVoice：{}（可用 PALMPAD_ASR_MODEL 指定）",
-                self.config.model.display()
-            ))
-        } else {
-            None
-        };
         AsrStatus {
-            available: detail.is_none(),
-            detail,
-        }
-    }
-
-    fn cancel(&self, request_id: &str) {
-        if let Ok(mut cancelled) = self.cancelled.lock() {
-            if cancelled.len() >= 64 {
-                cancelled.clear();
-            }
-            cancelled.insert(request_id.to_owned());
-        }
-        if let Ok(active) = self.active.lock() {
-            if let Some(active) = active.as_ref().filter(|a| a.request_id == request_id) {
-                active.kill();
-            }
+            available: true,
+            detail: None,
         }
     }
 
     fn transcribe(&self, request_id: &str, pcm: &[u8]) -> Result<AsrTranscript, AsrError> {
-        if self
-            .cancelled
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.in_flight
             .lock()
-            .map(|mut cancelled| cancelled.remove(request_id))
-            .unwrap_or(false)
-        {
-            return Err(AsrError::new("cancelled", "已取消"));
-        }
-        let status = self.status();
-        if !status.available {
-            return Err(AsrError::new(
-                "asr_unavailable",
-                status.detail.unwrap_or_else(|| "本地语音识别不可用".into()),
-            ));
-        }
-        let mut slot = self
-            .inner
-            .lock()
-            .map_err(|_| AsrError::new("engine_error", "语音识别状态锁异常"))?;
-        if slot.is_none() {
-            *slot = Some(self.spawn_child()?);
-        }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let temp = TempPcm::write(pcm, seq)?;
-        let (result, broken) = self.transcribe_locked(&mut slot, request_id, &temp.path);
-        if broken {
-            // Drop the helper process so the next request starts a fresh one.
-            *slot = None;
-        }
-        if let Ok(mut cancelled) = self.cancelled.lock() {
-            cancelled.remove(request_id);
+            .unwrap()
+            .insert(request_id.to_owned(), cancelled.clone());
+        let result = self.transcribe_request(request_id, pcm, &cancelled);
+        self.in_flight.lock().unwrap().remove(request_id);
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(AsrError::new("cancelled", "cancelled"));
         }
         result
     }
-}
 
-impl LocalAsr {
-    fn transcribe_locked(
-        &self,
-        slot: &mut Option<HelperChild>,
-        request_id: &str,
-        pcm_path: &Path,
-    ) -> (Result<AsrTranscript, AsrError>, bool) {
-        let child = slot.as_mut().expect("helper child present");
-        child.seq += 1;
-        let request = serde_json::json!({
-            "id": child.seq,
-            "cmd": "transcribe",
-            "pcm": pcm_path.to_string_lossy(),
-            "engine": self.config.engine.to_string_lossy(),
-            "model": self.config.model.to_string_lossy(),
-            "backend": self.config.backend,
-        });
-        let line = match serde_json::to_string(&request) {
-            Ok(line) => line,
-            Err(error) => {
-                return (
-                    Err(AsrError::new(
-                        "engine_error",
-                        format!("无法编码辅助进程请求：{error}"),
-                    )),
-                    false,
-                )
-            }
-        };
-        if let Err(error) = writeln!(child.stdin, "{line}").and_then(|_| child.stdin.flush()) {
-            return (
-                Err(AsrError::new(
-                    "engine_error",
-                    format!("语音识别辅助进程不可用：{error}"),
-                )),
-                true,
-            );
-        }
-        {
-            let child_handle = child.child.clone();
-            if let Ok(mut active) = self.active.lock() {
-                *active = Some(ActiveRequest {
-                    request_id: request_id.to_owned(),
-                    child: child_handle,
-                });
-            }
-        }
-        let mut response = String::new();
-        let read = child.stdout.read_line(&mut response);
-        if let Ok(mut active) = self.active.lock() {
-            if active
-                .as_ref()
-                .is_some_and(|entry| entry.request_id == request_id)
-            {
-                *active = None;
-            }
-        }
-        let read = match read {
-            Ok(0) => {
-                let tail = Self::stderr_tail(&child.stderr)
-                    .map(|line| format!("（{line}）"))
-                    .unwrap_or_default();
-                return (
-                    Err(AsrError::new(
-                        "engine_error",
-                        format!("语音识别辅助进程意外退出{tail}"),
-                    )),
-                    true,
-                );
-            }
-            Ok(_) => response,
-            Err(error) => {
-                return (
-                    Err(AsrError::new(
-                        "engine_error",
-                        format!("读取语音识别结果失败：{error}"),
-                    )),
-                    true,
-                );
-            }
-        };
-        let value: serde_json::Value = match serde_json::from_str(read.trim()) {
-            Ok(value) => value,
-            Err(error) => {
-                let tail = Self::stderr_tail(&child.stderr)
-                    .map(|line| format!("（{line}）"))
-                    .unwrap_or_default();
-                return (
-                    Err(AsrError::new(
-                        "engine_error",
-                        format!("语音识别辅助进程返回了无效内容：{error}{tail}"),
-                    )),
-                    true,
-                );
-            }
-        };
-        if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-            let text = value
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let language = value
-                .get("language")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            (Ok(AsrTranscript { text, language }), false)
-        } else {
-            let code = value
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("engine_error");
-            let message = value
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("本地语音识别失败")
-                .trim()
-                .to_owned();
-            let mapped = match code {
-                "engine_missing" | "model_missing" => AsrError::new("asr_unavailable", message),
-                "empty_audio" | "invalid_pcm" => AsrError::new("empty_audio", message),
-                _ => AsrError::new("engine_error", format!("本地语音识别失败：{message}")),
-            };
-            // A load failure is not fatal to the helper process, but resetting
-            // it on engine errors keeps a partially loaded model from sticking.
-            let broken = code == "engine_load_failed" || code == "transcribe_failed";
-            (Err(mapped), broken)
+    fn cancel(&self, request_id: &str) {
+        if let Some(flag) = self.in_flight.lock().unwrap().get(request_id) {
+            flag.store(true, Ordering::Relaxed);
         }
     }
+}
+
+fn status_error(status: u16) -> AsrError {
+    let message = match status {
+        401 | 403 => format!("语音识别 API 鉴权失败（HTTP {status}），请检查 API Key"),
+        404 => "语音识别 API 地址无效（HTTP 404），请检查接口地址".to_owned(),
+        413 => "录音文件过大，请缩短后重试".to_owned(),
+        429 => "语音识别 API 请求过于频繁或额度不足（HTTP 429）".to_owned(),
+        500..=599 => format!("语音识别 API 服务暂时不可用（HTTP {status}）"),
+        _ => format!("语音识别 API 返回错误（HTTP {status}）"),
+    };
+    AsrError::new("engine_error", message)
+}
+
+fn parse_transcription(body: &str) -> Result<AsrTranscript, AsrError> {
+    let value: serde_json::Value = serde_json::from_str(body.trim()).map_err(|_| {
+        AsrError::new(
+            "engine_error",
+            "语音识别 API 响应格式无效，请确认接口兼容 OpenAI /audio/transcriptions",
+        )
+    })?;
+    let text = value
+        .get("text")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| {
+            AsrError::new(
+                "engine_error",
+                "语音识别 API 响应缺少 text 字段，请检查接口与模型",
+            )
+        })?;
+    let language = value
+        .get("language")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(AsrTranscript {
+        text: text.to_owned(),
+        language,
+    })
+}
+
+/// Wrap 16 kHz mono s16le PCM in a canonical 44-byte WAV header.
+fn wav_bytes(pcm: &[u8]) -> Vec<u8> {
+    let data = if pcm.len() % 2 == 1 {
+        &pcm[..pcm.len() - 1]
+    } else {
+        pcm
+    };
+    let data_len = data.len() as u32;
+    let mut wav = Vec::with_capacity(44 + data.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&ASR_SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(ASR_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(data);
+    wav
+}
+
+fn random_boundary() -> String {
+    let mut bytes = [0u8; 12];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let raw = nanos.to_le_bytes();
+        bytes.copy_from_slice(&raw[..12]);
+    }
+    format!("----PalmPadBoundary{}", hex::encode(bytes))
+}
+
+fn push_text_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(value.as_bytes());
+    body.extend_from_slice(b"\r\n");
+}
+
+fn multipart_body(config: &AsrApiConfig, wav: &[u8], boundary: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    push_text_field(&mut body, boundary, "model", &config.model);
+    if !config.language.is_empty() {
+        push_text_field(&mut body, boundary, "language", &config.language);
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+    body.extend_from_slice(wav);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= limit {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(limit).collect();
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn status_explains_missing_pieces() {
-        let dir = temp_dir("status");
-        let missing = dir.join("nope");
-        let config = AsrConfig {
-            helper: missing.clone(),
-            node: None,
-            node_detail: Some("no node".into()),
-            engine: missing.clone(),
-            model: missing.clone(),
-            backend: "cpu".into(),
-        };
-        let status = LocalAsr::new(config).status();
-        assert!(!status.available);
-        assert!(status.detail.unwrap().contains("辅助脚本"));
-
-        let helper = dir.join("helper.mjs");
-        std::fs::write(&helper, "// test").unwrap();
-        let config = AsrConfig {
-            helper: helper.clone(),
-            node: None,
-            node_detail: Some("no node here".into()),
-            engine: missing.clone(),
-            model: missing.clone(),
-            backend: "cpu".into(),
-        };
-        let status = LocalAsr::new(config).status();
-        assert!(!status.available);
-        assert!(status.detail.unwrap().contains("no node here"));
-
-        let config = AsrConfig {
-            helper: helper.clone(),
-            node: Some(NodeRuntime::Node(PathBuf::from("/bin/true"))),
-            node_detail: None,
-            engine: missing.clone(),
-            model: missing.clone(),
-            backend: "cpu".into(),
-        };
-        let status = LocalAsr::new(config).status();
-        assert!(!status.available);
-        assert!(status.detail.unwrap().contains("transcribe-cpp"));
-
-        let engine = dir.join("index.js");
-        std::fs::write(&engine, "export {}").unwrap();
-        let config = AsrConfig {
-            helper,
-            node: Some(NodeRuntime::Node(PathBuf::from("/bin/true"))),
-            node_detail: None,
-            engine,
-            model: missing,
-            backend: "cpu".into(),
-        };
-        let status = LocalAsr::new(config).status();
-        assert!(!status.available);
-        assert!(status.detail.unwrap().contains("SenseVoice"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    use std::io::Write as _;
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::mpsc;
 
     #[test]
     fn disabled_engine_is_explicit() {
@@ -738,135 +535,304 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_before_start_does_not_spawn() {
-        let dir = temp_dir("cancel");
-        let helper = dir.join("helper.mjs");
-        std::fs::write(&helper, "// test").unwrap();
-        let engine = LocalAsr::new(AsrConfig {
-            helper,
-            node: Some(NodeRuntime::Node(PathBuf::from("/bin/true"))),
-            node_detail: None,
-            engine: PathBuf::from("/bin/true"),
-            model: PathBuf::from("/bin/true"),
-            backend: "cpu".into(),
-        });
-        engine.cancel("req-1");
-        let error = engine.transcribe("req-1", &[0u8; 8]).unwrap_err();
-        assert_eq!(error.code, "cancelled");
+    fn config_validation_rejects_partial_and_bad_urls() {
+        assert!(AsrApiConfig::default().validation_error().is_none());
+        let partial = AsrApiConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            ..Default::default()
+        };
+        let error = partial.validation_error().expect("partial config");
+        assert!(error.contains("模型"), "{error}");
+        assert!(error.contains("API Key"), "{error}");
+
+        let mut config = valid_config("http://127.0.0.1:9/v1");
+        config.base_url = "api.openai.com/v1".into();
+        assert!(config.validation_error().unwrap().contains("https://"));
+
+        config.base_url = "https://".into();
+        assert!(config.validation_error().is_some());
+
+        config.base_url = "https://api.openai.com/v1/".into();
+        assert!(config.validation_error().is_none());
+        assert_eq!(
+            config.endpoint(),
+            "https://api.openai.com/v1/audio/transcriptions"
+        );
+        config.base_url = "https://api.openai.com/v1/audio/transcriptions".into();
+        assert_eq!(
+            config.endpoint(),
+            "https://api.openai.com/v1/audio/transcriptions"
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_the_api_key() {
+        let config = valid_config("https://api.openai.com/v1");
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("test-key"), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
+    }
+
+    #[test]
+    fn config_round_trips_and_is_private() {
+        let dir = temp_dir("config");
+        let path = dir.join(AsrApiConfig::FILE_NAME);
+        let config = AsrApiConfig {
+            base_url: "  https://api.openai.com/v1  ".into(),
+            api_key: "  sk-test  ".into(),
+            model: " whisper-1 ".into(),
+            language: " zh ".into(),
+        };
+        config.clone().sanitized().save(&path).unwrap();
+        assert_eq!(AsrApiConfig::load(&path), config.sanitized());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        AsrApiConfig::delete(&path).unwrap();
+        assert!(!path.exists());
+        assert!(AsrApiConfig::load(&path).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    #[test]
+    fn engine_for_config_reports_disabled_and_ready() {
+        let error = engine_for_config(&AsrApiConfig::default()).err().expect("disabled");
+        assert!(error.contains("未配置语音识别 API"), "{error}");
+        let engine = engine_for_config(&valid_config("https://api.openai.com/v1")).unwrap();
+        assert!(engine.status().available);
+    }
+
+    #[test]
+    fn wav_header_is_16k_mono_pcm16() {
+        let pcm = [1u8, 2, 3, 4, 5, 6];
+        let wav = wav_bytes(&pcm);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + 6);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
+        assert_eq!(&wav[44..], &pcm);
+    }
+
+    #[test]
+    fn api_engine_posts_openai_compatible_transcription() {
+        let (base, captured) = spawn_mock(
+            http_response("200 OK", r#"{"text":" 你好 ","language":"zh"}"#),
+            Duration::ZERO,
+        );
+        let mut config = valid_config(&format!("{base}/v1"));
+        config.language = "zh".into();
+        let engine = ApiAsr::new(config).unwrap();
+        let pcm: Vec<u8> = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        let transcript = engine.transcribe("req-1", &pcm).unwrap();
+        assert_eq!(transcript.text, " 你好 ");
+        assert_eq!(transcript.language.as_deref(), Some("zh"));
+
+        let request = captured.lock().unwrap().take().expect("captured request");
+        assert!(
+            request
+                .head
+                .starts_with("POST /v1/audio/transcriptions HTTP/1.1"),
+            "{}",
+            request.head
+        );
+        let lower = request.head.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer test-key"),
+            "{}",
+            request.head
+        );
+        assert!(
+            lower.contains("content-type: multipart/form-data; boundary=----palmpadboundary"),
+            "{}",
+            request.head
+        );
+        let prefix = String::from_utf8_lossy(&request.body[..request.body.len().min(600)]).to_string();
+        assert!(prefix.contains("name=\"model\"\r\n\r\nwhisper-1"), "{prefix}");
+        assert!(prefix.contains("name=\"language\"\r\n\r\nzh"), "{prefix}");
+        assert!(
+            prefix.contains("name=\"file\"; filename=\"audio.wav\""),
+            "{prefix}"
+        );
+        assert!(prefix.contains("Content-Type: audio/wav"), "{prefix}");
+        assert!(request.body.windows(4).any(|window| window == b"RIFF"));
+        assert!(request.body.windows(4).any(|window| window == b"WAVE"));
+        assert!(
+            request.body.windows(pcm.len()).any(|window| window == pcm),
+            "WAV body must carry the PCM samples"
+        );
+        assert!(request.body.ends_with(b"--\r\n"));
+    }
+
+    #[test]
+    fn api_http_status_maps_to_engine_errors() {
+        let (base, _captured) = spawn_mock(http_response("401 Unauthorized", "no"), Duration::ZERO);
+        let engine = ApiAsr::new(valid_config(&format!("{base}/v1"))).unwrap();
+        let error = engine.transcribe("req-401", &[0u8; 64]).unwrap_err();
+        assert_eq!(error.code, "engine_error");
+        assert!(error.message.contains("鉴权失败"), "{}", error.message);
+        assert!(error.message.contains("401"), "{}", error.message);
+
+        let (base, _captured) = spawn_mock(http_response("200 OK", "not-json!"), Duration::ZERO);
+        let engine = ApiAsr::new(valid_config(&format!("{base}/v1"))).unwrap();
+        let error = engine.transcribe("req-bad", &[0u8; 64]).unwrap_err();
+        assert_eq!(error.code, "engine_error");
+        assert!(error.message.contains("响应格式无效"), "{}", error.message);
+    }
+
+    #[test]
+    fn api_timeout_maps_to_engine_timeout() {
+        let (base, _captured) = spawn_mock(
+            http_response("200 OK", r#"{"text":"x"}"#),
+            Duration::from_millis(700),
+        );
+        let engine = ApiAsr::with_timeout(
+            valid_config(&format!("{base}/v1")),
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        let error = engine.transcribe("req-slow", &[0u8; 64]).unwrap_err();
+        assert_eq!(error.code, "engine_timeout", "{}", error.message);
+    }
+
+    #[test]
+    fn cancel_marks_an_in_flight_request_cancelled() {
+        let (base, _captured) = spawn_mock(
+            http_response("200 OK", r#"{"text":"x"}"#),
+            Duration::from_millis(300),
+        );
+        let engine = Arc::new(ApiAsr::new(valid_config(&format!("{base}/v1"))).unwrap());
+        let worker = engine.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = worker.transcribe("req-cancel", &[0u8; 64]);
+            let _ = tx.send(result);
+        });
+        // Let the worker register the in-flight request before cancelling it.
+        let mut cancelled = false;
+        for _ in 0..100 {
+            if engine.in_flight.lock().unwrap().contains_key("req-cancel") {
+                engine.cancel("req-cancel");
+                cancelled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cancelled, "request never became in-flight");
+        let result = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(result.unwrap_err().code, "cancelled");
+    }
+
+    fn valid_config(base_url: &str) -> AsrApiConfig {
+        AsrApiConfig {
+            base_url: base_url.to_owned(),
+            api_key: "test-key".into(),
+            model: "whisper-1".into(),
+            language: String::new(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "palmpad-asr-test-{tag}-{}-{nanos}",
+            "palmpad-asr-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    /// Convert the 24 kHz/24-bit mono test WAV into 16 kHz mono s16le using
-    /// linear downsampling. Kept in the test so no parser crate is needed.
-    fn wav_to_16k_s16le(wav: &[u8]) -> Option<Vec<u8>> {
-        if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-            return None;
-        }
-        let mut offset = 12;
-        let mut channels = 0u16;
-        let mut sample_rate = 0u32;
-        let mut bits = 0u16;
-        let mut data: Option<&[u8]> = None;
-        while offset + 8 <= wav.len() {
-            let id = &wav[offset..offset + 4];
-            let size = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().ok()?) as usize;
-            let body_start = offset + 8;
-            let body_end = (body_start + size).min(wav.len());
-            let body = &wav[body_start..body_end];
-            match id {
-                b"fmt " if body.len() >= 16 => {
-                    channels = u16::from_le_bytes(body[2..4].try_into().ok()?);
-                    sample_rate = u32::from_le_bytes(body[4..8].try_into().ok()?);
-                    bits = u16::from_le_bytes(body[14..16].try_into().ok()?);
+    struct CapturedRequest {
+        head: String,
+        body: Vec<u8>,
+    }
+
+    fn http_response(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// Minimal one-shot HTTP server: captures the request and replies once
+    /// after `delay` so timeouts and cancellation are deterministic.
+    fn spawn_mock(
+        response: Vec<u8>,
+        delay: Duration,
+    ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let captured_thread = captured.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let read = match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+                    break position;
                 }
-                b"data" => data = Some(body),
-                _ => {}
+            };
+            let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let total = header_end + 4 + content_length;
+            while buffer.len() < total {
+                let read = match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                buffer.extend_from_slice(&chunk[..read]);
             }
-            offset = body_start + size + (size & 1);
-        }
-        let data = data?;
-        if channels != 1 || bits != 24 || sample_rate == 0 {
-            return None;
-        }
-        let frames = data.len() / 3;
-        let mut mono = Vec::with_capacity(frames);
-        for index in 0..frames {
-            let bytes = &data[index * 3..index * 3 + 3];
-            let value = ((bytes[0] as i32)
-                | ((bytes[1] as i32) << 8)
-                | ((bytes[2] as i8 as i32) << 16)) as f32
-                / 8_388_608.0;
-            mono.push(value);
-        }
-        let target = (frames as u64 * 16_000 / sample_rate as u64) as usize;
-        let mut pcm = Vec::with_capacity(target * 2);
-        for out_index in 0..target {
-            let position = out_index as f64 * sample_rate as f64 / 16_000.0;
-            let left = position.floor() as usize;
-            let frac = position - left as f64;
-            let a = mono.get(left).copied().unwrap_or(0.0);
-            let b = mono.get(left + 1).copied().unwrap_or(a);
-            let sample = a + (b - a) * frac as f32;
-            let quantized = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            pcm.extend_from_slice(&quantized.to_le_bytes());
-        }
-        Some(pcm)
+            let body = buffer
+                .get(header_end + 4..)
+                .map(|bytes| bytes.to_vec())
+                .unwrap_or_default();
+            *captured_thread.lock().unwrap() = Some(CapturedRequest { head, body });
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+        (format!("http://{addr}"), captured)
     }
 
-    #[test]
-    #[ignore = "needs Orca's transcribe-cpp engine, SenseVoice model and the sample WAV"]
-    fn real_speech_sample_transcribes_with_local_engine() {
-        let wav_path = std::env::var("PALMPAD_ASR_TEST_WAV")
-            .unwrap_or_else(|_| "/home/bbc/.omnivoice/outputs/2e42f81a.wav".into());
-        let wav = std::fs::read(&wav_path).expect("sample wav");
-        let pcm = wav_to_16k_s16le(&wav).expect("24k/24-bit mono wav");
-        assert_eq!(pcm.len() % 2, 0);
-        let engine = LocalAsr::from_env();
-        let status = engine.status();
-        assert!(
-            status.available,
-            "local ASR unavailable: {:?}",
-            status.detail
-        );
-        let transcript = engine.transcribe("real-sample", &pcm).expect("transcribe");
-        eprintln!(
-            "language={:?} text={}",
-            transcript.language, transcript.text
-        );
-        assert!(
-            transcript.text.contains("欢迎使用"),
-            "unexpected transcript: {}",
-            transcript.text
-        );
-        assert!(
-            transcript.text.contains("声音"),
-            "unexpected transcript: {}",
-            transcript.text
-        );
-    }
-
-    #[test]
-    #[ignore = "needs Orca's transcribe-cpp engine and SenseVoice model"]
-    fn short_silence_returns_empty_text() {
-        let engine = LocalAsr::from_env();
-        if !engine.status().available {
-            return;
-        }
-        let pcm = vec![0u8; 16_000 * 2]; // 1 s of silence
-        let transcript = engine.transcribe("silence", &pcm).expect("transcribe");
-        assert_eq!(transcript.text, "");
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
     }
 }

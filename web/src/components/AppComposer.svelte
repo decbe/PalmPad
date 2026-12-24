@@ -5,6 +5,7 @@
     cancelUpload,
     clearDraft,
     collapseComposer,
+    dismissEnterReady,
     dismissUpload,
     onComposerFocus,
     onComposerKeydown,
@@ -12,19 +13,90 @@
     onInput,
     openHistoryFromComposer,
     pickFiles,
+    pressEnterFromVoice,
     sendFromComposer,
-    toggleAutoSend,
     toggleDictation,
     toggleKeyboard,
   } from "../lib/app/composer.js";
   import { inputBlocked, press, pressCombo, pressShortcut, toggleDrag } from "../lib/app/input.js";
   import { haptic } from "../lib/app/shell.js";
+  import { voiceKeyMode } from "../lib/voiceKey.js";
   import KeyboardDrawer from "./KeyboardDrawer.svelte";
   import { uploadPercent } from "../lib/upload";
 
   const isCapsule = $derived(!app.composerExpanded && app.composerPanel !== "keyboard");
   const expandedSurface = $derived(!isCapsule);
   const recording = $derived(app.dictationState !== "idle");
+  const voiceMode = $derived(voiceKeyMode(app.dictationState, app.enterReady));
+  const voiceDone = $derived(voiceMode === "done");
+  const voiceEnter = $derived(voiceMode === "enter");
+  const voiceLabel = $derived(
+    voiceMode === "done"
+      ? "完成（长按取消）"
+      : voiceMode === "busy"
+        ? app.dictationState === "transcribing"
+          ? "正在识别，点击取消"
+          : "正在准备麦克风，点击取消"
+        : voiceMode === "enter"
+          ? "回车（电脑）"
+          : "语音输入",
+  );
+  const voiceTitle = $derived(
+    voiceMode === "done"
+      ? "完成（长按取消）"
+      : voiceMode === "enter"
+        ? "回车（电脑，长按切回语音）"
+        : app.asrButtonTitle,
+  );
+
+  const VOICE_HOLD_MS = 600;
+  let voiceHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  let voiceHoldFired = false;
+  let voiceHoldAt = 0;
+
+  function clearVoiceHold(): void {
+    if (voiceHoldTimer !== null) {
+      clearTimeout(voiceHoldTimer);
+      voiceHoldTimer = null;
+    }
+  }
+
+  // Long-press is the secondary action: cancel a recording, or abandon the
+  // 回车 key without firing it. A normal tap just advances the state.
+  function onVoicePointerDown(event: PointerEvent): void {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    clearVoiceHold();
+    voiceHoldFired = false;
+    if (voiceDone) {
+      voiceHoldTimer = setTimeout(() => {
+        voiceHoldTimer = null;
+        voiceHoldFired = true;
+        voiceHoldAt = Date.now();
+        cancelDictation();
+      }, VOICE_HOLD_MS);
+    } else if (voiceEnter) {
+      voiceHoldTimer = setTimeout(() => {
+        voiceHoldTimer = null;
+        voiceHoldFired = true;
+        voiceHoldAt = Date.now();
+        haptic(5);
+        dismissEnterReady();
+      }, VOICE_HOLD_MS);
+    }
+  }
+
+  function onVoiceTap(): void {
+    if (voiceHoldFired && Date.now() - voiceHoldAt < 1000) {
+      voiceHoldFired = false;
+      return;
+    }
+    voiceHoldFired = false;
+    if (voiceEnter) {
+      pressEnterFromVoice();
+      return;
+    }
+    toggleDictation();
+  }
 
   function clock(seconds: number): string {
     const whole = Math.max(0, Math.floor(seconds));
@@ -33,6 +105,43 @@
     return `${mm}:${ss}`;
   }
 </script>
+
+{#snippet voiceKey()}
+  <button
+    type="button"
+    class="composer-circle voice-key"
+    class:done={voiceDone}
+    class:busy={voiceMode === "busy"}
+    class:enter={voiceEnter}
+    disabled={!app.connected}
+    onclick={onVoiceTap}
+    onpointerdown={onVoicePointerDown}
+    onpointerup={clearVoiceHold}
+    onpointercancel={clearVoiceHold}
+    onpointerleave={clearVoiceHold}
+    oncontextmenu={(event) => {
+      if (voiceDone || voiceEnter) event.preventDefault();
+    }}
+    aria-label={voiceLabel}
+    title={voiceTitle}
+  >
+    {#if voiceDone}
+      <span class="voice-done-label">完成</span>
+    {:else if voiceMode === "busy"}
+      <span class="asr-inline-spinner" aria-hidden="true"></span>
+    {:else if voiceEnter}
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
+        <path d="m9 11.5-4 4 4 4" />
+      </svg>
+    {:else}
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="9" y="3" width="6" height="11" rx="3" />
+        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
+      </svg>
+    {/if}
+  </button>
+{/snippet}
 
 <!-- Three-state floating composer: capsule, expanded card, keyboard drawer. -->
 <div
@@ -93,6 +202,7 @@
     class="composer-card"
     class:capsule={isCapsule}
     class:expanded={expandedSurface}
+    class:recording={recording}
     class:keyboard-open={app.composerPanel === "keyboard"}
     aria-label="输入文字"
   >
@@ -175,77 +285,13 @@
             <i></i><i></i><i></i><i></i><i></i>
           </span>
           <span class="asr-live-text">正在聆听 · {clock(app.dictationSeconds)}</span>
-          <button type="button" class="asr-live-btn ghost" onclick={cancelDictation}>取消</button>
-          <button type="button" class="asr-live-btn primary" onclick={toggleDictation}>完成</button>
         {:else}
           <span class="asr-spinner" aria-hidden="true"></span>
           <span class="asr-live-text">{app.dictationState === "transcribing" ? "正在识别…" : "准备麦克风…"}</span>
-          <button type="button" class="asr-live-btn ghost" onclick={cancelDictation}>取消</button>
         {/if}
       </div>
-    {:else if isCapsule}
-      <div class="composer-capsule-row">
-        <button
-          type="button"
-          class="composer-circle soft kbd"
-          class:on={app.composerPanel === "keyboard"}
-          aria-label="屏幕键盘"
-          title="屏幕键盘"
-          onclick={toggleKeyboard}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2.5" y="6" width="19" height="12" rx="2.6" />
-            <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 13.5h.01M10 13.5h.01M14 13.5h.01M18 13.5h.01M8 16.4h8" />
-          </svg>
-        </button>
-        <div class="composer-input capsule-input">
-          {#if app.previewActive}
-            <span class="preview-pulse" title="正在同步至电脑浮窗"></span>
-          {/if}
-          <textarea
-            bind:this={app.textareaEl}
-            bind:value={app.text}
-            oninput={onInput}
-            onfocus={onComposerFocus}
-            onkeydown={onComposerKeydown}
-            placeholder="轻点输入或语音上屏"
-            rows="1"
-            enterkeyhint="send"
-            aria-label="输入内容"
-          ></textarea>
-        </div>
-        <button
-          type="button"
-          class="composer-circle mic"
-          class:on={recording}
-          disabled={!app.connected}
-          onclick={toggleDictation}
-          aria-label="语音输入"
-          title={app.asrButtonTitle}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="9" y="3" width="6" height="11" rx="3" />
-            <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          class="composer-circle send"
-          disabled={app.submitBusy ||
-            !app.connected ||
-            (app.text.trim().length === 0 && app.uploads.length === 0) ||
-            app.uploadsPending}
-          onclick={sendFromComposer}
-          aria-label="发送"
-          title="发送"
-        >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" />
-          </svg>
-        </button>
-      </div>
     {:else}
-      <div class="composer-input">
+      <div class="composer-input" class:capsule-input={isCapsule}>
         {#if app.previewActive}
           <span class="preview-pulse" title="正在同步至电脑浮窗"></span>
         {/if}
@@ -255,12 +301,12 @@
           oninput={onInput}
           onfocus={onComposerFocus}
           onkeydown={onComposerKeydown}
-          placeholder="随心输入"
+          placeholder={isCapsule ? "轻点输入或语音上屏" : "随心输入"}
           rows="1"
           enterkeyhint="send"
           aria-label="输入内容"
         ></textarea>
-        {#if app.text.length > 0}
+        {#if !isCapsule && app.text.length > 0}
           <button type="button" class="clear-btn" onclick={clearDraft} aria-label="清空草稿">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18 6 6 18M6 6l12 12" />
@@ -268,91 +314,59 @@
           </button>
         {/if}
       </div>
+    {/if}
 
-      <div class="composer-row">
+    <div class="composer-row">
+      {#if !recording}
+        {#if isCapsule}
+          <button
+            type="button"
+            class="composer-circle soft kbd"
+            class:on={app.composerPanel === "keyboard"}
+            aria-label="屏幕键盘"
+            title="屏幕键盘"
+            onclick={toggleKeyboard}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2.5" y="6" width="19" height="12" rx="2.6" />
+              <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 13.5h.01M10 13.5h.01M14 13.5h.01M18 13.5h.01M8 16.4h8" />
+            </svg>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="composer-circle plus"
+            disabled={!app.connected}
+            onclick={pickFiles}
+            aria-label="添加附件"
+            title={app.attachLimits.available
+              ? "添加图片 / 视频 / 文件"
+              : (app.attachLimits.detail ?? "当前电脑未启用附件")}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+        {/if}
+      {/if}
+
+      <div class="composer-actions" role="group" aria-label="编辑与发送">
         <button
           type="button"
-          class="composer-circle plus"
-          disabled={!app.connected}
-          onclick={pickFiles}
-          aria-label="添加附件"
-          title={app.attachLimits.available
-            ? "添加图片 / 视频 / 文件"
-            : (app.attachLimits.detail ?? "当前电脑未启用附件")}
+          class="composer-circle key"
+          onclick={() => press("backspace")}
+          aria-label="退格"
+          title="退格（电脑）"
         >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
-            <path d="M12 5v14M5 12h14" />
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
+            <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
           </svg>
         </button>
-
-        <button
-          type="button"
-          class="composer-circle mic"
-          class:recording={app.dictationState === "recording"}
-          class:transcribing={app.dictationState === "transcribing" || app.dictationState === "starting"}
-          class:on={recording}
-          disabled={!app.connected}
-          onclick={toggleDictation}
-          aria-label={app.dictationState === "idle"
-            ? "语音输入"
-            : app.dictationState === "recording"
-              ? "停止录音并识别"
-              : app.dictationState === "transcribing"
-                ? "取消识别"
-                : "取消录音准备"}
-          title={app.asrButtonTitle}
-        >
-          {#if app.dictationState === "recording"}
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <rect x="6" y="6" width="12" height="12" rx="2.5" />
-            </svg>
-          {:else if app.dictationState === "transcribing" || app.dictationState === "starting"}
-            <span class="asr-inline-spinner" aria-hidden="true"></span>
-          {:else}
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="9" y="3" width="6" height="11" rx="3" />
-              <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
-            </svg>
-          {/if}
-        </button>
-
-        <button
-          type="button"
-          class="autosend-chip"
-          class:on={app.autoSend}
-          aria-pressed={app.autoSend}
-          onclick={toggleAutoSend}
-          title="发送后立即填入电脑"
-        >
-          <span class="autosend-dot" aria-hidden="true"></span>
-          {app.autoSend ? "自动发送" : "手动确认"}
-        </button>
-
-        <div class="composer-actions" role="group" aria-label="编辑与发送">
-          <button
-            type="button"
-            class="composer-circle"
-            onclick={() => press("backspace")}
-            aria-label="退格"
-            title="退格（电脑）"
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M20 6H9.8a2 2 0 0 0-1.5.7l-3.6 4.6a1 1 0 0 0 0 1.4l3.6 4.6a2 2 0 0 0 1.5.7H20a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 20 6Z" />
-              <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="composer-circle"
-            onclick={() => press("enter")}
-            aria-label="回车"
-            title="回车（电脑）"
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
-              <path d="m9 11.5-4 4 4 4" />
-            </svg>
-          </button>
+        {#if voiceEnter}
+          {@render voiceKey()}
+        {/if}
+        {#if !recording}
           <button
             type="button"
             class="composer-circle send"
@@ -368,9 +382,13 @@
               <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" />
             </svg>
           </button>
-        </div>
+        {/if}
       </div>
-    {/if}
+
+      {#if !voiceEnter}
+        {@render voiceKey()}
+      {/if}
+    </div>
 
     {#if app.composerPanel === "keyboard"}
       <div class="composer-panel keyboard" id="composerKeyboard">

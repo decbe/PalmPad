@@ -3,7 +3,8 @@
  * messages shared between RtcController and the top-bar toggle in App.svelte.
  */
 
-export type PhoneMicState = "off" | "starting" | "on" | "error";
+export type PhoneMicState = "off" | "starting" | "on" | "standby" | "error";
+export type MicPermission = "granted" | "prompt" | "denied" | "unknown";
 
 /** Same wording as the dictation microphone path in asr.ts. */
 export const MIC_INSECURE_MESSAGE =
@@ -21,6 +22,119 @@ export const MIC_UNAVAILABLE_MESSAGE =
   "电脑端虚拟麦克风不可用，请检查电脑端 PipeWire 与 pw-loopback";
 export const MIC_WRITE_FAILED_MESSAGE =
   "手机麦克风写入失败，请检查电脑端 PipeWire";
+export const MIC_STANDBY_MESSAGE = "麦克风正由其他设备使用，点按切换回本机";
+
+const MIC_PERMISSION_STORAGE_KEY = "palmpad.micPermission";
+
+function permissionStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Persisted fallback for browsers without permissions.query('microphone'). */
+export function storedMicPermission(): "granted" | "denied" | null {
+  try {
+    const value = permissionStorage()?.getItem(MIC_PERMISSION_STORAGE_KEY);
+    return value === "granted" || value === "denied" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberMicPermission(state: MicPermission): void {
+  try {
+    const storage = permissionStorage();
+    if (!storage) return;
+    if (state === "granted" || state === "denied") {
+      storage.setItem(MIC_PERMISSION_STORAGE_KEY, state);
+    } else if (state === "prompt" || state === "unknown") {
+      storage.removeItem(MIC_PERMISSION_STORAGE_KEY);
+    }
+  } catch {
+    // Storage unavailable: session-only state still works.
+  }
+}
+
+export function normalizeMicPermission(value: unknown): MicPermission {
+  return value === "granted" || value === "prompt" || value === "denied"
+    ? value
+    : "unknown";
+}
+
+export interface MicPermissionStatusLike {
+  state?: string;
+  onchange?: (() => void) | null;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+export interface MicPermissionWatch {
+  state: MicPermission;
+  dispose: () => void;
+}
+
+/**
+ * Probe the browser microphone permission and optionally subscribe to changes.
+ * Browsers without `navigator.permissions.query('microphone')` (notably older
+ * iOS Safari) fall back to the persisted result of a previous successful
+ * getUserMedia call, otherwise report `unknown` (keeping the node lazy).
+ */
+export async function probeMicPermission(
+  onChange?: (state: MicPermission) => void,
+): Promise<MicPermissionWatch> {
+  const globals = globalThis as unknown as {
+    navigator?: {
+      permissions?: {
+        query?: (descriptor: { name: string }) => Promise<MicPermissionStatusLike>;
+      };
+    };
+  };
+  try {
+    const status = await globals.navigator?.permissions?.query?.({ name: "microphone" });
+    if (status) {
+      const initial = normalizeMicPermission(status.state);
+      if (initial !== "unknown") rememberMicPermission(initial);
+      let disposed = false;
+      const emit = () => {
+        if (disposed) return;
+        const next = normalizeMicPermission(status.state);
+        rememberMicPermission(next);
+        onChange?.(next);
+      };
+      if (status.addEventListener) {
+        status.addEventListener("change", emit);
+      } else {
+        status.onchange = emit;
+      }
+      return {
+        state: initial !== "unknown"
+          ? initial
+          : (storedMicPermission() ?? "unknown"),
+        dispose: () => {
+          if (disposed) return;
+          disposed = true;
+          if (status.removeEventListener) {
+            status.removeEventListener("change", emit);
+          } else if (status.onchange === emit) {
+            status.onchange = null;
+          }
+        },
+      };
+    }
+  } catch {
+    // TypeError / unsupported descriptor: use the persisted fallback below.
+  }
+  return { state: storedMicPermission() ?? "unknown", dispose: () => {} };
+}
+
+export function micStandbyMessage(byDeviceName?: string | null): string {
+  const name = byDeviceName?.trim();
+  return name ? `已由「${name}」接管，点按切换回本机` : MIC_STANDBY_MESSAGE;
+}
 
 export interface MicCaptureError {
   code: string;
@@ -176,6 +290,8 @@ export function micToggleTitle(state: PhoneMicState, detail = ""): string {
       return "正在开启手机麦克风…";
     case "on":
       return "关闭手机麦克风";
+    case "standby":
+      return detail || "已由其他设备接管，点按切换回本机";
     case "error":
       return detail ? `手机麦克风不可用：${detail}` : "手机麦克风不可用";
     default:

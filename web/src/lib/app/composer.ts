@@ -12,6 +12,7 @@ export function appendDictatedText(recognized: string): void {
   const next = appendDictation(app.text, recognized);
   if (next === app.text) return;
   app.text = next;
+  app.enterReady = true;
   app.previewActive = app.text.trim().length > 0;
   syncTextareaHeight();
   schedulePreview(150);
@@ -29,12 +30,6 @@ export function collapseComposer(): void {
   app.textareaEl?.blur();
 }
 
-export function toggleAutoSend(): void {
-  shell.haptic(5);
-  app.autoSend = !app.autoSend;
-  app.notice = app.autoSend ? "自动发送已开启" : "已切换为手动上屏";
-}
-
 export function cancelDictation(): void {
   shell.haptic(5);
   app.dictation.cancel();
@@ -48,12 +43,13 @@ export function toggleDictation(): void {
   shell.haptic(6);
   if (app.dictationState === "idle") {
     app.error = "";
+    app.enterReady = false;
     if (!app.client.supports("asr")) {
       app.error = "电脑端不支持语音识别，请更新电脑端 PalmPad 后重试";
       return;
     }
     if (app.asrHost && !app.asrHost.available) {
-      app.error = app.asrHost.detail ?? "电脑端未配置本地语音识别";
+      app.error = app.asrHost.detail ?? "电脑端未配置语音识别 API";
       return;
     }
     app.composerPanel = null;
@@ -72,6 +68,8 @@ export function syncTextareaHeight(): void {
 
 export function onInput(): void {
   syncTextareaHeight();
+  // Typing after a send/dictation means the user is editing, not submitting.
+  app.enterReady = false;
   if (!app.connected) return;
   app.previewActive = app.text.trim().length > 0;
   schedulePreview(150);
@@ -97,6 +95,7 @@ export function sendPreviewNow(): void {
 
 export function clearDraft(): void {
   app.text = "";
+  app.enterReady = false;
   app.previewActive = false;
   if (app.previewTimer) {
     clearTimeout(app.previewTimer);
@@ -115,12 +114,29 @@ export function toggleKeyboard(): void {
   }
   // The system IME and the shortcut keyboard must never be open together.
   app.textareaEl?.blur();
+  app.enterReady = false;
   app.composerPanel = "keyboard";
 }
 
 export function onComposerFocus(): void {
   app.composerPanel = null;
   app.composerExpanded = true;
+  app.enterReady = false;
+}
+
+/**
+ * The morphing voice key turned into the PC 回车 key: tap sends Enter and
+ * hands the slot back to the mic.
+ */
+export function pressEnterFromVoice(): void {
+  if (!app.connected || input.inputBlocked()) return;
+  input.press("enter");
+  app.enterReady = false;
+}
+
+/** Long-press on the 回车 state returns to the mic without pressing Enter. */
+export function dismissEnterReady(): void {
+  app.enterReady = false;
 }
 
 export function onComposerKeydown(event: KeyboardEvent): void {
@@ -132,7 +148,6 @@ export function onComposerKeydown(event: KeyboardEvent): void {
 }
 
 export function sendFromComposer(): void {
-  if (app.composerPanel === null) app.textareaEl?.focus({ preventScroll: true });
   void submitDraft(false);
 }
 
@@ -146,6 +161,7 @@ export function openHistoryFromComposer(): void {
 /** Re-fill the composer from a history entry without sending it yet. */
 export function refillDraft(text: string): void {
   app.text = text;
+  app.enterReady = false;
   app.previewActive = text.trim().length > 0;
   app.composerExpanded = true;
   app.composerPanel = null;
@@ -161,7 +177,7 @@ export async function resendText(text: string): Promise<void> {
   app.error = "";
   app.submitBusy = true;
   try {
-    const result = await app.client.commit(newId(), text, app.autoSend, []);
+    const result = await app.client.commit(newId(), text, []);
     if (result.status !== "failed") {
       app.counters.commits += 1;
       app.notice = "已重新发送";
@@ -338,9 +354,12 @@ export async function submitDraft(force: boolean): Promise<void> {
   try {
     // The host composes `body + "\n" + paths` and inserts it with the normal
     // text pipeline; text-only commits keep the old packet byte for byte.
-    const result = await app.client.commit(id, body, app.autoSend, paths);
+    const result = await app.client.commit(id, body, paths);
     if (result.status !== "failed") {
       app.text = "";
+      // A text commit is usually followed by Enter on the PC; arm the voice
+      // key for that so text-only sends keep the old 回车 workflow.
+      app.enterReady = body.length > 0;
       app.previewActive = false;
       app.counters.commits += 1;
       syncTextareaHeight();
@@ -403,5 +422,8 @@ app.dictation = new DictationController({
   },
   onNotice: (message) => {
     app.notice = message;
+  },
+  onReset: () => {
+    app.enterReady = false;
   },
 });

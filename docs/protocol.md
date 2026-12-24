@@ -8,7 +8,7 @@ scope, H.264 screen video, PC system audio and reverse phone-microphone Opus
 audio over the same peer connection) while keeping the WebSocket media lane as
 a fallback for **all three** media directions: H.264 screen video (kind 0x11),
 Opus system audio (kind 0x10) and 48 kHz mono PCM phone-microphone (kind 0x12).
-The `asr_*` messages (local PC speech-to-text, §4 Voice input)
+The `asr_*` messages (PC speech-to-text API, §4 Voice input)
 and the phone-microphone offer/`mic` scope are additive on v6 and do not bump
 the version. The Rust server, the PWA and the native host share this document.
 
@@ -377,12 +377,14 @@ anything. A failed commit inserts nothing, so the phone keeps its draft and
 paths and may retry; successful commits are cached by `(device, commit id)`
 exactly like text-only commits.
 
-### Voice input (local PC speech recognition)
+### Voice input (PC speech recognition)
 
-The phone can dictate into the composer, but the recognition runs on the PC
-using this machine's local transcribe-cpp (SenseVoice) engine and model from
-Orca. There is no cloud service and no API key; the PC does not need Orca's
-desktop UI to be running. The phone's system IME and `text_*` path are
+The phone can dictate into the composer, and the recognition runs on the PC
+through a pluggable ASR engine. The host calls an OpenAI-compatible
+`POST {base_url}/audio/transcriptions` endpoint (`multipart/form-data` WAV
+upload, `Authorization: Bearer`); the former local Node/transcribe-cpp/
+SenseVoice engine was removed. Without a saved API configuration the host
+reports the lane as disabled. The phone's system IME and `text_*` path are
 unchanged: recognised text is appended to the draft and the user still taps
 send.
 
@@ -408,27 +410,28 @@ send.
 - **Capability and availability.** `hello.capabilities` includes `"asr"`.
   After `auth_ok` the phone may ask `config {key:"asr", value:"on"}` and the
   PC answers `config {key:"asr", value:{available, detail}}`; `detail` is a
-  readable Chinese explanation when the helper, Node, engine or model is
-  missing.
+  readable Chinese explanation when no backend is configured.
 - **Processing.** `asr_stop` queues a transcription off the control loop and
-  pushes `asr_result` or `asr_error` carrying the same `id`. The helper trims
-  leading/trailing silence, splits audio longer than the model's 30 s window
-  into ≤29 s pieces at the lowest-energy 20 ms frame near each boundary, and
-  concatenates the segment texts. Language is one of `zh`, `yue`, `en`, `ja`,
-  `ko` when detected (`language` is optional).
+  pushes `asr_result` or `asr_error` carrying the same `id`. An engine trims
+  leading/trailing silence and returns the recognised text; `language` is
+  optional.
 - **Lifecycle.** `asr_cancel`, a control-session close/replacement, device
   revocation or removing the `asr` scope cancels the capture and any running
-  transcription and kills the helper process. `asr_error` codes are
-  `asr_unavailable` (engine/model/Node missing or `PALMPAD_ASR=off`),
-  `too_long`, `empty_audio` (empty/too short/silent), `invalid_state`
-  (chunk/stop without a matching capture), `not_ready` (stale control
-  session), `engine_timeout` and `engine_error`.
-- **Host configuration.** Defaults probe `/opt/Orca` and
-  `~/.config/orca/speech-models/sense-voice-zh-en-ja-ko-yue/SenseVoiceSmall-Q8_0.gguf`;
-  `PALMPAD_ASR_NODE`, `PALMPAD_ASR_ENGINE_PATH`, `PALMPAD_ASR_MODEL`,
-  `PALMPAD_ASR_HELPER`, `PALMPAD_ASR_BACKEND` (default `cpu`) and
-  `PALMPAD_ASR=off` override them. The helper is `scripts/asr-helper.mjs`
-  (also bundled under `usr/lib/PalmPad/scripts/` in the deb/AppImage).
+  transcription. `asr_error` codes are `asr_unavailable` (no engine
+  configured), `too_long`, `empty_audio` (empty/too short/silent),
+  `invalid_state` (chunk/stop without a matching capture), `not_ready` (stale
+  control session), `engine_timeout` and `engine_error`.
+- **Host configuration.** No local runtime or model is required. The desktop
+  console (`触控与显示` → `语音识别 API`) edits API base URL, model, key and
+  optional language; they persist in `<data>/asr.json` (mode 0600 on Unix).
+  The key stays on the host: it is never sent to phones, broadcast in
+  `config`, or written to the audit log. `base_url` accepts either the API
+  root (`https://api.openai.com/v1`) or the full `/audio/transcriptions`
+  endpoint. Saving or clearing the config immediately reconfigures the engine
+  and broadcasts `config {key:"asr"}` to live sessions. HTTP failures map to
+  `engine_error` (401/403 auth, 404 endpoint, 429 quota, 5xx service) and a
+  45 s request timeout maps to `engine_timeout`; responses must be JSON with
+  a `text` string (optional `language`).
 
 ### Audio (legacy WebSocket fallback)
 
@@ -496,7 +499,7 @@ the host supports the fallback before attempting any `*_start` request.
 | `video_start` | phone → PC | `request_id?`, `options? {max_fps?, max_width?, max_height?, max_bitrate_kbps?}` |
 | `video_ticket` | PC → phone | `request_id?`, `ticket`, `expires_ms`, `codec`, `width`, `height`, `max_width`, `max_height`, `fps`, `bitrate_kbps` |
 | `video_error` | PC → phone | `request_id?`, `code`, `message` (required) |
-| `video_keyframe` | phone → PC | `request_id?` (requests a fresh IDR on the active WS video stream) |
+| `video_keyframe` | phone → PC | `request_id?` (requests a fresh IDR; coalesced host-wide to one per 500 ms) |
 | `video_stop` | phone → PC | `request_id?` |
 
 `video_start` is rejected with `video_error` when the device lacks the
@@ -798,7 +801,7 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
 | `mic_unavailable` | host virtual-microphone backend is unavailable (non-Linux, missing `pw-loopback`/`pw-cat`, or `audio` feature off) | show the reason; keep audio/video/ASR working; do not retry in a loop |
 | `audio_not_ready` | control session was replaced (reconnect race) | keep the intent and retry after reconnect |
-| `asr_unavailable` | host has no local ASR helper/Node/engine/model or `PALMPAD_ASR=off` | show the reason (`detail`); do not retry in a loop |
+| `asr_unavailable` | host has no ASR API configured (`<data>/asr.json` missing or incomplete) | show the reason (`detail`) and point the user to the desktop `触控与显示` page; do not retry in a loop |
 | `too_long` | voice capture exceeded the 60 s cap (`1 920 000` bytes) | stop recording; let the user retry shorter |
 | `empty_audio` | capture was shorter than 0.2 s or silent | show "没有识别到语音"; let the user retry |
 | `invalid_state` | `asr_chunk`/`asr_stop` for an unknown or replaced capture | restart dictation |

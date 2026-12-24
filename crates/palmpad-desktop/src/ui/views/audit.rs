@@ -175,13 +175,25 @@ pub fn render(
         .child(diag_card(shell, cx, p))
         .child(history_card(shell, cx, p))
         .child(audit_card(shell, cx, p))
-        .when(shell.history_off_pending, |page| {
-            page.child(history_off_modal(cx, p))
-        })
-        .when(shell.history_clear_pending, |page| {
-            page.child(clear_history_modal(cx, p))
-        })
         .into_any_element()
+}
+
+/// Full-window overlays for the audit page. They live at the shell root (like
+/// the revoke and SAS overlays) so the absolute backdrop covers the whole
+/// window instead of being clipped or pushed off-screen by the page scroll.
+pub fn history_overlays(
+    shell: &mut ShellView,
+    cx: &mut Context<ShellView>,
+    p: &Palette,
+) -> Vec<gpui::AnyElement> {
+    let mut overlays = Vec::new();
+    if shell.history_off_pending {
+        overlays.push(history_off_modal(cx, p));
+    }
+    if shell.history_clear_pending {
+        overlays.push(clear_history_modal(cx, p));
+    }
+    overlays
 }
 
 fn diag_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {

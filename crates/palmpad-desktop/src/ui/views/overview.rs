@@ -754,7 +754,7 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
     let unavailable_hint = {
         #[cfg(target_os = "linux")]
         {
-            "需要 Linux xdg-desktop-portal ScreenCast + PipeWire，且以 video 特性构建"
+            "需要 Linux 图形会话（X11 直接采集，或 Wayland 的 xdg-desktop-portal ScreenCast + PipeWire）"
         }
         #[cfg(target_os = "macos")]
         {
@@ -769,16 +769,7 @@ fn screen_share_card(p: &Palette, cx: &mut Context<ShellView>) -> gpui::AnyEleme
             "当前平台不支持屏幕共享"
         }
     };
-    let idle_hint = {
-        #[cfg(target_os = "linux")]
-        {
-            "手机点「查看屏幕」会弹出系统共享授权；也可在此手动开启"
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            "手机点「查看屏幕」会自动开始屏幕共享；也可在此手动开启"
-        }
-    };
+    let idle_hint = "手机点「查看屏幕」会自动开始屏幕共享；也可在此手动开启";
     let subline = if !available {
         "当前环境无法采集屏幕".to_string()
     } else if active {

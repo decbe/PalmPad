@@ -31,7 +31,6 @@ PalmPad pairs a phone with a PC over the local network. The phone's browser beco
 - **Audio** — hear the PC's system audio on the phone, or use the phone as the PC's microphone via a virtual PipeWire source (Linux). WebRTC/Opus is the primary transport with an encrypted WebSocket Opus fallback.
 - **Screen sharing** — view the PC desktop on the phone with H.264 over WebRTC (xdg-desktop-portal ScreenCast + PipeWire on Linux), with a WebSocket video fallback.
 - **App shortcuts & commands** — expose selected PC apps to the phone's shortcut row and trigger predefined keyboard shortcuts.
-- **Local speech recognition** — on-device transcription (transcribe-cpp + SenseVoice) without cloud services; recognized text is appended to the draft, never sent automatically.
 - **Auto discovery** — mDNS, UDP beacon, and /24 scan find the PC on the LAN. Pairing uses a 6-digit SAS code; paired devices reconnect automatically.
 - **Privacy by design** — per-device permission scopes (`text`, `pointer`, `files`, `audio`, `mic`, `asr`, `video`, `apps`, `commands`), revocable at any time; all traffic is encrypted; diagnostics produce redacted reports.
 
@@ -94,7 +93,7 @@ Phone (Svelte 5 PWA)  ──Noise IK / MessagePack──▶  PalmPad desktop con
 ```
 
 - **`crates/palmpad-desktop`** — GPUI native console: QR pairing, SAS approval, device scopes, settings, HUD overlay, screen-share control, tray, single instance.
-- **`crates/palmpad-server`** — in-process axum server: pairing, device registry, text pipeline, file transfer, WebRTC signaling, audio/video lanes, audit, local ASR.
+- **`crates/palmpad-server`** — in-process axum server: pairing, device registry, text pipeline, file transfer, WebRTC signaling, audio/video lanes, audit, OpenAI-compatible speech-to-text API.
 - **`crates/palmpad-{core,crypto,protocol}`** — wire schema, Noise handshake + lane AEAD, fast pointer/media framing.
 - **`crates/palmpad-{input,media,webrtc,discovery}`** — OS input backends and app switching; Opus/PipeWire/ScreenCast; str0m-based WebRTC; mDNS/beacon discovery.
 - **`web/`** — the Svelte PWA (phone client).

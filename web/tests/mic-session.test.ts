@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MIC_INSECURE_MESSAGE,
+  MIC_STANDBY_MESSAGE,
   MIC_PERMISSION_NEUTRAL_MESSAGE,
   MIC_PROMPT_MESSAGE,
   MIC_UNAVAILABLE_MESSAGE,
@@ -9,7 +10,11 @@ import {
   describeMicCaptureError,
   describeRtcMicError,
   isRtcMicFailure,
+  micStandbyMessage,
   micToggleTitle,
+  probeMicPermission,
+  rememberMicPermission,
+  storedMicPermission,
   syncPreservedReconcileFailure,
 } from "../src/lib/micSession";
 
@@ -141,5 +146,74 @@ describe("micSession helpers", () => {
     expect(micToggleTitle("starting")).toContain("正在开启");
     expect(micToggleTitle("on")).toBe("关闭手机麦克风");
     expect(micToggleTitle("error", "没有找到麦克风")).toContain("没有找到麦克风");
+  });
+
+  it("describes the standby takeover state", () => {
+    expect(micToggleTitle("standby")).toContain("接管");
+    expect(micStandbyMessage("iPad Air")).toBe("已由「iPad Air」接管，点按切换回本机");
+    expect(micStandbyMessage("")).toBe(MIC_STANDBY_MESSAGE);
+  });
+});
+
+describe("microphone permission probing", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function installStorage() {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value);
+      },
+      removeItem: (key: string) => {
+        values.delete(key);
+      },
+    };
+    vi.stubGlobal("localStorage", storage);
+    return values;
+  }
+
+  it("uses navigator.permissions and remembers changes", async () => {
+    installStorage();
+    const status: { state: string; onchange: (() => void) | null } = {
+      state: "prompt",
+      onchange: null,
+    };
+    vi.stubGlobal("navigator", {
+      permissions: { query: async () => status },
+    });
+    const changes: string[] = [];
+    const watch = await probeMicPermission((state) => changes.push(state));
+    expect(watch.state).toBe("prompt");
+    status.state = "granted";
+    status.onchange?.();
+    expect(changes).toEqual(["granted"]);
+    expect(storedMicPermission()).toBe("granted");
+    status.state = "denied";
+    status.onchange?.();
+    expect(storedMicPermission()).toBe("denied");
+    watch.dispose();
+    status.onchange = null;
+  });
+
+  it("falls back to persisted permission when query is unsupported", async () => {
+    const values = installStorage();
+    vi.stubGlobal("navigator", {
+      permissions: {
+        query: async () => {
+          throw new TypeError("unsupported");
+        },
+      },
+    });
+    expect((await probeMicPermission()).state).toBe("unknown");
+    rememberMicPermission("granted");
+    expect(values.get("palmpad.micPermission")).toBe("granted");
+    expect((await probeMicPermission()).state).toBe("granted");
+    rememberMicPermission("denied");
+    expect((await probeMicPermission()).state).toBe("denied");
+    rememberMicPermission("unknown");
+    expect(storedMicPermission()).toBeNull();
   });
 });

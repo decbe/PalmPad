@@ -62,7 +62,7 @@ impl Tab {
         match self {
             Tab::Overview => "扫码配对手机，查看运行状态",
             Tab::Devices => "权限、在线状态与控制权",
-            Tab::Settings => "上屏方式、触控手感与两块 HUD",
+            Tab::Settings => "上屏方式、语音 API、触控手感与两块 HUD",
             Tab::Apps => "固定到手机快捷栏的应用",
             Tab::Shortcuts => "电脑下发给手机的快捷键按钮",
             Tab::Audit => "运行环境、发送历史与审计日志",
@@ -233,6 +233,11 @@ pub struct ShellView {
     pub shortcut_editor: Option<crate::ui::views::shortcuts::ShortcutEditorState>,
     /// Which ⓘ help disclosures are expanded, keyed by their static id.
     pub help_open: std::collections::HashMap<&'static str, bool>,
+    /// Settings page ASR API fields (lazily created — InputState needs a Window).
+    pub asr_base_url: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
+    pub asr_api_key: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
+    pub asr_model: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
+    pub asr_language: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
 }
 
 /// What the apps page works on between rescans.
@@ -393,6 +398,10 @@ impl ShellView {
             apps_view: crate::ui::views::apps::AppsView::All,
             apps_error: None,
             shortcut_editor: None,
+            asr_base_url: None,
+            asr_api_key: None,
+            asr_model: None,
+            asr_language: None,
         }
     }
 
@@ -867,6 +876,7 @@ impl Render for ShellView {
             cx,
         );
         let revoke_overlay = crate::ui::views::devices::revoke_overlay(self, cx, &p);
+        let audit_overlays = crate::ui::views::audit::history_overlays(self, cx, &p);
 
         let page_column = div()
             .flex_1()
@@ -953,6 +963,7 @@ impl Render for ShellView {
         };
         shell
             .children(revoke_overlay)
+            .children(audit_overlays)
             .children(self.sas_overlay(&p, cx))
     }
 }
@@ -1257,9 +1268,11 @@ impl ShellView {
 
     /// Sidebar footer appearance & accent picker. The trigger shows the
     /// current appearance as text ("外观 · 浅色") so the entry is discoverable.
+    /// It sits at the very bottom of the sidebar, so the menu opens upward
+    /// (bottom-left anchored) instead of running off the bottom edge.
     fn render_theme_picker(&self) -> gpui::AnyElement {
         Popover::new("theme-menu")
-            .anchor(Anchor::TopLeft)
+            .anchor(Anchor::BottomLeft)
             .trigger(
                 gpui_kit::component::button::Button::new("theme-toggle")
                     .ghost()

@@ -391,6 +391,7 @@ export interface DictationHooks {
   onText?: (text: string) => void;
   onError?: (message: string) => void;
   onNotice?: (message: string) => void;
+  onReset?: () => void;
   createRecorder?: () => RecorderLike;
   newId?: () => string;
 }
@@ -409,7 +410,7 @@ export function describeAsrErrorCode(code: string, message?: string | null): str
     case "permission":
       return "电脑未授予语音识别权限，请在电脑端「设备」页开启「语音识别」";
     case "asr_unavailable":
-      return message?.trim() || "电脑端未配置本地语音识别（缺少引擎、模型或 Node）";
+      return message?.trim() || "电脑端未配置语音识别 API，请在电脑端「触控与显示」页填写";
     case "too_long":
       return message?.trim() || `单次录音最长 ${ASR_MAX_SECONDS} 秒，请缩短后重试`;
     case "empty_audio":
@@ -418,9 +419,9 @@ export function describeAsrErrorCode(code: string, message?: string | null): str
     case "not_ready":
       return message?.trim() || "录音会话已失效，请重新连接后重试";
     case "engine_timeout":
-      return message?.trim() || "本地语音识别超时，请重试";
+      return message?.trim() || "语音识别 API 请求超时，请重试";
     case "engine_error":
-      return message?.trim() || "本地语音识别失败，请检查电脑端语音模型";
+      return message?.trim() || "语音识别 API 调用失败，请检查电脑端配置";
     case "cancelled":
       return "";
     default:
@@ -681,5 +682,6 @@ export class DictationController {
     this.active = null;
     this.setState("idle");
     if (active) void active.recorder.stop().catch(() => undefined);
+    this.hooks.onReset?.();
   }
 }

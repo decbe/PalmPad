@@ -150,6 +150,15 @@ export function maybeRetryWsMic(current: PalmpadClient, reason: unknown): void {
   }, delay);
 }
 
+export function stopWsVideoPlaybackCheck(): void {
+  app.wsVideo?.stopPlaybackCheck();
+  app.wsCandidate?.controller.stopPlaybackCheck();
+}
+
+export function resumeWsVideoPlaybackCheck(): void {
+  app.wsVideo?.resumePlaybackCheck();
+}
+
 export function stopWsVideo(reason = "stopped"): void {
   // A candidate may exist without a promoted wsVideo; stop it too.
   discardWsCandidate(reason);

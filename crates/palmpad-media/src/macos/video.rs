@@ -36,6 +36,7 @@ pub(crate) struct MacVideoBackend {
     permission_requested: Arc<AtomicBool>,
     stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl MacVideoBackend {
@@ -73,6 +74,7 @@ impl MacVideoBackend {
             permission_requested: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(Mutex::new(None)),
             thread: Mutex::new(None),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -143,6 +145,8 @@ impl VideoBackend for MacVideoBackend {
         self.frames_tx.send_replace(None);
         self.cursor_supported.store(false, Ordering::Relaxed);
         self.keyframe.store(0, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self.generation.load(Ordering::Acquire);
         let stop = Arc::new(AtomicBool::new(false));
         *self.stop.lock().unwrap() = Some(stop.clone());
         let context = WorkerContext {
@@ -156,6 +160,8 @@ impl VideoBackend for MacVideoBackend {
             frame_seq: self.frame_seq.clone(),
             bitrate_kbps: self.bitrate_kbps.clone(),
             permission_requested: self.permission_requested.clone(),
+            generation,
+            shared_generation: self.generation.clone(),
         };
         match std::thread::Builder::new()
             .name("palmpad-mac-video".into())
@@ -201,6 +207,8 @@ struct WorkerContext {
     frame_seq: Arc<AtomicU64>,
     bitrate_kbps: Arc<AtomicU32>,
     permission_requested: Arc<AtomicBool>,
+    generation: u64,
+    shared_generation: Arc<AtomicU64>,
 }
 
 fn select_display() -> u32 {
@@ -395,14 +403,16 @@ fn run_worker(context: WorkerContext) {
                     keyframe,
                     seq: context.frame_seq.fetch_add(1, Ordering::Relaxed),
                 };
-                context.frames_tx.send_replace(Some(Arc::new(frame)));
-                if let Ok(mut status) = context.status.lock() {
-                    if status.enabled {
-                        status.capturing = true;
-                        status.width = out_w;
-                        status.height = out_h;
-                        status.fps = context.config.max_fps;
-                        status.detail = None;
+                if context.generation == context.shared_generation.load(Ordering::Acquire) {
+                    context.frames_tx.send_replace(Some(Arc::new(frame)));
+                    if let Ok(mut status) = context.status.lock() {
+                        if status.enabled {
+                            status.capturing = true;
+                            status.width = out_w;
+                            status.height = out_h;
+                            status.fps = context.config.max_fps;
+                            status.detail = None;
+                        }
                     }
                 }
             }
@@ -412,6 +422,25 @@ fn run_worker(context: WorkerContext) {
         unsafe {
             ffi::pm_mac_video_stop();
         }
+        if context.generation == context.shared_generation.load(Ordering::Acquire) {
+            context.cursor_supported.store(false, Ordering::Relaxed);
+            context.cursor_tx.send_replace(Some(VideoCursor {
+                x: 0.0,
+                y: 0.0,
+                visible: false,
+            }));
+            if let Ok(mut status) = context.status.lock() {
+                status.capturing = false;
+            }
+        }
+        sleep_interruptible(&context.stop, Duration::from_millis(300));
+    }
+
+    unsafe {
+        ffi::pm_mac_video_stop();
+    }
+    if context.generation == context.shared_generation.load(Ordering::Acquire) {
+        context.frames_tx.send_replace(None);
         context.cursor_supported.store(false, Ordering::Relaxed);
         context.cursor_tx.send_replace(Some(VideoCursor {
             x: 0.0,
@@ -420,24 +449,9 @@ fn run_worker(context: WorkerContext) {
         }));
         if let Ok(mut status) = context.status.lock() {
             status.capturing = false;
-        }
-        sleep_interruptible(&context.stop, Duration::from_millis(300));
-    }
-
-    unsafe {
-        ffi::pm_mac_video_stop();
-    }
-    context.frames_tx.send_replace(None);
-    context.cursor_supported.store(false, Ordering::Relaxed);
-    context.cursor_tx.send_replace(Some(VideoCursor {
-        x: 0.0,
-        y: 0.0,
-        visible: false,
-    }));
-    if let Ok(mut status) = context.status.lock() {
-        status.capturing = false;
-        if status.enabled {
-            status.detail = Some("屏幕采集已停止".to_owned());
+            if status.enabled {
+                status.detail = Some("屏幕采集已停止".to_owned());
+            }
         }
     }
 }

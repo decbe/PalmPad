@@ -228,12 +228,21 @@ mod linux {
 
             // Prefer the window that already exists: `gtk-launch` alone starts
             // a second instance or does nothing for Electron apps, and never
-            // guarantees the old window reaches the front.
+            // guarantees the old window reaches the front. Only a window that
+            // can actually be shown counts as handled; hidden helper windows
+            // and withdrawn windows fall through to the launcher (which lets
+            // PalmPad and other single-instance apps restore their real one).
             if let Some(window) = crate::linux::window::find_window(target.keys()) {
-                if let Err(error) = crate::linux::window::raise_window(window) {
-                    tracing::warn!(%error, id, "cannot raise the existing app window");
+                match crate::linux::window::raise_window(window) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            id,
+                            "cannot raise the existing app window; launching instead"
+                        );
+                    }
                 }
-                return Ok(());
             }
 
             // gtk-launch resolves the desktop id through the same XDG search

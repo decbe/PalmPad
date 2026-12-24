@@ -5,7 +5,8 @@
 use gpui::prelude::*;
 use gpui::{div, px, Context, Window};
 use gpui_kit::base::slider::SliderState;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -16,7 +17,7 @@ use super::shell::store_magnifier_size;
 use super::shell::store_pointer;
 use super::shell::ShellView;
 use super::shell::ThemePref;
-use crate::ui::components::{card, card_hint, card_title, segmented, setting_row};
+use crate::ui::components::{card, card_hint, card_title, pill, segmented, setting_row};
 use crate::ui::theme::{
     mono_font_family, AccentTheme, Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_BODY, TEXT_HINT,
 };
@@ -29,10 +30,10 @@ type PresetEntry = (&'static str, &'static str, Option<PointerPreset>, bool);
 
 pub fn render(
     shell: &mut ShellView,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<ShellView>,
     p: &Palette,
-    _layout: &crate::ui::layout::Layout,
+    layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
     let mut root = div().v_flex().gap(px(16.));
     if shell.saved_recently() {
@@ -51,6 +52,7 @@ pub fn render(
     }
     root.child(appearance_card(shell, cx, p))
         .child(text_card(shell, cx, p))
+        .child(asr_api_card(shell, window, cx, p, layout))
         .child(touchpad_card(shell, cx, p))
         .child(input_hud_card(shell, cx, p))
         .child(phone_hud_card(shell, cx, p))
@@ -258,6 +260,236 @@ fn text_card(_shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
             p,
         ))
         .into_any_element()
+}
+
+// ---- speech recognition API ----------------------------------------------
+
+fn asr_api_card(
+    shell: &mut ShellView,
+    window: &mut Window,
+    cx: &mut Context<ShellView>,
+    p: &Palette,
+    layout: &crate::ui::layout::Layout,
+) -> gpui::AnyElement {
+    let saved = cx
+        .global::<crate::app::DesktopApp>()
+        .shell
+        .asr_config();
+    let status = cx
+        .global::<crate::app::DesktopApp>()
+        .shell
+        .app_state
+        .asr_status();
+
+    if shell.asr_base_url.is_none() {
+        let base_url = saved.base_url.clone();
+        shell.asr_base_url = Some(cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.openai.com/v1")
+                .default_value(base_url)
+        }));
+        let model = saved.model.clone();
+        shell.asr_model = Some(cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("whisper-1 / gpt-4o-mini-transcribe")
+                .default_value(model)
+        }));
+        let api_key = saved.api_key.clone();
+        shell.asr_api_key = Some(cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("sk-…")
+                .masked(true)
+                .default_value(api_key)
+        }));
+        let language = saved.language.clone();
+        shell.asr_language = Some(cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("自动识别（可填 zh、en 等）")
+                .default_value(language)
+        }));
+    }
+
+    let configured = !saved.is_empty();
+    let status_pill = if status.available {
+        pill(format!("已就绪 · {}", saved.model), p.ok_soft, p.ok).into_any_element()
+    } else if configured {
+        pill("配置不完整", p.warn_soft, p.warn).into_any_element()
+    } else {
+        pill("未配置", p.fill, p.muted).into_any_element()
+    };
+
+    let field = |label: &'static str, input: &gpui::Entity<InputState>, masked: bool| {
+        let mut control = Input::new(input).w_full();
+        if masked {
+            control = control.mask_toggle();
+        }
+        div()
+            .v_flex()
+            .min_w(px(0.))
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(TEXT_HINT))
+                    .text_color(p.muted)
+                    .child(label),
+            )
+            .child(control)
+    };
+
+    let cols = if layout.narrow { 1 } else { 2 };
+    let fields = div()
+        .grid()
+        .grid_cols(cols)
+        .gap_3()
+        .child(field("接口地址", shell.asr_base_url.as_ref().unwrap(), false))
+        .child(field("模型", shell.asr_model.as_ref().unwrap(), false))
+        .child(field("API Key", shell.asr_api_key.as_ref().unwrap(), true))
+        .child(field("语言（可选）", shell.asr_language.as_ref().unwrap(), false));
+
+    let clear = Button::new("asr-clear")
+        .label("清空配置")
+        .disabled(!configured)
+        .on_click(cx.listener(|shell, _, window, cx| {
+            clear_asr_api(shell, window, cx);
+        }));
+    let save = Button::new("asr-save")
+        .primary()
+        .label("保存并应用")
+        .on_click(cx.listener(|shell, _, window, cx| {
+            save_asr_api(shell, window, cx);
+        }));
+
+    let mut body = card(p)
+        .v_flex()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(card_title("语音识别 API", p))
+                .child(status_pill),
+        )
+        .child(card_hint(
+            "手机语音输入通过 OpenAI 兼容的 /audio/transcriptions 接口转写，支持任意兼容服务",
+            p,
+        ));
+
+    if configured && !status.available {
+        body = body.child(
+            div()
+                .rounded(px(RADIUS_MD))
+                .bg(p.warn_soft)
+                .px(px(12.))
+                .py(px(8.))
+                .text_size(px(TEXT_HINT))
+                .text_color(p.warn)
+                .child(
+                    status
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "配置不可用，请检查后重新保存".into()),
+                ),
+        );
+    }
+
+    body.child(fields)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(TEXT_HINT))
+                        .line_height(px(17.))
+                        .text_color(p.muted)
+                        .child("API Key 仅保存在本机 asr.json（仅当前用户可读），不会下发给手机，也不写入审计日志"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(clear)
+                        .child(save),
+                ),
+        )
+        .into_any_element()
+}
+
+fn read_asr_input(
+    input: &Option<gpui::Entity<InputState>>,
+    cx: &Context<ShellView>,
+) -> String {
+    input
+        .as_ref()
+        .map(|input| input.read(cx).value().to_string())
+        .unwrap_or_default()
+}
+
+fn write_asr_input(
+    input: &Option<gpui::Entity<InputState>>,
+    value: String,
+    window: &mut Window,
+    cx: &mut Context<ShellView>,
+) {
+    if let Some(input) = input {
+        input.update(cx, |state, cx| state.set_value(value, window, cx));
+    }
+}
+
+fn save_asr_api(shell: &mut ShellView, window: &mut Window, cx: &mut Context<ShellView>) {
+    let config = palmpad_server::AsrApiConfig {
+        base_url: read_asr_input(&shell.asr_base_url, cx),
+        api_key: read_asr_input(&shell.asr_api_key, cx),
+        model: read_asr_input(&shell.asr_model, cx),
+        language: read_asr_input(&shell.asr_language, cx),
+    };
+    let result = cx
+        .global_mut::<crate::app::DesktopApp>()
+        .shell
+        .store_asr_config(config);
+    match result {
+        Ok(saved) => {
+            shell.error = None;
+            write_asr_input(&shell.asr_base_url, saved.base_url, window, cx);
+            write_asr_input(&shell.asr_model, saved.model, window, cx);
+            write_asr_input(&shell.asr_api_key, saved.api_key, window, cx);
+            write_asr_input(&shell.asr_language, saved.language, window, cx);
+            shell.saved_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+        }
+        Err(error) => shell.error = Some(format!("语音识别 API 保存失败：{error}")),
+    }
+    cx.notify();
+}
+
+fn clear_asr_api(shell: &mut ShellView, window: &mut Window, cx: &mut Context<ShellView>) {
+    let result = cx
+        .global_mut::<crate::app::DesktopApp>()
+        .shell
+        .store_asr_config(palmpad_server::AsrApiConfig::default());
+    match result {
+        Ok(_) => {
+            shell.error = None;
+            write_asr_input(&shell.asr_base_url, String::new(), window, cx);
+            write_asr_input(&shell.asr_model, String::new(), window, cx);
+            write_asr_input(&shell.asr_api_key, String::new(), window, cx);
+            write_asr_input(&shell.asr_language, String::new(), window, cx);
+            shell.saved_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+        }
+        Err(error) => shell.error = Some(format!("语音识别 API 清除失败：{error}")),
+    }
+    cx.notify();
 }
 
 // ---- touchpad ------------------------------------------------------------

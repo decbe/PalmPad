@@ -7,6 +7,7 @@
   let moreOpen = $state(false);
 
   const micActive = $derived(app.micState === "on" || app.micState === "starting");
+  const micStandby = $derived(app.micState === "standby");
   const videoActive = $derived(app.rtcStatus?.video === true || app.videoOpen);
   const audioActive = $derived(app.audioStatus !== "off");
   const streamCount = $derived(
@@ -142,6 +143,7 @@
             type="button"
             class="top-more-row"
             class:active={micActive}
+            class:standby={micStandby}
             role="menuitemcheckbox"
             aria-checked={micActive}
             disabled={app.linkDown && app.micState !== "on"}
@@ -152,8 +154,8 @@
               <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
             </svg>
             <span class="top-more-label">
-              <strong>{micActive ? "关闭手机麦克风" : "开启手机麦克风"}</strong>
-              <span>{micActive ? "语音正从手机传向电脑" : "把手机当作电脑麦克风"}</span>
+              <strong>{micActive ? "关闭手机麦克风" : micStandby ? "点按接管手机麦克风" : "开启手机麦克风"}</strong>
+              <span>{micActive ? "语音正从手机传向电脑" : micStandby ? (app.micDetail || "麦克风正由其他设备使用") : "把手机当作电脑麦克风"}</span>
             </span>
           </button>
         {/if}
@@ -197,21 +199,6 @@
             </span>
           </button>
         {/if}
-        <button
-          type="button"
-          class="top-more-row"
-          role="menuitem"
-          onclick={() => runAndClose(() => openSheet("session"))}
-        >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
-          </svg>
-          <span class="top-more-label">
-            <strong>连接与偏好</strong>
-            <span>主题、配色与连接详情</span>
-          </span>
-        </button>
       </div>
     {/if}
   {:else}

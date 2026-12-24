@@ -30,7 +30,6 @@ PalmPad 通过局域网把手机与电脑配对。手机浏览器即成为一个
 - **音频** —— 在手机上收听电脑系统音频，或把手机作为电脑麦克风（Linux 下通过 PipeWire 虚拟音源）。主传输为 WebRTC/Opus，失败时回退到加密 WebSocket Opus。
 - **屏幕共享** —— 在手机上查看电脑桌面，H.264 over WebRTC（Linux 使用 xdg-desktop-portal ScreenCast + PipeWire），并有 WebSocket 视频兜底。
 - **应用快捷方式与命令** —— 把选定的电脑应用暴露到手机快捷栏，并触发预定义的键盘快捷键。
-- **本地语音识别** —— 端侧转写（transcribe-cpp + SenseVoice），不依赖云服务；识别结果只追加到草稿，不会自动发送。
 - **自动发现** —— mDNS、UDP 广播与 /24 扫描在局域网内找到电脑。配对使用 6 位 SAS 验证码；已配对设备自动重连。
 - **隐私优先** —— 每台设备独立权限范围（`text`、`pointer`、`files`、`audio`、`mic`、`asr`、`video`、`apps`、`commands`），随时可撤销；所有流量加密；诊断报告经过脱敏。
 
@@ -93,7 +92,7 @@ Windows 与 macOS 后端已通过目标平台编译检查，但仍需真机验�
 ```
 
 - **`crates/palmpad-desktop`** —— GPUI 原生控制台：二维码配对、SAS 确认、设备权限、设置、HUD 浮层、屏幕共享控制、托盘、单实例。
-- **`crates/palmpad-server`** —— 进程内 axum 服务端：配对、设备注册表、文字管线、文件传输、WebRTC 信令、音视频通道、审计、本地 ASR。
+- **`crates/palmpad-server`** —— 进程内 axum 服务端：配对、设备注册表、文字管线、文件传输、WebRTC 信令、音视频通道、审计、OpenAI 兼容语音识别 API。
 - **`crates/palmpad-{core,crypto,protocol}`** —— 线上消息结构、Noise 握手 + 通道 AEAD、快速指针/媒体帧。
 - **`crates/palmpad-{input,media,webrtc,discovery}`** —— 各系统输入后端与应用切换；Opus/PipeWire/ScreenCast；基于 str0m 的 WebRTC；mDNS/广播发现。
 - **`web/`** —— Svelte PWA（手机客户端）。

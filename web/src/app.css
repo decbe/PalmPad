@@ -902,7 +902,7 @@ button {
 /* The keyboard is an overlay, not an extra row: hiding the card contents
    keeps their layout height while the keyboard covers the same surface. */
 .composer-card.keyboard-open > .composer-uploads,
-.composer-card.keyboard-open > .asr-status,
+.composer-card.keyboard-open > .asr-live,
 .composer-card.keyboard-open > .composer-input,
 .composer-card.keyboard-open > .composer-row {
   visibility: hidden;
@@ -1131,17 +1131,6 @@ button {
   background: var(--surface);
   color: var(--muted);
   opacity: 0.55;
-}
-.composer-circle.mic.recording {
-  border-color: transparent;
-  background: var(--danger-soft);
-  color: var(--danger);
-  box-shadow: 0 0 0 2px var(--danger-line);
-}
-.composer-circle.mic.transcribing {
-  border-color: transparent;
-  background: var(--accent-soft);
-  color: var(--accent-text);
 }
 
 .asr-status {
@@ -2198,6 +2187,7 @@ button {
 .no-flex-gap .composer-tool > * + * { margin-left: 5px; }
 .no-flex-gap .composer-uploads > * + * { margin-top: 4px; }
 .no-flex-gap .upload-item > * + * { margin-left: 7px; }
+.no-flex-gap .composer-row > * + * { margin-left: 8px; }
 .no-flex-gap .composer-actions > * + * { margin-left: 8px; }
 .no-flex-gap .drawer-body > * + * { margin-top: 6px; }
 .no-flex-gap .sheet-head > * + * { margin-left: 10px; }
@@ -2333,65 +2323,70 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
-/* 只读历史页 */
+/* 只读历史抽屉：与「连接与偏好」共用 .scrim / .sheet 外壳 */
 
-.history-sheet {
-  position: fixed;
-  inset: 0;
-  z-index: 70;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface);
-  animation: sheet-rise 0.2s var(--ease);
+.sheet.history-sheet {
+  height: 82%;
+  max-height: 82%;
 }
 
-.history-head {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: calc(env(safe-area-inset-top, 0px) + 8px) 16px 10px;
-  border-bottom: 1px solid var(--line);
-}
-.history-head h2 {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
+.history-head { flex: 0 0 auto; }
+.history-title { flex: 1 1 auto; min-width: 0; }
+/* Shared with the top bar's reconnect label, which relies on this base rule. */
 .history-sub {
   margin: 2px 0 0;
   font-size: 11px;
   color: var(--muted);
 }
-.history-head-actions { display: flex; align-items: center; gap: 6px; }
+.history-title .history-sub {
+  margin: 1px 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.3;
+}
+.history-head-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
+
+.sheet-body.history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  padding: 4px 20px 0;
+}
 
 .history-list {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  padding: 6px 10px calc(24px + env(safe-area-inset-bottom, 0px));
+  margin-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  border-radius: 16px;
+  background: var(--fill);
 }
+.history-list.empty { background: transparent; }
 
 .history-item {
   width: 100%;
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 10px;
-  border-radius: 14px;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 0;
   text-align: left;
 }
+.history-item + .history-item { border-top: 1px solid var(--line); }
+.history-item:first-child { border-top-left-radius: 16px; border-top-right-radius: 16px; }
+.history-item:last-child { border-bottom-left-radius: 16px; border-bottom-right-radius: 16px; }
 .history-item.plain { align-items: center; }
 .history-item.plain .history-text {
   white-space: nowrap;
   display: block;
   -webkit-line-clamp: unset;
 }
-.history-item:active { background: var(--fill); }
+.history-item:active { background: var(--surface-3); }
 .history-item .history-text {
   white-space: normal;
   display: -webkit-box;
@@ -2399,9 +2394,16 @@ button {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.history-item .history-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  font-size: 12px;
+}
 
 .history-empty {
-  padding: 48px 24px;
+  margin: 0;
+  padding: 44px 24px;
   text-align: center;
   color: var(--muted);
   font-size: 13px;
@@ -2410,18 +2412,18 @@ button {
 
 /* 单条详情（只读） */
 
-.history-detail {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 18px 18px calc(28px + env(safe-area-inset-bottom, 0px));
+.sheet-body.history-detail {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  padding: 4px 20px calc(20px + env(safe-area-inset-bottom, 0px));
 }
 
 .history-detail-text {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--fill);
   font-size: 16px;
   line-height: 1.65;
   color: var(--ink);
@@ -2434,17 +2436,35 @@ button {
 .history-meta {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  font-size: 12px;
+  padding: 0 14px;
+  border-radius: 16px;
+  background: var(--fill);
+  font-size: 13px;
   color: var(--muted);
 }
-.history-meta span { display: flex; gap: 8px; }
-.history-meta b { font-weight: 500; color: var(--ink-2); }
+.history-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  padding: 10px 0;
+}
+.history-meta-row + .history-meta-row { border-top: 1px solid var(--line); }
+.history-meta-row span { flex: 0 0 auto; }
+.history-meta-row b {
+  min-width: 0;
+  text-align: right;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
 
 .history-actions {
   display: flex;
   gap: 10px;
   margin-top: auto;
+  padding-top: 4px;
 }
 
 
@@ -2832,12 +2852,14 @@ button {
   inset: 0;
   z-index: 44;
   background: transparent;
+  pointer-events: auto;
 }
 .top-more-menu {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
   z-index: 46;
+  pointer-events: auto;
   width: min(286px, calc(100vw - 24px));
   padding: 6px;
   display: flex;
@@ -2864,6 +2886,9 @@ button {
 }
 .top-more-row:active { background: var(--fill); }
 .top-more-row.active { background: var(--accent-soft); color: var(--accent-text); }
+.top-more-row.standby { background: var(--fill); color: var(--muted); }
+.top-more-row.standby .top-more-label strong { color: var(--ink-2); font-weight: 500; }
+.top-more-row.standby svg { opacity: 0.55; }
 .top-more-row:disabled { opacity: 0.45; }
 .top-more-row svg { flex: 0 0 auto; }
 .top-more-label { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
@@ -2881,23 +2906,19 @@ button {
   box-shadow: var(--glass-shadow);
 }
 .composer-card.capsule {
-  min-height: 58px;
+  min-height: 100px;
   padding: 8px 10px;
-  border-radius: 29px;
+  border-radius: 28px;
   justify-content: center;
 }
 .composer-card.expanded {
   min-height: 148px;
   border-radius: 24px;
 }
-.composer-capsule-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
+.composer-card.recording { justify-content: center; }
 .composer-card.capsule .composer-input {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
+  width: 100%;
   min-width: 0;
   align-items: center;
 }
@@ -2913,38 +2934,42 @@ button {
 }
 .composer-card.capsule .composer-circle { width: 40px; height: 40px; }
 .composer-circle.soft { background: var(--fill); border-color: transparent; }
+.composer-circle.key { background: var(--fill); border-color: transparent; }
 .composer-tool.collapse { background: var(--fill); border-color: transparent; }
 .composer-toolbar .composer-tool { height: 36px; min-width: 36px; }
 .composer-toolbar .composer-tool.icon { width: 36px; }
 
-.autosend-chip {
-  flex: 0 0 auto;
+/* The far-right voice key stays circular while morphing: mic → 完成 → 回车. */
+.composer-circle.voice-key {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink-2);
-  font-size: 11px;
+  justify-content: center;
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.composer-circle.voice-key.done {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.voice-done-label {
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1;
   white-space: nowrap;
-  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
-.autosend-chip .autosend-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-.autosend-chip.on {
+.composer-circle.voice-key.busy {
   border-color: transparent;
   background: var(--accent-soft);
   color: var(--accent-text);
 }
-.autosend-chip.on .autosend-dot { background: var(--accent); }
+.composer-circle.voice-key.enter {
+  border-color: transparent;
+  background: var(--fill);
+  color: var(--ink-2);
+}
 
 .asr-live {
   display: flex;
@@ -2976,17 +3001,16 @@ button {
   0%, 100% { transform: scaleY(0.55); opacity: 0.6; }
   50% { transform: scaleY(1.9); opacity: 1; }
 }
-.asr-live-text { flex: 1 1 auto; min-width: 0; font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.asr-live-btn {
-  flex: 0 0 auto;
-  height: 34px;
-  padding: 0 14px;
-  border-radius: 999px;
+.asr-live-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 13px;
-  font-weight: 600;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
 }
-.asr-live-btn.ghost { background: var(--fill); color: var(--ink-2); }
-.asr-live-btn.primary { background: var(--accent); color: var(--accent-ink); }
 
 .pad.drag-locked { box-shadow: inset 0 0 0 2px var(--accent-soft); }
 .drag-lock-capsule {
@@ -3268,15 +3292,15 @@ button {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px 4px;
+  padding: 0;
 }
 .history-search {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 42px;
-  padding: 0 10px;
-  border-radius: 13px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 14px;
   background: var(--fill);
   color: var(--muted);
 }
@@ -3329,7 +3353,7 @@ button {
   flex-direction: column;
   gap: 3px;
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: 16px;
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 12px;
