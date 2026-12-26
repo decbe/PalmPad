@@ -285,7 +285,12 @@ async fn open_portal(restore_token: Option<&str>) -> Result<PortalCapture, Strin
         .create_session()
         .await
         .map_err(|error| format!("portal CreateSession failed: {error}"))?;
-    let persist = PersistMode::Application;
+    // Persistent mode: the system picker (GNOME 48+) then offers the
+    // "记住此选择" option and stores the chosen monitor in the portal's
+    // permission store, so the restore token survives app/portal restarts.
+    // Transient `Application` mode only lives in the portal's memory and
+    // forgets a multi-monitor selection on every restart.
+    let persist = PersistMode::ExplicitlyRevoked;
     // Cursor metadata lets the phone follow the PC pointer. Older portals
     // (for example wlroots without metadata support) keep the embedded cursor
     // and simply do not advertise the pointer-following mode.
