@@ -31,6 +31,9 @@ jobs:
             libfreetype-dev \
             libx11-dev \
             libxcb1-dev
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install opus
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
