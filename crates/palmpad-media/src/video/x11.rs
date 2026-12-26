@@ -264,7 +264,7 @@ impl PixelLayout {
         if bits_per_pixel != 24 && bits_per_pixel != 32 {
             return Err(format!("不支持的 X11 像素格式：{bits_per_pixel} bpp"));
         }
-        if scanline_pad == 0 || scanline_pad % 8 != 0 {
+        if scanline_pad == 0 || !scanline_pad.is_multiple_of(8) {
             return Err(format!("无效的 X11 行对齐：{scanline_pad}"));
         }
         Ok(Self {
@@ -276,7 +276,8 @@ impl PixelLayout {
     fn stride(self, width: u32) -> usize {
         let bits = width as usize * self.bits_per_pixel as usize;
         let pad = self.scanline_pad as usize;
-        ((bits + pad - 1) / pad * pad) / 8
+        let padded = bits.div_ceil(pad) * pad;
+        padded / 8
     }
 }
 
@@ -980,7 +981,7 @@ mod tests {
         let bgrx = PixelLayout::new(32, 32, ImageOrder::LSB_FIRST).unwrap();
         assert_eq!(bgrx.stride(1920), 1920 * 4);
         let bgr = PixelLayout::new(24, 32, ImageOrder::LSB_FIRST).unwrap();
-        assert_eq!(bgr.stride(1921), ((1921 * 24 + 31) / 32 * 32) / 8);
+        assert_eq!(bgr.stride(1921), ((1921usize * 24).div_ceil(32) * 32) / 8);
         assert!(PixelLayout::new(16, 32, ImageOrder::LSB_FIRST).is_err());
         assert!(PixelLayout::new(32, 32, ImageOrder::MSB_FIRST).is_err());
     }

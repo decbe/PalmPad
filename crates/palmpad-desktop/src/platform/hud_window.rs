@@ -330,10 +330,10 @@ impl HudWindow {
                     let scale = window.scale_factor().max(0.01);
                     let hwnd = super::window_ctl::raw_hwnd(window)?;
                     let (x, y) = win::client_position(hwnd)?;
-                    return Some(HudPosition {
+                    Some(HudPosition {
                         x: (x as f32 / scale).round() as i32,
                         y: (y as f32 / scale).round() as i32,
-                    });
+                    })
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
