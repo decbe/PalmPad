@@ -2,7 +2,7 @@
 
 **把手机变成电脑的触控板、键盘和音频端点。**
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-orange.svg)](LICENSE)
 [![Protocol v6](https://img.shields.io/badge/protocol-v6-blue.svg)](docs/protocol.md)
 
 <p align="center">
@@ -131,4 +131,4 @@ cd web && npm run check && npm test && npm run build
 
 ## 许可
 
-Apache-2.0 —— 见 [LICENSE](LICENSE)。第三方字体与媒体库各有其许可，见 `crates/palmpad-desktop/assets/fonts/LICENSE.txt`。
+PolyForm Noncommercial 1.0.0 许可 —— 个人及非商业用途免费使用，不允许任何商业用途；商业使用需获得作者授权（请联系作者）。详见 [LICENSE](LICENSE)。第三方字体与媒体库各有其许可，见 `crates/palmpad-desktop/assets/fonts/LICENSE.txt`。
