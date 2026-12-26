@@ -301,7 +301,10 @@ mod tests {
 
         // Fetch works from a nested directory, not just the root.
         let (path, size) = share.resolve_in(Some("photos/2026"), "a.jpg").unwrap();
-        assert_eq!(path, dir.join("photos/2026/a.jpg"));
+        assert_eq!(
+            fs::canonicalize(&path).unwrap(),
+            fs::canonicalize(dir.join("photos/2026/a.jpg")).unwrap()
+        );
         assert_eq!(size, 4);
         let (size, hash) = share.prepare_in(Some("photos/2026"), "a.jpg").unwrap();
         assert_eq!(size, 4);
@@ -379,7 +382,10 @@ mod tests {
         fs::write(dir.join("a.txt"), b"hello").unwrap();
         let share = ShareFolder::open(&dir).unwrap();
         let (path, size) = share.resolve("a.txt").unwrap();
-        assert_eq!(path, dir.join("a.txt"));
+        assert_eq!(
+            fs::canonicalize(&path).unwrap(),
+            fs::canonicalize(dir.join("a.txt")).unwrap()
+        );
         assert_eq!(size, 5);
 
         // Traversal is reduced to the final component, which is not in the
@@ -387,7 +393,10 @@ mod tests {
         assert!(share.resolve("../../etc/passwd").is_err());
         fs::write(dir.join("passwd"), b"inside").unwrap();
         let (path, _) = share.resolve("../../etc/passwd").unwrap();
-        assert_eq!(path, dir.join("passwd"));
+        assert_eq!(
+            fs::canonicalize(&path).unwrap(),
+            fs::canonicalize(dir.join("passwd")).unwrap()
+        );
         assert!(share.resolve(".hidden").is_err());
         assert!(share.resolve("missing.txt").is_err());
         fs::remove_dir_all(&dir).unwrap();
