@@ -65,8 +65,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows package
         shell: pwsh
-        env:
-          PALMPAD_BUNDLE_STEAM_AUDIO: "1"
         run: ./scripts/build-windows-bundle.ps1
       - name: Write checksums
         shell: pwsh

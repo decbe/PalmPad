@@ -431,9 +431,8 @@ the app's output when following the MicYou-style loopback setup.
 The `scripts/steam-audio/` directory vendors the x64 driver (`*.inf`, `*.sys`,
 `*.cat`), `install.ps1`, `configure.ps1`, and `LICENSE-SteamAudio.txt`
 (Valve's Eclipse Public License 2.0; the driver binaries are Microsoft
-WHQL-signed). The GitHub Actions Windows job sets `PALMPAD_BUNDLE_STEAM_AUDIO=1` by default,
-so release zips include `PalmPad/steam-audio/` and
-`PalmPad/Install-Steam-Microphone.cmd`. Local builds opt in the same way:
+WHQL-signed). Set `PALMPAD_BUNDLE_STEAM_AUDIO=1` when building to include
+`PalmPad/steam-audio/` and `PalmPad/Install-Steam-Microphone.cmd` in the zip:
 
 ```powershell
 $env:PALMPAD_BUNDLE_STEAM_AUDIO = '1'
