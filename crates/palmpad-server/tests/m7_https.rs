@@ -4,8 +4,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
@@ -24,8 +27,9 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
 fn temp_dir(tag: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "palmpad-https-{tag}-{}-{}",
+        "palmpad-https-{tag}-{}-{}-{seq}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
