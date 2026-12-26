@@ -2,7 +2,7 @@
 
 **Turn your phone into a trackpad, keyboard, and audio endpoint for your computer.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-orange.svg)](LICENSE)
 [![Protocol v6](https://img.shields.io/badge/protocol-v6-blue.svg)](docs/protocol.md)
 [![Platform: Linux · Windows · macOS](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)](#platform-support)
 
@@ -132,4 +132,4 @@ Issues and pull requests are welcome. Please run the checks above before submitt
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Third-party fonts and media libraries carry their own licenses; see `crates/palmpad-desktop/assets/fonts/LICENSE.txt`.
+PolyForm Noncommercial License 1.0.0 — free for personal and other noncommercial use; commercial use requires the author's permission (contact the author for commercial licensing). See [LICENSE](LICENSE). Third-party fonts and media libraries carry their own licenses; see `crates/palmpad-desktop/assets/fonts/LICENSE.txt`.

@@ -10,7 +10,7 @@ use gpui_kit::component::StyledExt as _;
 use super::shell::ShellView;
 use crate::ui::assets::qr_canvas;
 use crate::ui::components::{
-    card, card_title, help_disclosure, help_disclosure_custom, icon_text, pill, segmented,
+    card, card_title, help_disclosure, help_disclosure_custom, icon_text, pill, segmented_fill,
 };
 use crate::ui::theme::mono_font_family;
 use crate::ui::theme::{Palette, RADIUS_LG, RADIUS_SM, TEXT_BADGE, TEXT_HINT, TEXT_TITLE};
@@ -237,7 +237,7 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
             ShellView::toggle_help,
         ))
         .when(tls_available, |body| {
-            body.child(segmented(
+            body.child(segmented_fill(
                 "pair-scheme",
                 &[
                     ("https", "安全连接（推荐）", tls_selected),
@@ -252,6 +252,8 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
             div()
                 .flex()
                 .justify_center()
+                .self_center()
+                .size(px(240.))
                 .p(px(10.))
                 .rounded(px(RADIUS_LG))
                 .bg(gpui::white())

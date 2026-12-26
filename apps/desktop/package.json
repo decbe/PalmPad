@@ -1,6 +1,7 @@
 {
   "name": "palmpad-desktop-shell",
   "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
   "version": "0.1.0",
   "description": "Tauri v2 desktop shell for PalmPad",
   "scripts": {
