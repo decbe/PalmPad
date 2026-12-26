@@ -677,6 +677,27 @@ pub fn run() -> anyhow::Result<()> {
         })
         .detach();
 
+        // GPUI's cached `active` flag misses FocusOut when a window is
+        // unmapped or the WM hands focus away during a re-map, and a stale
+        // `true` here blocks every commit with "焦点在 PalmPad 窗口上". On X11
+        // ask the server which window actually owns the keyboard; the cached
+        // flag stays the Wayland fallback and a failed query keeps the cached
+        // answer so a transient X error does not flip the guard.
+        #[cfg(target_os = "linux")]
+        fn apply_x11_focus(main: bool, hud: bool, ids: &[u32]) -> (bool, bool) {
+            if window_ctl::current_backend() != Backend::Wayland && !ids.is_empty() {
+                if let Some(x11_main) = window_ctl::x11_active_is_one_of(ids) {
+                    return (x11_main, false);
+                }
+            }
+            (main, hud)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn apply_x11_focus(main: bool, hud: bool, _ids: &[u32]) -> (bool, bool) {
+            (main, hud)
+        }
+
         // Focus guard sampling: whether a PalmPad window owns the keyboard.
         // gpui exposes no activation callback on the main thread, so poll —
         // 500 ms is enough for the focus guard (it protects commits from
@@ -700,7 +721,7 @@ pub fn run() -> anyhow::Result<()> {
                     (main_handle, hud_window, spawn_due)
                 });
                 let mut hud_dead = false;
-                let (mut main, mut hud, main_raw, hud_raw) = cx.update(|cx| {
+                let (main, hud, main_raw, hud_raw) = cx.update(|cx| {
                     let main = main_handle
                         .map(|handle| {
                             let mut raw = None;
@@ -734,26 +755,8 @@ pub fn run() -> anyhow::Result<()> {
                     };
                     (main.0, hud.0, main.1, hud.1)
                 });
-                // GPUI's cached `active` flag misses FocusOut when a window is
-                // unmapped or the WM hands focus away during a re-map, and a
-                // stale `true` here blocks every commit with "焦点在 PalmPad
-                // 窗口上". On X11 ask the server which window actually owns
-                // the keyboard; the cached flag stays the Wayland fallback
-                // (no queryable active window there) and a failed query keeps
-                // the cached answer so a transient X error does not flip the
-                // guard.
-                #[cfg(target_os = "linux")]
-                {
-                    if window_ctl::current_backend() != Backend::Wayland {
-                        let ids: Vec<u32> = [main_raw, hud_raw].into_iter().flatten().collect();
-                        if !ids.is_empty() {
-                            if let Some(x11_main) = window_ctl::x11_active_is_one_of(&ids) {
-                                main = x11_main;
-                                hud = false;
-                            }
-                        }
-                    }
-                }
+                let ids: Vec<u32> = [main_raw, hud_raw].into_iter().flatten().collect();
+                let (main, hud) = apply_x11_focus(main, hud, &ids);
                 focus_for_poll.observe_main(main);
                 focus_for_poll.observe_hud(hud);
                 if hud_dead {

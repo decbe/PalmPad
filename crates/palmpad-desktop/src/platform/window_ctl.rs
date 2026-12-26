@@ -384,7 +384,7 @@ pub fn hide_current(window: &gpui::Window) -> bool {
 pub fn hide(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return handle
+        handle
             .update(cx, |_, window, _| {
                 let Some(hwnd) = raw_hwnd(window) else {
                     return false;
