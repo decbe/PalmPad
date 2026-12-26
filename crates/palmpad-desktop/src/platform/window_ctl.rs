@@ -393,7 +393,7 @@ pub fn hide(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
                 unsafe { ShowWindow(hwnd as _, SW_HIDE) };
                 true
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(target_os = "linux")]
     {

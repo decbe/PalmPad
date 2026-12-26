@@ -52,6 +52,18 @@ impl FakeVirtualMic {
     }
 }
 
+async fn wait_for_sinks(mic: &FakeVirtualMic, expected: usize) -> Vec<Arc<Mutex<FakeSinkState>>> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let sinks = mic.sinks();
+        if sinks.len() >= expected || Instant::now() >= deadline {
+            assert_eq!(sinks.len(), expected, "virtual mic sink count");
+            return sinks;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 impl VirtualMic for FakeVirtualMic {
     fn name(&self) -> &'static str {
         "fake virtual mic"
@@ -463,8 +475,7 @@ async fn ws_mic_ticket_writes_pcm_to_virtual_source() {
         .await
         .unwrap();
 
-    let sinks = fake.sinks();
-    assert_eq!(sinks.len(), 1, "one mic ticket opens one virtual sink");
+    let sinks = wait_for_sinks(&fake, 1).await;
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut samples = Vec::new();
     while Instant::now() < deadline {
@@ -632,8 +643,7 @@ async fn ws_mic_stream_stops_on_revoke() {
     let (_media, _) = connect_async(media_url(&server.control_url, &ticket.ticket))
         .await
         .unwrap();
-    let sinks = fake.sinks();
-    assert_eq!(sinks.len(), 1);
+    let sinks = wait_for_sinks(&fake, 1).await;
 
     assert!(server.state.revoke_device(&paired.device_id));
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -671,8 +681,7 @@ async fn removing_mic_scope_stops_stream_without_deadlock() {
     let (_media, _) = connect_async(media_url(&server.control_url, &ticket.ticket))
         .await
         .unwrap();
-    let sinks = fake.sinks();
-    assert_eq!(sinks.len(), 1);
+    let sinks = wait_for_sinks(&fake, 1).await;
 
     // Removing the scope must not deadlock in set_scopes (the ws_media lock
     // must be released before cancel_ws_media_device is called).
@@ -750,8 +759,7 @@ async fn video_stop_does_not_cancel_mic_stream() {
     let (_mmedia, _) = connect_async(media_url(&server.control_url, &mt.ticket))
         .await
         .unwrap();
-    let sinks = fake.sinks();
-    assert_eq!(sinks.len(), 1);
+    let sinks = wait_for_sinks(&fake, 1).await;
 
     // Stopping video must not cancel the mic stream.
     send_lane(
