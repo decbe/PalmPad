@@ -5,7 +5,6 @@
     cancelUpload,
     clearDraft,
     collapseComposer,
-    dismissEnterReady,
     dismissUpload,
     onComposerFocus,
     onComposerKeydown,
@@ -13,7 +12,6 @@
     onInput,
     openHistoryFromComposer,
     pickFiles,
-    pressEnterFromVoice,
     sendFromComposer,
     toggleDictation,
     toggleKeyboard,
@@ -27,9 +25,8 @@
   const isCapsule = $derived(!app.composerExpanded && app.composerPanel !== "keyboard");
   const expandedSurface = $derived(!isCapsule);
   const recording = $derived(app.dictationState !== "idle");
-  const voiceMode = $derived(voiceKeyMode(app.dictationState, app.enterReady));
+  const voiceMode = $derived(voiceKeyMode(app.dictationState));
   const voiceDone = $derived(voiceMode === "done");
-  const voiceEnter = $derived(voiceMode === "enter");
   const voiceLabel = $derived(
     voiceMode === "done"
       ? "完成（长按取消）"
@@ -37,16 +34,12 @@
         ? app.dictationState === "transcribing"
           ? "正在识别，点击取消"
           : "正在准备麦克风，点击取消"
-        : voiceMode === "enter"
-          ? "回车（电脑）"
-          : "语音输入",
+        : "语音输入",
   );
   const voiceTitle = $derived(
     voiceMode === "done"
       ? "完成（长按取消）"
-      : voiceMode === "enter"
-        ? "回车（电脑，长按切回语音）"
-        : app.asrButtonTitle,
+      : app.asrButtonTitle,
   );
 
   const VOICE_HOLD_MS = 600;
@@ -74,14 +67,6 @@
         voiceHoldAt = Date.now();
         cancelDictation();
       }, VOICE_HOLD_MS);
-    } else if (voiceEnter) {
-      voiceHoldTimer = setTimeout(() => {
-        voiceHoldTimer = null;
-        voiceHoldFired = true;
-        voiceHoldAt = Date.now();
-        haptic(5);
-        dismissEnterReady();
-      }, VOICE_HOLD_MS);
     }
   }
 
@@ -91,10 +76,6 @@
       return;
     }
     voiceHoldFired = false;
-    if (voiceEnter) {
-      pressEnterFromVoice();
-      return;
-    }
     toggleDictation();
   }
 
@@ -112,7 +93,6 @@
     class="composer-circle voice-key"
     class:done={voiceDone}
     class:busy={voiceMode === "busy"}
-    class:enter={voiceEnter}
     disabled={!app.connected}
     onclick={onVoiceTap}
     onpointerdown={onVoicePointerDown}
@@ -120,7 +100,7 @@
     onpointercancel={clearVoiceHold}
     onpointerleave={clearVoiceHold}
     oncontextmenu={(event) => {
-      if (voiceDone || voiceEnter) event.preventDefault();
+      if (voiceDone) event.preventDefault();
     }}
     aria-label={voiceLabel}
     title={voiceTitle}
@@ -129,11 +109,6 @@
       <span class="voice-done-label">完成</span>
     {:else if voiceMode === "busy"}
       <span class="asr-inline-spinner" aria-hidden="true"></span>
-    {:else if voiceEnter}
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M20 5v7.5a3 3 0 0 1-3 3H5" />
-        <path d="m9 11.5-4 4 4 4" />
-      </svg>
     {:else}
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="9" y="3" width="6" height="11" rx="3" />
@@ -363,9 +338,6 @@
             <path d="m12.6 9.8 4.4 4.4M17 9.8l-4.4 4.4" />
           </svg>
         </button>
-        {#if voiceEnter}
-          {@render voiceKey()}
-        {/if}
         {#if !recording}
           <button
             type="button"
@@ -385,9 +357,7 @@
         {/if}
       </div>
 
-      {#if !voiceEnter}
-        {@render voiceKey()}
-      {/if}
+      {@render voiceKey()}
     </div>
 
     {#if app.composerPanel === "keyboard"}

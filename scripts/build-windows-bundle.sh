@@ -94,6 +94,27 @@ cat > "$stage/PalmPad-Admin.cmd" <<'LAUNCH'
 start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~dp0palmpad.exe' -WorkingDirectory '%~dp0' -Verb RunAs"
 LAUNCH
 
+# Optional: bundle Valve's Steam Streaming audio driver (ECL-2.0) for the
+# phone → PC virtual microphone. Set PALMPAD_BUNDLE_STEAM_AUDIO=1 and place
+# the driver package under scripts/steam-audio/ (see docs/packaging.md).
+if [ "${PALMPAD_BUNDLE_STEAM_AUDIO:-0}" = 1 ]; then
+  steam_src="$root/scripts/steam-audio"
+  if [ -f "$steam_src/x64/SteamStreamingMicrophone.inf" ] && \
+     [ -f "$steam_src/x64/SteamStreamingMicrophone.sys" ] && \
+     [ -f "$steam_src/x64/steamstreamingmicrophone.cat" ]; then
+    mkdir -p "$stage/steam-audio"
+    cp -r "$steam_src/." "$stage/steam-audio/"
+    cat > "$stage/Install-Steam-Microphone.cmd" <<'LAUNCH'
+@echo off
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ''%~dp0steam-audio\install.ps1''' -WorkingDirectory '%~dp0' -Verb RunAs"
+LAUNCH
+    say "bundled Steam Streaming Microphone driver"
+  else
+    echo "FAIL PALMPAD_BUNDLE_STEAM_AUDIO=1 but scripts/steam-audio/x64 is incomplete" >&2
+    exit 1
+  fi
+fi
+
 zip="$mode_out/PalmPad_${version}_win64.zip"
 say "packing $zip"
 rm -f "$zip"

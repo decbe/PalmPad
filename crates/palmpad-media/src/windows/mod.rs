@@ -4,6 +4,9 @@
 mod audio;
 
 #[cfg(feature = "audio")]
+pub(crate) mod virtual_mic;
+
+#[cfg(feature = "audio")]
 pub(crate) use audio::WindowsAudioFactory;
 
 #[cfg(feature = "video")]

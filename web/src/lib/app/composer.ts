@@ -12,7 +12,6 @@ export function appendDictatedText(recognized: string): void {
   const next = appendDictation(app.text, recognized);
   if (next === app.text) return;
   app.text = next;
-  app.enterReady = true;
   app.previewActive = app.text.trim().length > 0;
   syncTextareaHeight();
   schedulePreview(150);
@@ -43,7 +42,6 @@ export function toggleDictation(): void {
   shell.haptic(6);
   if (app.dictationState === "idle") {
     app.error = "";
-    app.enterReady = false;
     if (!app.client.supports("asr")) {
       app.error = "电脑端不支持语音识别，请更新电脑端 PalmPad 后重试";
       return;
@@ -69,7 +67,6 @@ export function syncTextareaHeight(): void {
 export function onInput(): void {
   syncTextareaHeight();
   // Typing after a send/dictation means the user is editing, not submitting.
-  app.enterReady = false;
   if (!app.connected) return;
   app.previewActive = app.text.trim().length > 0;
   schedulePreview(150);
@@ -95,7 +92,6 @@ export function sendPreviewNow(): void {
 
 export function clearDraft(): void {
   app.text = "";
-  app.enterReady = false;
   app.previewActive = false;
   if (app.previewTimer) {
     clearTimeout(app.previewTimer);
@@ -114,29 +110,12 @@ export function toggleKeyboard(): void {
   }
   // The system IME and the shortcut keyboard must never be open together.
   app.textareaEl?.blur();
-  app.enterReady = false;
   app.composerPanel = "keyboard";
 }
 
 export function onComposerFocus(): void {
   app.composerPanel = null;
   app.composerExpanded = true;
-  app.enterReady = false;
-}
-
-/**
- * The morphing voice key turned into the PC 回车 key: tap sends Enter and
- * hands the slot back to the mic.
- */
-export function pressEnterFromVoice(): void {
-  if (!app.connected || input.inputBlocked()) return;
-  input.press("enter");
-  app.enterReady = false;
-}
-
-/** Long-press on the 回车 state returns to the mic without pressing Enter. */
-export function dismissEnterReady(): void {
-  app.enterReady = false;
 }
 
 export function onComposerKeydown(event: KeyboardEvent): void {
@@ -161,7 +140,6 @@ export function openHistoryFromComposer(): void {
 /** Re-fill the composer from a history entry without sending it yet. */
 export function refillDraft(text: string): void {
   app.text = text;
-  app.enterReady = false;
   app.previewActive = text.trim().length > 0;
   app.composerExpanded = true;
   app.composerPanel = null;
@@ -357,9 +335,6 @@ export async function submitDraft(force: boolean): Promise<void> {
     const result = await app.client.commit(id, body, paths);
     if (result.status !== "failed") {
       app.text = "";
-      // A text commit is usually followed by Enter on the PC; arm the voice
-      // key for that so text-only sends keep the old 回车 workflow.
-      app.enterReady = body.length > 0;
       app.previewActive = false;
       app.counters.commits += 1;
       syncTextareaHeight();
@@ -424,6 +399,5 @@ app.dictation = new DictationController({
     app.notice = message;
   },
   onReset: () => {
-    app.enterReady = false;
   },
 });

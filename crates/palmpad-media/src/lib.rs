@@ -196,16 +196,21 @@ pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
     std::sync::Arc::new(UnsupportedAudio)
 }
 
-/// Probe the Linux virtual microphone backend without spawning any helper.
-/// The returned controller starts `pw-loopback` + its singleton output pump
-/// only when `ensure_started` is called. Other platforms are unsupported.
+/// Probe the platform virtual microphone backend without spawning its owner
+/// thread. Linux uses PipeWire (`pw-loopback`), Windows uses Valve's Steam
+/// Streaming Microphone render/capture pair. Other platforms are unsupported.
 pub fn platform_virtual_mic() -> Result<std::sync::Arc<dyn VirtualMic>, MediaError> {
     #[cfg(target_os = "linux")]
     {
         let mic = linux::PipeWireVirtualMic::probe()?;
         Ok(std::sync::Arc::new(mic))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let mic = windows::virtual_mic::SteamVirtualMic::probe()?;
+        Ok(std::sync::Arc::new(mic))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Err(MediaError::Unsupported)
     }

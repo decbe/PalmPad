@@ -2839,7 +2839,7 @@ button {
 .composer-toolbar .composer-tool { height: 36px; min-width: 36px; }
 .composer-toolbar .composer-tool.icon { width: 36px; }
 
-/* The far-right voice key stays circular while morphing: mic → 完成 → 回车. */
+/* The far-right voice key stays circular while morphing: mic → 完成. */
 .composer-circle.voice-key {
   display: inline-flex;
   align-items: center;
@@ -2864,11 +2864,6 @@ button {
   border-color: transparent;
   background: var(--accent-soft);
   color: var(--accent-text);
-}
-.composer-circle.voice-key.enter {
-  border-color: transparent;
-  background: var(--fill);
-  color: var(--ink-2);
 }
 
 .asr-live {
