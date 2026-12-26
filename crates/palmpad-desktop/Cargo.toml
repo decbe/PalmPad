@@ -41,6 +41,7 @@ x11rb.workspace = true
 # Native HUD/window calls on Windows (drag, hide/show, card hit region,
 # transparent borderless style).
 [target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = { version = "0.27", default-features = false }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

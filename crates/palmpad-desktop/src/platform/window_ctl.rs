@@ -492,11 +492,18 @@ pub fn hide_current(window: &gpui::Window) -> bool {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        // Windows closes-to-tray go through the native window path instead.
+        let Some(hwnd) = raw_hwnd(window) else {
+            return false;
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe { ShowWindow(hwnd as _, SW_HIDE) };
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
         let _ = window;
-        tracing::debug!("hide_current is X11-only; keeping the window visible");
         false
     }
 }
@@ -542,23 +549,48 @@ pub fn hide(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
 /// when the handle no longer points to a live window (so callers can recreate
 /// it); mapping failure on X11 is logged but still counts as a live handle.
 pub fn show_and_focus(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
-    #[cfg(target_os = "linux")]
-    if current_backend() != crate::platform::Backend::Wayland {
+    #[cfg(target_os = "windows")]
+    {
         handle
             .update(cx, |_, window, _| {
-                if let Some(id) = raw_window_id(window) {
-                    if let Err(error) = show_window(id) {
-                        tracing::warn!(%error, "cannot map the console window through X11");
+                if let Some(hwnd) = raw_hwnd(window) {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+                        SW_SHOW,
+                    };
+                    unsafe {
+                        if IsIconic(hwnd as _) != 0 {
+                            ShowWindow(hwnd as _, SW_RESTORE);
+                        } else if IsWindowVisible(hwnd as _) == 0 {
+                            ShowWindow(hwnd as _, SW_SHOW);
+                        }
+                        SetForegroundWindow(hwnd as _);
                     }
                 }
+                window.activate_window();
             })
-            .ok();
+            .is_ok()
     }
-    // Always ask GPUI to activate as well: on Wayland that is the only lever,
-    // on X11 it syncs gpui's own activation state.
-    handle
-        .update(cx, |_, window, _| window.activate_window())
-        .is_ok()
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "linux")]
+        if current_backend() != crate::platform::Backend::Wayland {
+            handle
+                .update(cx, |_, window, _| {
+                    if let Some(id) = raw_window_id(window) {
+                        if let Err(error) = show_window(id) {
+                            tracing::warn!(%error, "cannot map the console window through X11");
+                        }
+                    }
+                })
+                .ok();
+        }
+        // Always ask GPUI to activate as well: on Wayland that is the only lever,
+        // on X11 it syncs gpui's own activation state.
+        handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    }
 }
 
 /// Map the window without sending `_NET_ACTIVE_WINDOW`, so restoring the HUD

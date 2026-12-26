@@ -403,8 +403,12 @@ Output: `target/windows/PalmPad_<version>_win64.zip`, laid out as:
 
 The release executable uses the Windows GUI subsystem, so launching it does not
 open a persistent console window; logs still go to `%LOCALAPPDATA%\PalmPad\logs`.
-The zip is self-contained and needs no installer or UAC elevation unless the
-target app itself runs elevated. The script checks that the zip contains the
+Closing the console window hides it to the notification-area tray icon instead
+of exiting (the server and input HUD keep running). The tray menu restores the
+window, toggles the desktop input HUD, toggles screen sharing, reclaims control,
+rotates the pairing code, restarts, or exits PalmPad. The zip is self-contained
+and needs no installer or UAC elevation unless the target app itself runs
+elevated. The script checks that the zip contains the
 exe, launcher, PWA index and built assets, and prints its SHA-256.
 
 The Linux cross-compile variant remains available for release automation on
