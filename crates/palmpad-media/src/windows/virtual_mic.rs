@@ -120,7 +120,11 @@ impl SharedPump {
 
 pub struct SteamVirtualMic {
     pump: Arc<SharedPump>,
-    running: AtomicBool,
+    /// Shared with the owner thread: true while the render pump is alive.
+    running: Arc<AtomicBool>,
+    /// Set by `stop()` to make the owner thread leave its loop; cleared by
+    /// `ensure_started()` before a fresh owner thread is spawned.
+    stop_requested: Arc<AtomicBool>,
     owner: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -153,7 +157,8 @@ impl SteamVirtualMic {
         }
         Ok(SteamVirtualMic {
             pump: Arc::new(SharedPump::new()),
-            running: AtomicBool::new(false),
+            running: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
             owner: Mutex::new(None),
         })
     }
@@ -493,20 +498,7 @@ impl RenderStream {
         let buffer = unsafe { self.render.GetBuffer(wanted) }?;
         let out =
             unsafe { std::slice::from_raw_parts_mut(buffer, wanted as usize * RENDER_BLOCK_ALIGN) };
-        for (frame, chunk) in out
-            .as_chunks_mut::<RENDER_BLOCK_ALIGN>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let value = if frame < samples.len() {
-                samples[frame] / 32768.0
-            } else {
-                0.0
-            };
-            chunk[0..4].copy_from_slice(&value.to_le_bytes());
-            chunk[4..8].copy_from_slice(&value.to_le_bytes());
-        }
+        encode_render(out, &samples);
         if state.frames.is_empty() && !state.was_speaking {
             // All-silence stretch: let WASAPI know to optimise, but still
             // release the buffer so the endpoint clock keeps running.
@@ -526,6 +518,25 @@ impl Drop for RenderStream {
         unsafe {
             let _ = self.client.Stop();
         }
+    }
+}
+
+/// Serialise normalised mono samples (`[-1, 1]`, as produced by `take_frame`)
+/// into interleaved stereo f32 frames. Missing samples become silence.
+fn encode_render(out: &mut [u8], samples: &[f32]) {
+    for (frame, chunk) in out
+        .as_chunks_mut::<RENDER_BLOCK_ALIGN>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let value = if frame < samples.len() {
+            samples[frame]
+        } else {
+            0.0
+        };
+        chunk[0..4].copy_from_slice(&value.to_le_bytes());
+        chunk[4..8].copy_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -608,11 +619,10 @@ fn enqueue_frame(pump: &SharedPump, epoch: u64, samples: &[i16]) -> Result<(), M
     Ok(())
 }
 
-fn owner_loop(pump: Arc<SharedPump>, running: Arc<AtomicBool>, stopped: Arc<AtomicBool>) {
+fn owner_loop(pump: Arc<SharedPump>, running: Arc<AtomicBool>, stop_requested: Arc<AtomicBool>) {
     if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() } {
         pump.fail(format!("CoInitializeEx: {error}"));
         running.store(false, Ordering::Release);
-        stopped.store(true, Ordering::Release);
         return;
     }
     pump.set_state(VirtualMicNodeState::Starting, None);
@@ -622,12 +632,11 @@ fn owner_loop(pump: Arc<SharedPump>, running: Arc<AtomicBool>, stopped: Arc<Atom
             pump.fail(error);
             running.store(false, Ordering::Release);
             unsafe { CoUninitialize() };
-            stopped.store(true, Ordering::Release);
             return;
         }
     };
     pump.set_state(VirtualMicNodeState::Running, None);
-    while !stopped.load(Ordering::Acquire) {
+    while !stop_requested.load(Ordering::Acquire) {
         let Some(active) = stream.as_ref() else {
             // Recoverable device invalidation: try to re-open once per tick.
             match RenderStream::open() {
@@ -643,7 +652,7 @@ fn owner_loop(pump: Arc<SharedPump>, running: Arc<AtomicBool>, stopped: Arc<Atom
             continue;
         };
         let wait = unsafe { WaitForSingleObject(active.event, TICK.as_millis() as u32) };
-        if stopped.load(Ordering::Acquire) {
+        if stop_requested.load(Ordering::Acquire) {
             break;
         }
         let result = {
@@ -665,10 +674,13 @@ fn owner_loop(pump: Arc<SharedPump>, running: Arc<AtomicBool>, stopped: Arc<Atom
         }
     }
     drop(stream);
-    pump.set_state(VirtualMicNodeState::Stopped, None);
+    // Keep a fatal error state (and its detail) visible for status reporting;
+    // a clean stop returns to Stopped.
+    if pump.node_state.load(Ordering::Acquire) != VirtualMicNodeState::Error as u8 {
+        pump.set_state(VirtualMicNodeState::Stopped, None);
+    }
     running.store(false, Ordering::Release);
     unsafe { CoUninitialize() };
-    stopped.store(true, Ordering::Release);
 }
 
 struct WriterHandle {
@@ -721,42 +733,62 @@ impl VirtualMic for SteamVirtualMic {
     }
 
     fn ensure_started(&self) -> Result<(), MediaError> {
-        if self.running.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if owner.is_some() {
-            return Ok(());
+        match owner.as_ref() {
+            // A previous owner thread is still alive (running, starting or
+            // between recoverable re-opens); nothing to do.
+            Some(handle) if !handle.is_finished() => return Ok(()),
+            Some(_) => {
+                // The owner exited on its own (fatal WASAPI error): reap it so
+                // a fresh thread can take over the render stream.
+                if let Some(handle) = owner.take() {
+                    let _ = handle.join();
+                }
+            }
+            None => {}
         }
+        self.stop_requested.store(false, Ordering::Release);
         let pump = self.pump.clone();
-        let running = Arc::new(AtomicBool::new(true));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let owner_running = running.clone();
-        let owner_stopped = stopped.clone();
-        let handle = std::thread::Builder::new()
-            .name("palmpad-steam-mic".into())
-            .spawn(move || owner_loop(pump, owner_running, owner_stopped))
-            .map_err(|e| MediaError::Device(format!("cannot spawn Steam mic thread: {e}")))?;
-        // Publish `running` only after spawning to avoid a race with stop().
+        let owner_running = self.running.clone();
+        let owner_stop = self.stop_requested.clone();
+        // Publish `running` before spawning so a thread that fails immediately
+        // cannot be masked by a late store from this side.
         self.running.store(true, Ordering::Release);
+        let handle = match std::thread::Builder::new()
+            .name("palmpad-steam-mic".into())
+            .spawn(move || owner_loop(pump, owner_running, owner_stop))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.running.store(false, Ordering::Release);
+                return Err(MediaError::Device(format!(
+                    "cannot spawn Steam mic thread: {error}"
+                )));
+            }
+        };
         *owner = Some(handle);
         Ok(())
     }
 
     fn stop(&self) {
         let handle = self.owner.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let mut state = self.pump.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.stop = true;
-        state.frames.clear();
-        drop(state);
+        {
+            let mut state = self.pump.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+            state.frames.clear();
+        }
+        // Signal the owner thread so it leaves its loop and drops the stream
+        // before `join` waits for it.
+        self.stop_requested.store(true, Ordering::Release);
         self.pump.ready.notify_all();
-        self.running.store(false, Ordering::Release);
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        self.running.store(false, Ordering::Release);
         if let Ok(mut state) = self.pump.state.lock() {
             state.stop = false;
             state.was_speaking = false;
+            state.last_sample = 0.0;
         }
     }
 
@@ -793,5 +825,52 @@ impl VirtualMic for SteamVirtualMic {
 impl Drop for SteamVirtualMic {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with(epoch: u64, samples: Vec<i16>, active: Option<u64>) -> PumpState {
+        let mut state = PumpState {
+            frames: VecDeque::new(),
+            active_epoch: active,
+            stop: false,
+            dropped: 0,
+            was_speaking: false,
+            last_sample: 0.0,
+        };
+        state.frames.push_back(Frame { epoch, samples });
+        state
+    }
+
+    #[test]
+    fn render_bytes_keep_phone_amplitude() {
+        // 0.75 full-scale i16 must reach WASAPI as f32 0.75 (through the
+        // 5 ms fade-in). A second /32768 division here left the virtual mic
+        // nearly silent.
+        let mut state = state_with(1, vec![24_576; 64], Some(1));
+        let samples = take_frame(&mut state, 64);
+        let mut out = vec![0u8; 64 * RENDER_BLOCK_ALIGN];
+        encode_render(&mut out, &samples);
+        for (index, chunk) in out.as_chunks::<RENDER_BLOCK_ALIGN>().0.iter().enumerate() {
+            let left = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let right = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let expected = 0.75 * (index + 1) as f32 / 64.0;
+            assert!(
+                (left - expected).abs() < 1e-6,
+                "frame {index}: left {left} != {expected}"
+            );
+            assert_eq!(left, right);
+        }
+    }
+
+    #[test]
+    fn frames_from_a_stale_epoch_are_dropped() {
+        let mut state = state_with(1, vec![i16::MAX; 32], Some(2));
+        let samples = take_frame(&mut state, 32);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+        assert!(state.frames.is_empty());
     }
 }
