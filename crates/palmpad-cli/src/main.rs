@@ -28,8 +28,8 @@ use palmpad_server::audit::{AuditLog, RotationPolicy, DEFAULT_KEEP, DEFAULT_MAX_
 use palmpad_server::diagnostics::DEFAULT_AUDIT_TAIL;
 use palmpad_server::pairing::PairingApprover;
 use palmpad_server::{
-    app_with_assets, AppState, AsrEngine as _, BackendTextSink, DeviceStore, DiagnosticReport,
-    LoggingTextSink, MemoryDeviceStore, SqliteDeviceStore, TextSink,
+    app_with_assets, AppState, BackendTextSink, DeviceStore, DiagnosticReport, LoggingTextSink,
+    MemoryDeviceStore, SqliteDeviceStore, TextSink,
 };
 
 struct CliApprover;
@@ -224,26 +224,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(feature = "audio"))]
     let mic_status = "unavailable (rebuild with --features audio)".to_string();
 
-    let asr_status = match std::env::var("PALMPAD_ASR").as_deref() {
-        Ok("off") | Ok("0") => {
-            state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(
-                "电脑端已关闭语音识别（PALMPAD_ASR=off）",
-            )));
-            "off (PALMPAD_ASR=off)".to_string()
+    let asr_config = palmpad_server::AsrApiConfig::load(
+        &data_dir().join(palmpad_server::AsrApiConfig::FILE_NAME),
+    );
+    let asr_status = match palmpad_server::engine_for_config(&asr_config) {
+        Ok(engine) => {
+            state.configure_asr(engine);
+            format!("OpenAI-compatible API (model {})", asr_config.model)
         }
-        _ => {
-            let engine = palmpad_server::LocalAsr::from_env();
-            let status = engine.status();
-            let label = if status.available {
-                "transcribe-cpp + SenseVoice (local)".to_string()
-            } else {
-                format!(
-                    "unavailable ({})",
-                    status.detail.unwrap_or_else(|| "not configured".into())
-                )
-            };
-            state.configure_asr(Arc::new(engine));
-            label
+        Err(detail) => {
+            state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(detail.clone())));
+            format!("disabled ({detail})")
         }
     };
 
@@ -283,6 +274,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         state.configure_video(backend);
         if share_on_start {
+            state.update_video_grace();
             format!("{label} [sharing requested at startup]")
         } else {
             label
@@ -438,7 +430,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("(the pairing token is single-use and expires in 120s)");
     print_qr(pairing.preferred_web_url());
 
-    let router = app_with_assets(state, web_dir);
+    let router = app_with_assets(state.clone(), web_dir);
+    tokio::spawn({
+        let state = state.clone();
+        async move { palmpad_server::video_idle::run(state).await }
+    });
+    tokio::spawn({
+        let state = state.clone();
+        async move { palmpad_server::mic_lifecycle::run(state).await }
+    });
     if let Some(startup) = tls_startup {
         let config = startup.material.server_config.clone();
         let tls_router = router.clone();

@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::devices::Device;
 use crate::rtc_gate::{FrameDecision, KeyframeThrottle, RtcFrameGate};
-use crate::state::{AppState, RtcMetrics};
+use crate::state::{AppState, MicTransport, RtcMetrics};
 
 /// Why an RTC session ended, for audit/UI.
 struct SessionArgs {
@@ -109,7 +109,7 @@ pub async fn handle_offer(
             "audio capture is not configured on this host",
         );
     }
-    if summary.has_mic && !state.mic_available() {
+    if summary.has_mic && !state.mic_supported() {
         state.audit(
             "rtc_denied",
             Some(device),
@@ -153,20 +153,13 @@ pub async fn handle_offer(
             // approves, and the session ends with `capture_denied` if the
             // prompt is cancelled or fails.
             tracing::info!(device = %device.name, "phone requested screen sharing");
-            state.audit(
-                "rtc_share_requested",
-                Some(device),
-                serde_json::json!({ "scope": "video" }),
-            );
-            backend.set_enabled(true);
-            if !backend.status().enabled {
+            if !state.ensure_video_sharing(device) {
                 return rtc_error(
                     request_id,
                     "capture_denied",
                     "screen sharing could not be started on the host",
                 );
             }
-            state.broadcast_rtc_config();
         }
         backend
     } else {
@@ -254,10 +247,20 @@ pub async fn handle_offer(
             }
         }
     }
+    let rtc_id = state.next_rtc_id();
+    // A successful mic offer is an implicit client-grant for legacy clients
+    // that do not report `mic_permission`; the node lifecycle will start the
+    // virtual microphone before the first audio packet arrives.
     let mut mic_feed: Option<MicFeed> = None;
     #[cfg(feature = "audio")]
     if summary.has_mic {
-        match start_mic_feed(&state, AudioFormat::VOICE).await {
+        match MicFeed::new_decoder(
+            state.clone(),
+            device.id.clone(),
+            generation,
+            rtc_id,
+            AudioFormat::VOICE,
+        ) {
             Ok(feed) => mic_feed = Some(feed),
             Err(error) => {
                 if let Some(feed) = audio_feed.as_ref() {
@@ -275,7 +278,6 @@ pub async fn handle_offer(
             }
         }
     }
-    let rtc_id = state.next_rtc_id();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     if !state.begin_rtc(
         &device.id,
@@ -298,6 +300,65 @@ pub async fn handle_offer(
             "not_ready",
             "control session is not current; reconnect the phone",
         );
+    }
+    #[cfg(feature = "audio")]
+    if summary.has_mic {
+        match state.acquire_mic(&device.id, generation, MicTransport::Rtc, rtc_id) {
+            Ok(owner_epoch) => {
+                let mic = state.virtual_mic();
+                let started: Result<(), String> = match mic {
+                    None => Err("virtual microphone is not available".into()),
+                    Some(mic) => {
+                        let mic_for_start = mic.clone();
+                        match tokio::task::spawn_blocking(move || mic_for_start.ensure_started())
+                            .await
+                        {
+                            Ok(Ok(())) => match mic.open_writer(AudioFormat::VOICE, owner_epoch) {
+                                Ok(sink) => {
+                                    if let Some(feed) = mic_feed.as_mut() {
+                                        feed.owner_epoch = owner_epoch;
+                                        feed.sink = Some(sink);
+                                        Ok(())
+                                    } else {
+                                        drop(sink);
+                                        Err("mic feed missing".into())
+                                    }
+                                }
+                                Err(error) => Err(format!("virtual mic writer failed: {error}")),
+                            },
+                            Ok(Err(error)) => Err(error.to_string()),
+                            Err(error) => Err(format!("virtual mic start task failed: {error}")),
+                        }
+                    }
+                };
+                if let Err(error) = started {
+                    if let Some(feed) = audio_feed.as_ref() {
+                        feed.stop();
+                    }
+                    if let Some(feed) = mic_feed.as_mut() {
+                        feed.stop();
+                    }
+                    state.release_mic(&device.id, generation, MicTransport::Rtc, rtc_id);
+                    state.finish_rtc(&device.id, rtc_id);
+                    return rtc_error(request_id, "mic_unavailable", error);
+                }
+            }
+            Err(reason) => {
+                if let Some(feed) = audio_feed.as_ref() {
+                    feed.stop();
+                }
+                if let Some(feed) = mic_feed.as_mut() {
+                    feed.stop();
+                }
+                state.finish_rtc(&device.id, rtc_id);
+                let code = if reason == "not_ready" {
+                    "not_ready"
+                } else {
+                    "permission"
+                };
+                return rtc_error(request_id, code, "microphone ownership was refused");
+            }
+        }
     }
 
     let frames_rx = backend.frames();
@@ -375,6 +436,7 @@ pub fn handle_stop(state: &Arc<AppState>, device: &Device, stop: &RtcStop) -> Co
 
 /// Cancel any active RTC session when the desktop side changes sharing.
 pub fn on_sharing_changed(state: &Arc<AppState>, enabled: bool) {
+    state.update_video_grace();
     if !enabled {
         state.cancel_rtc_video("sharing_stopped");
         state.cancel_ws_media_video("sharing_stopped");
@@ -404,7 +466,7 @@ async fn run_session(args: SessionArgs) {
     let started = Instant::now();
     let mut next_timeout = started + Duration::from_millis(50);
     let mut disconnect_deadline: Option<Instant> = None;
-    let mut last_video_sent: Option<Instant> = None;
+    let mut connect_deadline: Option<Instant> = Some(started + state.rtc_connect_timeout());
     let mut video_gate = RtcFrameGate::new();
     let mut keyframe_throttle = KeyframeThrottle::new();
     // Set by `pump` when ICE transitions to connected. On that transition all
@@ -467,7 +529,6 @@ async fn run_session(args: SessionArgs) {
                 // consuming the baseline so a synchronous IDR produced by the
                 // backend cannot be mistaken for a stale pre-connect frame.
                 video_gate.reset_for_connect();
-                last_video_sent = None;
                 let now = Instant::now();
                 keyframe_throttle.force(now);
                 backend.request_keyframe();
@@ -513,7 +574,6 @@ async fn run_session(args: SessionArgs) {
                                             video_gate.commit_sent(frame.seq);
                                             frames_sent += 1;
                                             bytes_sent += frame.data.len() as u64;
-                                            last_video_sent = Some(Instant::now());
                                             if let Some(rx) = cursor_rx.as_mut() {
                                                 let cursor = *rx.borrow_and_update();
                                                 if let Some(cursor) = cursor {
@@ -617,6 +677,14 @@ async fn run_session(args: SessionArgs) {
                         break 'session "ice_failed".to_owned();
                     }
                 }
+                if metrics.connected.load(Ordering::Relaxed) {
+                    connect_deadline = None;
+                }
+                if let Some(deadline) = connect_deadline {
+                    if Instant::now() >= deadline {
+                        break 'session "ice_timeout".to_owned();
+                    }
+                }
             }
             packet = recv_audio(&mut audio_feed), if audio_feed.is_some() => {
                 match packet {
@@ -664,16 +732,21 @@ async fn run_session(args: SessionArgs) {
             _ = bump.tick() => {
                 if host.is_connected() && host.has_video() {
                     let now = Instant::now();
-                    // Retry the connect-time IDR, recover from a coalesced
-                    // reference-chain gap, and keep a static screen alive with
-                    // a roughly once-per-second IDR for late/new decoders.
-                    let needs_keyframe = !video_gate.sent_first_frame()
-                        || video_gate.needs_keyframe()
-                        || last_video_sent
-                            .map(|at| now.saturating_duration_since(at) >= Duration::from_millis(1_000))
-                            .unwrap_or(true);
+                    // Only request an IDR for the first frame, a broken
+                    // reference chain, or a PLI/FIR. A static screen produces
+                    // no frames and must not force a once-per-second encode.
+                    let needs_keyframe =
+                        !video_gate.sent_first_frame() || video_gate.needs_keyframe();
                     if needs_keyframe && keyframe_throttle.request(now) {
                         backend.request_keyframe();
+                    }
+                }
+                if metrics.connected.load(Ordering::Relaxed) {
+                    connect_deadline = None;
+                }
+                if let Some(deadline) = connect_deadline {
+                    if Instant::now() >= deadline {
+                        break 'session "ice_timeout".to_owned();
                     }
                 }
                 let Some(current_device) = state.devices.find_by_id(&device_id) else {
@@ -732,6 +805,9 @@ async fn run_session(args: SessionArgs) {
     }
     if let Some(mut feed) = mic_feed.take() {
         feed.stop();
+    }
+    if host.has_mic() {
+        state.release_mic(&device_id, generation, MicTransport::Rtc, rtc_id);
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     state.finish_rtc(&device_id, rtc_id);
@@ -817,11 +893,18 @@ async fn recv_audio(feed: &mut Option<AudioFeed>) -> Option<Result<Vec<u8>, Stri
     }
 }
 
-/// Phone microphone receive path: Opus decoder + virtual-mic feed sink.
+/// Phone microphone receive path: Opus decoder + lazily-bound virtual-mic
+/// writer. No sink is opened until audio actually arrives for the current
+/// `MicOwner` after ICE connects.
 #[cfg(feature = "audio")]
 struct MicFeed {
+    state: Arc<AppState>,
+    device_id: String,
+    generation: u64,
+    rtc_id: u64,
+    owner_epoch: u64,
     decoder: palmpad_media::OpusDecoder,
-    sink: Box<dyn palmpad_media::AudioSink>,
+    sink: Option<Box<dyn palmpad_media::AudioSink>>,
     pcm: Vec<i16>,
 }
 
@@ -832,35 +915,41 @@ impl MicFeed {
     fn stop(&mut self) {
         #[cfg(feature = "audio")]
         {
-            let dropped = self.sink.dropped_frames();
-            if dropped > 0 {
-                tracing::debug!(dropped, "virtual mic feed dropped queued frames");
+            if let Some(sink) = self.sink.as_mut() {
+                let dropped = sink.dropped_frames();
+                if dropped > 0 {
+                    tracing::debug!(dropped, "virtual mic feed dropped queued frames");
+                }
+                sink.stop();
             }
-            self.sink.stop();
+            self.sink = None;
         }
     }
 }
 
-/// Open a virtual-mic feed and Opus decoder for one phone mic session.
 #[cfg(feature = "audio")]
-async fn start_mic_feed(state: &Arc<AppState>, format: AudioFormat) -> Result<MicFeed, String> {
-    let mic = state
-        .virtual_mic()
-        .ok_or_else(|| "virtual microphone is not configured on this host".to_owned())?;
-    let sink = tokio::task::spawn_blocking(move || mic.open(format))
-        .await
-        .map_err(|error| format!("virtual microphone task failed: {error}"))?
-        .map_err(|error| format!("virtual microphone failed: {error}"))?;
-    let mut sink = sink;
-    let decoder = match palmpad_media::OpusDecoder::new(format) {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            sink.stop();
-            return Err(format!("opus init failed: {error}"));
-        }
-    };
-    let pcm = vec![0i16; format.samples_per_frame() * 6];
-    Ok(MicFeed { decoder, sink, pcm })
+impl MicFeed {
+    fn new_decoder(
+        state: Arc<AppState>,
+        device_id: String,
+        generation: u64,
+        rtc_id: u64,
+        format: AudioFormat,
+    ) -> Result<MicFeed, String> {
+        let decoder = palmpad_media::OpusDecoder::new(format)
+            .map_err(|error| format!("opus init failed: {error}"))?;
+        let pcm = vec![0i16; format.samples_per_frame() * 6];
+        Ok(MicFeed {
+            state,
+            device_id,
+            generation,
+            rtc_id,
+            owner_epoch: 0,
+            decoder,
+            sink: None,
+            pcm,
+        })
+    }
 }
 
 #[cfg(feature = "audio")]
@@ -868,6 +957,30 @@ fn handle_mic_packet(mic_feed: &mut Option<MicFeed>, data: &[u8]) -> Result<(), 
     let Some(feed) = mic_feed.as_mut() else {
         return Ok(());
     };
+    if !feed.state.mic_owner_matches(
+        &feed.device_id,
+        feed.generation,
+        MicTransport::Rtc,
+        feed.rtc_id,
+    ) {
+        // A stale/preempted session never writes into the singleton pump.
+        return Ok(());
+    }
+    if feed.owner_epoch == 0 {
+        feed.owner_epoch = feed.state.mic_owner_epoch();
+    }
+    if feed.sink.is_none() {
+        let Some(mic) = feed.state.virtual_mic() else {
+            return Ok(());
+        };
+        match mic.open_writer(AudioFormat::VOICE, feed.owner_epoch) {
+            Ok(sink) => feed.sink = Some(sink),
+            Err(error) => {
+                tracing::debug!(%error, "virtual mic writer not ready; retrying on next packet");
+                return Ok(());
+            }
+        }
+    }
     let decoded = match feed.decoder.decode(data, &mut feed.pcm) {
         Ok(decoded) => decoded,
         Err(error) => {
@@ -878,9 +991,11 @@ fn handle_mic_packet(mic_feed: &mut Option<MicFeed>, data: &[u8]) -> Result<(), 
     if decoded == 0 {
         return Ok(());
     }
-    feed.sink
-        .write(&feed.pcm[..decoded])
-        .map_err(|error| format!("virtual mic write failed: {error}"))
+    if let Some(sink) = feed.sink.as_mut() {
+        sink.write(&feed.pcm[..decoded])
+            .map_err(|error| format!("virtual mic write failed: {error}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "audio"))]

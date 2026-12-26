@@ -13,9 +13,13 @@ audiopus = { version = "0.2", optional = true }
 openh264 = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 ashpd = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+# Direct X11 root-window capture (MIT-SHM) for X11 desktops such as XFCE,
+# where no xdg-desktop-portal ScreenCast backend exists.
+x11rb = { workspace = true, features = ["shm", "xfixes"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -47,7 +51,8 @@ cc = "1"
 # be built without it; `audiopus` vendors the Opus sources, and capture uses
 # the session's `pw-record`/`parec`, so no development packages are required.
 audio = ["dep:audiopus"]
-# Screen capture (portal/PipeWire on Linux, ScreenCaptureKit on macOS, DXGI on
-# Windows) plus H.264 encoding (OpenH264 fallback; hardware encoders where the
-# platform provides them). Off by default; Linux needs libpipewire-0.3.
-video = ["dep:openh264", "dep:ashpd", "dep:pipewire", "dep:tracing", "dep:futures-util"]
+# Screen capture (X11 direct/XShm or portal/PipeWire on Linux, ScreenCaptureKit
+# on macOS, DXGI on Windows) plus H.264 encoding (OpenH264 fallback; hardware
+# encoders where the platform provides them). Off by default; Linux needs
+# libpipewire-0.3 for the portal path.
+video = ["dep:openh264", "dep:ashpd", "dep:pipewire", "dep:tracing", "dep:futures-util", "dep:x11rb"]

@@ -157,3 +157,48 @@ describe("phone hello capabilities", () => {
     expect(hello.capabilities).toContain("ws_media");
   });
 });
+
+describe("control lane heartbeat replies and microphone messages", () => {
+  function withLane() {
+    const { client, socket, sent } = harness();
+    const internals = client as unknown as {
+      ws: SocketLike | null;
+      tx: { seal(bytes: Uint8Array): Uint8Array } | null;
+      handlers: Record<string, (...args: unknown[]) => void>;
+      dispatch(message: Record<string, unknown>): void;
+    };
+    internals.ws = socket;
+    internals.tx = { seal: (bytes) => bytes };
+    internals.handlers = {};
+    return { client, socket, sent, internals };
+  }
+
+  it("answers a server ping with an encrypted pong carrying t", () => {
+    const { internals, sent } = withLane();
+    internals.dispatch({ type: "ping", t: 12345 });
+    expect(sent).toHaveLength(1);
+    expect(decodeMessage(sent[0])).toEqual({ type: "pong", t: 12345 });
+  });
+
+  it("forwards mic_preempted with device id and name", () => {
+    const { internals } = withLane();
+    const handler = vi.fn();
+    internals.handlers.onMicPreempted = handler;
+    internals.dispatch({
+      type: "mic_preempted",
+      by_device_id: "dev-ipad",
+      by_device_name: "iPad Air",
+    });
+    expect(handler).toHaveBeenCalledWith("dev-ipad", "iPad Air");
+  });
+
+  it("sends mic_permission and mic_release messages", () => {
+    const { client, sent } = withLane();
+    client.reportMicPermission("granted");
+    client.releaseMic("req-1");
+    expect(sent.map((frame) => decodeMessage(frame))).toEqual([
+      { type: "mic_permission", state: "granted" },
+      { type: "mic_release", request_id: "req-1" },
+    ]);
+  });
+});

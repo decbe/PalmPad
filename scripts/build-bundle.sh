@@ -100,9 +100,6 @@ if [ "$mode" = all ] || [ "$mode" = appimage ]; then
   cp "$target/release/palmpad-desktop" "$appdir/usr/bin/palmpad-desktop"
   chmod 755 "$appdir/usr/bin/palmpad-desktop"
   cp -r "$root/web/dist" "$appdir/usr/lib/PalmPad/web"
-  mkdir -p "$appdir/usr/lib/PalmPad/scripts"
-  cp "$root/scripts/asr-helper.mjs" "$appdir/usr/lib/PalmPad/scripts/asr-helper.mjs"
-  chmod 644 "$appdir/usr/lib/PalmPad/scripts/asr-helper.mjs"
   cp "$root/crates/palmpad-desktop/linux/PalmPad.desktop" "$appdir/usr/share/applications/PalmPad.desktop"
   cp "$root/crates/palmpad-desktop/linux/PalmPad.desktop" "$appdir/PalmPad.desktop"
   cp "$root/crates/palmpad-desktop/assets/icons/32x32.png" \

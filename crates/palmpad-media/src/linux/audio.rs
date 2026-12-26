@@ -69,7 +69,7 @@ fn command_in_path(name: &str) -> Option<PathBuf> {
 
 /// Arguments for `pw-record`, split out so the sink-monitor wiring can be
 /// tested without a live audio server.
-fn pw_record_args(target: Option<&str>) -> Vec<String> {
+fn pw_record_args(target: Option<&str>, raw_flag: bool) -> Vec<String> {
     let mut args = vec![
         "--rate".into(),
         "48000".into(),
@@ -80,6 +80,11 @@ fn pw_record_args(target: Option<&str>) -> Vec<String> {
         "--latency".into(),
         "20ms".into(),
     ];
+    // PipeWire 1.4 wraps stdout in sndfile/WAV unless --raw is passed;
+    // PipeWire 1.0.x (Ubuntu 24.04) always writes raw PCM and rejects --raw.
+    if raw_flag {
+        args.push("--raw".into());
+    }
     if let Some(target) = target {
         args.push("--target".into());
         args.push(target.into());
@@ -127,7 +132,8 @@ impl CommandSource {
         let mut command = match backend {
             Backend::PwRecord => {
                 let mut command = Command::new("pw-record");
-                command.args(pw_record_args(target.as_deref()));
+                let raw_flag = crate::linux::pw_supports_raw_flag("pw-record");
+                command.args(pw_record_args(target.as_deref(), raw_flag));
                 command
             }
             Backend::Parec => {
@@ -362,14 +368,18 @@ mod tests {
 
     #[test]
     fn system_capture_asks_for_the_sink_monitor() {
-        let args = pw_record_args(None);
+        let args = pw_record_args(None, true);
         assert!(args.iter().any(|arg| arg.contains("stream.capture.sink")));
+        assert!(args.iter().any(|arg| arg == "--raw"));
         assert_eq!(args.last().map(String::as_str), Some("-"));
+        let legacy = pw_record_args(None, false);
+        assert!(!legacy.iter().any(|arg| arg == "--raw"));
+        assert_eq!(legacy.last().map(String::as_str), Some("-"));
     }
 
     #[test]
     fn explicit_target_is_forwarded_to_both_backends() {
-        let args = pw_record_args(Some("alsa_output.example"));
+        let args = pw_record_args(Some("alsa_output.example"), true);
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--target", "alsa_output.example"]));

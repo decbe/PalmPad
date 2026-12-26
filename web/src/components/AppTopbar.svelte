@@ -3,9 +3,29 @@
   import { toggleAudio, toggleMic, toggleVideo } from "../lib/app/rtcMedia.js";
   import { haptic, openSheet, toggleFullscreen, toggleMagnifier } from "../lib/app/shell.js";
   import { micToggleTitle } from "../lib/micSession";
+
+  let moreOpen = $state(false);
+
+  const micActive = $derived(app.micState === "on" || app.micState === "starting");
+  const micStandby = $derived(app.micState === "standby");
+  const videoActive = $derived(app.rtcStatus?.video === true || app.videoOpen);
+  const audioActive = $derived(app.audioStatus !== "off");
+  const streamCount = $derived(
+    [micActive, app.videoOpen, audioActive].filter(Boolean).length,
+  );
+
+  function openMore() {
+    haptic(5);
+    moreOpen = !moreOpen;
+  }
+
+  function runAndClose(action: () => void) {
+    moreOpen = false;
+    action();
+  }
 </script>
 
-<!-- Phone top bar: connection pill and quick actions. -->
+<!-- Phone top bar: connection pill, at most four quick actions and overflow. -->
 <header class="topbar">
   {#if app.sessionActive}
     <button
@@ -25,8 +45,17 @@
         class:danger={app.connectionToneValue === "danger"}
       ></span>
       <strong class="conn-name">{app.serverName}</strong>
+      {#if streamCount > 0 && !app.linkDown}
+        <span class="stream-dots" aria-label={`${streamCount} 项媒体传输中`}>
+          {#if app.rtcStatus?.video === true || app.videoOpen}<span class="stream-dot video"></span>{/if}
+          {#if micActive}<span class="stream-dot mic"></span>{/if}
+          {#if audioActive}<span class="stream-dot audio"></span>{/if}
+        </span>
+      {/if}
       {#if app.linkDown}
-        <span class="history-sub">重连中…</span>
+        <span class="history-sub">
+          {app.reconnectCountdown > 0 ? `重连中 (${app.reconnectCountdown}s)` : "重连中…"}
+        </span>
       {/if}
       <svg class="conn-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="m6 9 6 6 6-6" />
@@ -47,42 +76,6 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="12.5" rx="2.2" />
             <path d="M8.5 20h7M12 16.5V20" />
-          </svg>
-        </button>
-      {/if}
-      {#if app.videoOpen}
-        <button
-          type="button"
-          class="icon-btn magnifier"
-          class:on={app.magnifierOn}
-          aria-pressed={app.magnifierOn}
-          onclick={toggleMagnifier}
-          aria-label={app.magnifierOn ? "关闭放大镜" : "开启放大镜"}
-          title={app.magnifierOn ? "关闭放大镜" : "开启放大镜"}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.5" />
-            <path d="m16 16 4.5 4.5" />
-            <path d="M11 8.2v5.6M8.2 11h5.6" />
-          </svg>
-        </button>
-      {/if}
-      {#if app.rtcStatus?.mic === true}
-        <button
-          type="button"
-          class="icon-btn mic-toggle"
-          class:on={app.micState === "on" || app.micState === "starting"}
-          class:busy={app.micState === "starting"}
-          class:error={app.micState === "error"}
-          onclick={toggleMic}
-          disabled={app.linkDown && app.micState !== "on"}
-          aria-pressed={app.micState === "on"}
-          aria-label={micToggleTitle(app.micState, app.micDetail)}
-          title={micToggleTitle(app.micState, app.micDetail)}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="9" y="3" width="6" height="11" rx="3" />
-            <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
           </svg>
         </button>
       {/if}
@@ -111,29 +104,10 @@
           </svg>
         {/if}
       </button>
-      {#if app.fullscreenSupported}
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => void toggleFullscreen()}
-          aria-label={app.isFullscreen ? "退出全屏" : "进入全屏"}
-          title={app.isFullscreen ? "退出全屏" : "进入全屏"}
-        >
-          {#if app.isFullscreen}
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
-            </svg>
-          {:else}
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
-            </svg>
-          {/if}
-        </button>
-      {/if}
       <button
         type="button"
         class="icon-btn"
-        onclick={() => { haptic(6); app.composerPanel = null; app.appsOpen = true; }}
+        onclick={() => { haptic(6); moreOpen = false; app.composerPanel = null; app.appsOpen = true; }}
         aria-label="电脑上的应用"
         title="电脑上的应用"
       >
@@ -144,7 +118,89 @@
           <rect x="14.6" y="14.6" width="5.4" height="5.4" rx="1.6" />
         </svg>
       </button>
+      <button
+        type="button"
+        class="icon-btn"
+        class:on={moreOpen}
+        aria-label="更多操作"
+        aria-expanded={moreOpen}
+        aria-haspopup="menu"
+        title="更多操作"
+        onclick={openMore}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <circle cx="5" cy="12" r="1.8" />
+          <circle cx="12" cy="12" r="1.8" />
+          <circle cx="19" cy="12" r="1.8" />
+        </svg>
+      </button>
     </div>
+    {#if moreOpen}
+      <div class="top-more-backdrop" role="presentation" onclick={() => (moreOpen = false)}></div>
+      <div class="top-more-menu" role="menu" aria-label="更多操作">
+        {#if app.rtcStatus?.mic === true}
+          <button
+            type="button"
+            class="top-more-row"
+            class:active={micActive}
+            class:standby={micStandby}
+            role="menuitemcheckbox"
+            aria-checked={micActive}
+            disabled={app.linkDown && app.micState !== "on"}
+            onclick={() => runAndClose(() => void toggleMic())}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" />
+              <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
+            </svg>
+            <span class="top-more-label">
+              <strong>{micActive ? "关闭手机麦克风" : micStandby ? "点按接管手机麦克风" : "开启手机麦克风"}</strong>
+              <span>{micActive ? "语音正从手机传向电脑" : micStandby ? (app.micDetail || "麦克风正由其他设备使用") : "把手机当作电脑麦克风"}</span>
+            </span>
+          </button>
+        {/if}
+        {#if app.videoOpen}
+          <button
+            type="button"
+            class="top-more-row"
+            class:active={app.magnifierOn}
+            role="menuitemcheckbox"
+            aria-checked={app.magnifierOn}
+            onclick={() => runAndClose(toggleMagnifier)}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="m16 16 4.5 4.5" />
+              <path d="M11 8.2v5.6M8.2 11h5.6" />
+            </svg>
+            <span class="top-more-label">
+              <strong>{app.magnifierOn ? "关闭放大镜" : "开启放大镜"}</strong>
+              <span>放大屏幕鼠标周围的细节</span>
+            </span>
+          </button>
+        {/if}
+        {#if app.fullscreenSupported}
+          <button
+            type="button"
+            class="top-more-row"
+            role="menuitem"
+            onclick={() => runAndClose(() => void toggleFullscreen())}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              {#if app.isFullscreen}
+                <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
+              {:else}
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+              {/if}
+            </svg>
+            <span class="top-more-label">
+              <strong>{app.isFullscreen ? "退出全屏" : "进入全屏"}</strong>
+              <span>隐藏浏览器地址栏，扩大触控板</span>
+            </span>
+          </button>
+        {/if}
+      </div>
+    {/if}
   {:else}
     <div
       class="top-pill"

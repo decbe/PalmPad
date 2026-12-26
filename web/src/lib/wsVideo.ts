@@ -796,17 +796,29 @@ export class WsVideoController {
       ) {
         if (this.phaseValue !== "playing") this.phase("playing");
         this.emitSurface(video, video.videoWidth, video.videoHeight);
+        // Playback is live: stop the 60 fps probe. Frame statistics continue
+        // through requestVideoFrameCallback where available.
+        this.stopPlaybackCheck();
+        return;
       }
       this.playbackCheckHandle = requestAnimationFrame(check);
     };
     this.playbackCheckHandle = requestAnimationFrame(check);
   }
 
-  private stopPlaybackCheck(): void {
+  /** Cancel the 60 fps MSE readiness probe (called while hidden/stopping). */
+  stopPlaybackCheck(): void {
     if (this.playbackCheckHandle !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.playbackCheckHandle);
     }
     this.playbackCheckHandle = null;
+  }
+
+  /** Restart the readiness probe when returning to the foreground early. */
+  resumePlaybackCheck(): void {
+    if (this.stopped || !this.source || !this.videoEl) return;
+    if (this.phaseValue === "playing") return;
+    this.startPlaybackCheck(this.videoEl);
   }
 
   private flushAppendQueue(): void {

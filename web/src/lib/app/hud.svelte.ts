@@ -15,7 +15,6 @@ const telemetry = $derived.by((): TelemetrySnapshot => {
     audioBytes: app.audio.byteCount,
     audioUnderruns: app.audio.underrunCount,
     audioCoverage: app.audio.coverage,
-    autoSend: app.autoSend,
     inputBackend: app.inputBackend,
     inputDetail: app.inputDetail,
     audioBackend: app.audioBackend,

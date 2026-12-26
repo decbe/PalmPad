@@ -820,3 +820,71 @@ async fn rtc_offer_is_gated_by_scope_sharing_and_sdp_validation() {
     }
     panic!("rtc_stop should end the active session");
 }
+
+#[tokio::test]
+async fn rtc_ice_new_checking_times_out_and_releases_video() {
+    let server = start().await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut phone = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&phone.device_id, &["text".into(), "video".into()])
+        .unwrap();
+    server
+        .state
+        .set_rtc_connect_timeout(Duration::from_millis(120));
+    server
+        .state
+        .set_video_grace_periods(Duration::from_millis(80), Duration::from_millis(80));
+    server.video.set_enabled(true);
+
+    // Offer a video session but never pump ICE on the browser side: the host
+    // stays in New/Checking and must time out on the connect deadline.
+    let (_browser, offer_sdp) = BrowserOffer::new().await;
+    send_lane(
+        &mut phone.ws,
+        &mut phone.tx,
+        &ControlMessage::RtcOffer(RtcOffer {
+            request_id: Some("ice-timeout".into()),
+            sdp: offer_sdp,
+            options: None,
+        }),
+    )
+    .await;
+    let mut answered = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !answered {
+        if let Some(message) =
+            recv_lane_timeout(&mut phone.ws, &mut phone.rx, Duration::from_millis(500)).await
+        {
+            if matches!(message, ControlMessage::RtcAnswer(_)) {
+                answered = true;
+            }
+        }
+    }
+    assert!(answered, "host should answer the offer before timing out");
+    assert!(server.state.video_active());
+
+    let supervisor = tokio::spawn(palmpad_server::video_idle::run(server.state.clone()));
+    let mut stop_reason = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Some(ControlMessage::RtcStop(stop)) =
+            recv_lane_timeout(&mut phone.ws, &mut phone.rx, Duration::from_millis(300)).await
+        {
+            stop_reason = stop.reason;
+            break;
+        }
+    }
+    assert_eq!(stop_reason.as_deref(), Some("ice_timeout"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && server.video.status().enabled {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !server.video.status().enabled,
+        "idle supervisor should stop capture after the timed-out session"
+    );
+    assert!(!server.state.video_active());
+    supervisor.abort();
+}

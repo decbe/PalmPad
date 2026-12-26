@@ -170,7 +170,7 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     detail: null,
   });
 
-  const first = await client.commit("e2e-1", "跨语言配对成功", true);
+  const first = await client.commit("e2e-1", "跨语言配对成功");
   expect(first.status).toBe("inserted");
   // The sink prints on the server's stdout pipe; the WebSocket result can win
   // the race against the data event.
@@ -214,7 +214,7 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
     }),
   ).rejects.toMatchObject({ code: "identity_mismatch" });
 
-  const second = await again.commit("e2e-2", "重连成功", false);
+  const second = await again.commit("e2e-2", "重连成功");
   expect(second.status).toBe("inserted");
   await waitFor(
     () => (stdout.includes("重连成功") ? true : undefined),
@@ -240,7 +240,7 @@ it("pairs over XX, commits text, then reconnects with IK", async () => {
   // The composer attaches files by uploading them first, then committing the
   // absolute paths the host returned. The CLI's logging sink prints the exact
   // composed text, so this checks the real end-to-end path insertion.
-  const attached = await again.commit("e2e-media-1", "查看这个文件", false, [
+  const attached = await again.commit("e2e-media-1", "查看这个文件", [
     uploaded.path!,
   ]);
   expect(attached.status).toBe("inserted");
@@ -357,7 +357,7 @@ it("pairs from the address alone, without a token", async () => {
   expect(sas).toMatch(/^\d{6}$/);
   expect(info.deviceId).toHaveLength(16);
 
-  const result = await client.commit("notoken-1", "无令牌配对成功", true);
+  const result = await client.commit("notoken-1", "无令牌配对成功");
   expect(result.status).toBe("inserted");
   await waitFor(
     () => (stdout.includes("无令牌配对成功") ? true : undefined),

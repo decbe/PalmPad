@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use palmpad_input::{InputBackend, TextMode};
 use palmpad_server::{
-    app_with_assets, AppState, AsrEngine as _, BackendTextSink, DeviceStore, InsertMode,
-    MemoryDeviceStore, Settings, SqliteDeviceStore,
+    app_with_assets, AppState, BackendTextSink, DeviceStore, InsertMode, MemoryDeviceStore,
+    Settings, SqliteDeviceStore,
 };
 
 /// Everything the UI and the commands need from the shell side of the server.
@@ -27,6 +27,8 @@ pub struct Shell {
     pub downloads: PathBuf,
     pub audit: PathBuf,
     pub settings_path: PathBuf,
+    /// `<data>/asr.json`: OpenAI-compatible speech recognition config (0600).
+    pub asr_path: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub presence: palmpad_discovery::Presence,
 }
@@ -307,26 +309,20 @@ fn configure_mic(state: &Arc<AppState>) {
     }
 }
 
-/// PC → phone local speech recognition. `PALMPAD_ASR=off` disables it;
-/// otherwise the helper probes Orca's transcribe-cpp engine + SenseVoice model
-/// on this machine (no cloud service, no API key).
-fn configure_asr(state: &Arc<AppState>) {
-    match std::env::var("PALMPAD_ASR").as_deref() {
-        Ok("off") | Ok("0") => {
-            tracing::info!("local ASR disabled (PALMPAD_ASR=off)");
-            state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(
-                "电脑端已关闭语音识别（PALMPAD_ASR=off）",
-            )));
+/// PC → phone speech recognition through the OpenAI-compatible API saved in
+/// `<data>/asr.json`; an empty config leaves the lane clearly disabled.
+fn configure_asr(state: &Arc<AppState>, data_dir: &Path) {
+    let config = palmpad_server::AsrApiConfig::load(
+        &data_dir.join(palmpad_server::AsrApiConfig::FILE_NAME),
+    );
+    match palmpad_server::engine_for_config(&config) {
+        Ok(engine) => {
+            tracing::info!(model = %config.model, "ASR API ready");
+            state.configure_asr(engine);
         }
-        _ => {
-            let engine = palmpad_server::LocalAsr::from_env();
-            let status = engine.status();
-            if status.available {
-                tracing::info!("local ASR ready (transcribe-cpp + SenseVoice)");
-            } else {
-                tracing::info!(detail = ?status.detail, "local ASR unavailable");
-            }
-            state.configure_asr(Arc::new(engine));
+        Err(detail) => {
+            tracing::info!(%detail, "ASR disabled");
+            state.configure_asr(Arc::new(palmpad_server::DisabledAsr::new(detail)));
         }
     }
 }
@@ -370,6 +366,18 @@ impl ServerRuntime {
 
     pub fn handle(&self) -> tokio::runtime::Handle {
         self.runtime.handle().clone()
+    }
+
+    /// Spawn the idle-stop supervisor on the runtime context, where
+    /// `tokio::time::interval` works. GPUI's UI thread has no timer driver.
+    pub fn spawn_video_idle_supervisor(&self, state: Arc<AppState>) {
+        self.runtime
+            .spawn(async move { palmpad_server::video_idle::run(state).await });
+    }
+
+    pub fn spawn_mic_lifecycle_supervisor(&self, state: Arc<AppState>) {
+        self.runtime
+            .spawn(async move { palmpad_server::mic_lifecycle::run(state).await });
     }
 }
 
@@ -475,8 +483,10 @@ pub fn start_server(
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     configure_audio(&app_state);
     configure_mic(&app_state);
-    configure_asr(&app_state);
+    configure_asr(&app_state, &data_dir);
     configure_video(&app_state, &runtime, &data_dir);
+    runtime.spawn_video_idle_supervisor(app_state.clone());
+    runtime.spawn_mic_lifecycle_supervisor(app_state.clone());
 
     // LAN HTTPS for the phone PWA (iPhone microphone needs a secure context).
     // A certificate or bind failure degrades to HTTP-only with a warning; it
@@ -582,6 +592,7 @@ pub fn start_server(
         downloads,
         audit,
         settings_path: data_dir.join("settings.json"),
+        asr_path: data_dir.join(palmpad_server::AsrApiConfig::FILE_NAME),
         web_dir,
         presence,
     })
@@ -590,6 +601,43 @@ pub fn start_server(
 impl Shell {
     pub fn settings(&self) -> Settings {
         Settings::load(&self.settings_path)
+    }
+
+    /// The saved OpenAI-compatible speech recognition config (`asr.json`).
+    pub fn asr_config(&self) -> palmpad_server::AsrApiConfig {
+        palmpad_server::AsrApiConfig::load(&self.asr_path)
+    }
+
+    /// Validate, persist and apply the ASR API config, then tell live phones
+    /// whether dictation is available. An empty config deletes the file (and
+    /// its key) and disables the lane.
+    pub fn store_asr_config(
+        &self,
+        config: palmpad_server::AsrApiConfig,
+    ) -> Result<palmpad_server::AsrApiConfig, String> {
+        let config = config.sanitized();
+        if config.is_empty() {
+            palmpad_server::AsrApiConfig::delete(&self.asr_path)
+                .map_err(|error| format!("清除 asr.json 失败：{error}"))?;
+            self.app_state
+                .configure_asr(Arc::new(palmpad_server::DisabledAsr::new(
+                    palmpad_server::ASR_UNCONFIGURED_DETAIL,
+                )));
+            self.app_state.broadcast_asr_config();
+            tracing::info!("ASR disabled: API config cleared");
+            return Ok(config);
+        }
+        if let Some(reason) = config.validation_error() {
+            return Err(reason);
+        }
+        let engine = palmpad_server::engine_for_config(&config)?;
+        config
+            .save(&self.asr_path)
+            .map_err(|error| format!("保存 asr.json 失败：{error}"))?;
+        tracing::info!(model = %config.model, "ASR API ready");
+        self.app_state.configure_asr(engine);
+        self.app_state.broadcast_asr_config();
+        Ok(config)
     }
 
     /// Sanitize, persist, and push the new settings into the running server.

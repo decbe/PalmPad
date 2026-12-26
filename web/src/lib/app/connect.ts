@@ -15,6 +15,7 @@ import { sanitizeShortcutConfig } from "../shortcuts";
 import { save } from "../storage";
 import { sanitizeHud } from "../telemetry";
 import { sanitizeMagnifierSize, sanitizeVideoCursor } from "../videoView";
+import { probeMicPermission } from "../micSession";
 import * as shell from "./shell.js";
 import * as network from "./network.js";
 import * as wsMedia from "./wsMedia.js";
@@ -62,6 +63,26 @@ export function candidateForAddress(value: string, suppliedToken?: string): Cand
     lastOk: 0,
     sources: ["manual"],
   };
+}
+
+let micPermissionDispose: (() => void) | null = null;
+
+export function stopMicPermissionWatch(): void {
+  micPermissionDispose?.();
+  micPermissionDispose = null;
+}
+
+async function syncMicPermission(current: PalmpadClient): Promise<void> {
+  stopMicPermissionWatch();
+  const watch = await probeMicPermission((state) => {
+    if (app.client === current) current.reportMicPermission(state);
+  });
+  if (app.client !== current) {
+    watch.dispose();
+    return;
+  }
+  current.reportMicPermission(watch.state);
+  micPermissionDispose = watch.dispose;
 }
 
 export function clearExpiredToken(): void {
@@ -220,6 +241,7 @@ export async function connectTo(
               app.pendingPairing = null;
               network.clearReconnect();
               app.audio.attach(current, mediaUrl(network.wsUrl()));
+              void syncMicPermission(current);
               if (app.videoReconnectIntent) {
                 const nextPk = current.serverPublicKey
                   ? toBase64Url(current.serverPublicKey)
@@ -259,6 +281,7 @@ export async function connectTo(
                     ? toBase64Url(current.serverPublicKey)
                     : "");
               }
+              stopMicPermissionWatch();
               wsMedia.resetFallbacks();
               // Keep the session on screen; inputs stay disabled through
               // `connected` until the transport is back.
@@ -287,6 +310,7 @@ export async function connectTo(
             // A stale client can deliver this after the app already moved
             // on; only the current control session may change global state.
             if (app.client !== current || attempt !== app.connectAttempt) return;
+            stopMicPermissionWatch();
             app.manualClose = true;
             app.videoReconnectIntent = false;
             app.videoReconnectPk = "";
@@ -333,6 +357,10 @@ export async function connectTo(
             // and lets AudioController fall back to the WebSocket lane.
             app.rtc.handleHostStop(reason);
           },
+          onMicPreempted: (byDeviceId, byDeviceName) => {
+            if (app.client !== current) return;
+            rtcMedia.handleMicPreempted(byDeviceId, byDeviceName);
+          },
           onLease: () => {
             if (app.client !== current) return;
             app.leaseBlocked = true;
@@ -370,8 +398,6 @@ export async function connectTo(
                 app.desktopControlling = false;
                 app.leaseBlocked = false;
               }
-            } else if (key === "auto_send" && typeof value === "boolean") {
-              app.autoSend = value;
             } else if (key === "hud") {
               app.hud = sanitizeHud(value);
             } else if (key === "input" && value && typeof value === "object") {
@@ -390,7 +416,10 @@ export async function connectTo(
               app.rtcStatus = value as Record<string, unknown>;
               if (
                 app.rtcStatus.mic !== true &&
-                (app.micWanted || app.micState === "starting" || app.micState === "on")
+                (app.micWanted ||
+                  app.micState === "starting" ||
+                  app.micState === "on" ||
+                  app.micState === "standby")
               ) {
                 app.micWanted = false;
                 app.micState = "off";
@@ -407,6 +436,24 @@ export async function connectTo(
               app.videoCursor = sanitizeVideoCursor(value);
             } else if (key === "shortcuts") {
               app.pcShortcuts = sanitizeShortcutConfig(value);
+            } else if (key === "theme" && value && typeof value === "object") {
+              if (app.prefs.followPcAccent) {
+                const record = value as Record<string, unknown>;
+                const accent =
+                  typeof record.accent === "string" &&
+                  (["cupertino", "google", "graphite", "iris", "sage", "teal"] as string[]).includes(
+                    record.accent,
+                  )
+                    ? (record.accent as typeof app.prefs.accent)
+                    : app.prefs.accent;
+                const mode =
+                  record.mode === "light" || record.mode === "dark" || record.mode === "auto"
+                    ? record.mode
+                    : app.prefs.theme;
+                if (accent !== app.prefs.accent || mode !== app.prefs.theme) {
+                  shell.savePrefs({ ...app.prefs, accent, theme: mode });
+                }
+              }
             }
           },
         },

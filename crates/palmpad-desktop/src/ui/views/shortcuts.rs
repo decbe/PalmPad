@@ -12,7 +12,6 @@ use gpui_kit::component::StyledExt as _;
 
 use super::shell::{store_shortcuts, ShellView};
 use crate::ui::components::{card, card_hint, card_title, icon_text};
-use crate::ui::theme::mono_font_family;
 use crate::ui::theme::Palette;
 
 const SAVED_FOR: Duration = Duration::from_millis(1800);
@@ -190,46 +189,6 @@ fn key_icon(key: &str) -> Option<gpui_kit::assets::IconName> {
     }
 }
 
-/// The same mapping by glyph, for already-formatted combos like `Ctrl + ↑`.
-fn glyph_icon(label: &str) -> Option<gpui_kit::assets::IconName> {
-    use gpui_kit::assets::IconName;
-    match label {
-        "⌫" => Some(IconName::Delete),
-        "↑" => Some(IconName::ArrowUp),
-        "↓" => Some(IconName::ArrowDown),
-        "←" => Some(IconName::ArrowLeft),
-        "→" => Some(IconName::ArrowRight),
-        _ => None,
-    }
-}
-
-/// Render a `format_shortcut` combo with Lucide icons replacing the key
-/// glyphs, so keycaps match the rest of the shell's icon set.
-fn combo_element(combo: &str, color: gpui::Hsla, icon_size: f32) -> gpui::Div {
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(4.))
-        .text_color(color);
-    for (index, part) in combo.split(" + ").enumerate() {
-        if index > 0 {
-            row = row.child(div().child("+"));
-        }
-        if let Some(icon) = glyph_icon(part) {
-            row = row.child(
-                gpui_kit::component::Icon::new(icon)
-                    .size(px(icon_size))
-                    .text_color(color),
-            );
-        } else {
-            row = row.child(div().child(part.to_owned()));
-        }
-    }
-    row
-}
-
 /// Render a binding as e.g. `Ctrl + E` (Ctrl, Alt, Shift, Meta order).
 pub fn format_shortcut(binding: &palmpad_server::ShortcutBinding) -> String {
     let mut parts = Vec::new();
@@ -331,6 +290,8 @@ pub struct ShortcutEditorState {
     pub mods: palmpad_server::ShortcutMods,
     pub label_input: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub error: Option<String>,
+    /// Key-picker category tab currently visible (0..groups.len()).
+    pub active_group: usize,
 }
 
 pub fn render(
@@ -444,10 +405,11 @@ pub fn render(
                 .child(
                     Button::new("shortcut-add")
                         .primary()
+                        .icon(gpui_kit::assets::IconName::Plus)
                         .label(if count >= quota {
                             "已达上限"
                         } else {
-                            "＋ 添加"
+                            "添加快捷键"
                         })
                         .disabled(count >= quota)
                         .on_click(cx.listener(|shell, _, window, cx| {
@@ -465,7 +427,81 @@ pub fn render(
         );
     }
 
+    if let Some((previous, at)) = shell.shortcut_undo.as_ref() {
+        if at.elapsed() < Duration::from_secs(4) {
+            let previous = previous.clone();
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(crate::ui::theme::RADIUS_MD))
+                    .bg(p.ink)
+                    .text_color(p.surface)
+                    .child(
+                        div()
+                            .text_size(px(crate::ui::theme::TEXT_HINT))
+                            .child("已删除快捷键"),
+                    )
+                    .child(
+                        Button::new("shortcut-undo")
+                            .label("撤销")
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                let result = {
+                                    let desktop = cx.global_mut::<crate::app::DesktopApp>();
+                                    store_shortcuts(&desktop.shell, previous.clone())
+                                };
+                                match result {
+                                    Ok(_) => {
+                                        shell.shortcut_undo = None;
+                                        shell.saved_until = Some(Instant::now() + SAVED_FOR);
+                                    }
+                                    Err(error) => shell.error = Some(error),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+    }
+
     body.into_any_element()
+}
+
+fn keycap(text: &str, active: bool, p: &Palette, size: f32) -> gpui::Div {
+    div()
+        .px(px(size * 0.55))
+        .py(px(size * 0.22))
+        .rounded(px(crate::ui::theme::RADIUS_SM))
+        .border_1()
+        .border_color(if active { p.accent } else { p.line_2 })
+        .when(active, |cap| {
+            cap.bg(p.accent_soft).text_color(p.accent_text)
+        })
+        .when(!active, |cap| cap.bg(p.surface).text_color(p.ink))
+        .text_size(px(size))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(text.to_string())
+}
+
+fn combo_keycaps(combo: &str, p: &Palette, size: f32) -> gpui::Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(4.));
+    for (index, part) in combo.split(" + ").enumerate() {
+        if index > 0 {
+            row = row.child(div().text_size(px(size)).text_color(p.muted).child("+"));
+        }
+        row = row.child(keycap(part.trim(), false, p, size));
+    }
+    row
 }
 
 fn shortcut_row(
@@ -474,11 +510,6 @@ fn shortcut_row(
     p: &Palette,
 ) -> gpui::AnyElement {
     let combo = format_shortcut(binding);
-    let has_label = binding.label.is_some();
-    let title = match binding.label.as_deref() {
-        Some(label) => div().child(label.to_owned()),
-        None => combo_element(&combo, p.ink, 14.),
-    };
     let edit_binding = binding.clone();
     let delete_id = binding.id.clone();
 
@@ -489,7 +520,7 @@ fn shortcut_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_3()
         .p(px(12.))
         .rounded(px(crate::ui::theme::RADIUS_MD))
         .bg(p.fill)
@@ -497,31 +528,26 @@ fn shortcut_row(
             div()
                 .v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(0.))
                 .gap_1()
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(p.ink)
-                        .overflow_hidden()
-                        .child(title),
-                )
-                .when(has_label, |col| {
+                .when_some(binding.label.clone(), |col, label| {
                     col.child(
                         div()
-                            .text_size(px(11.))
-                            .font_family(mono_font_family(cx))
-                            .text_color(p.muted)
-                            .child(combo_element(&combo, p.muted, 12.)),
+                            .text_size(px(crate::ui::theme::TEXT_BODY))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .overflow_hidden()
+                            .child(label),
                     )
-                }),
+                })
+                .child(combo_keycaps(&combo, p, 12.)),
         )
         .child(
             Button::new(gpui::ElementId::Name(
                 format!("shortcut-edit-{}", binding.id).into(),
             ))
-            .label("编辑")
+            .icon(gpui_kit::assets::IconName::Pencil)
+            .ghost()
             .on_click(cx.listener(move |shell, _, window, cx| {
                 open_editor(shell, Some(edit_binding.clone()), window, cx);
             })),
@@ -530,7 +556,8 @@ fn shortcut_row(
             Button::new(gpui::ElementId::Name(
                 format!("shortcut-delete-{}", binding.id).into(),
             ))
-            .label("删除")
+            .icon(gpui_kit::assets::IconName::Trash)
+            .ghost()
             .on_click(cx.listener(move |shell, _, _, cx| {
                 delete_binding(shell, &delete_id, cx);
             })),
@@ -566,7 +593,7 @@ fn editor_form(
     let preview_body = if preview_empty {
         div().child(preview)
     } else {
-        combo_element(&preview, p.ink, 15.)
+        combo_keycaps(&preview, p, 15.)
     };
 
     let mut form = div()
@@ -604,6 +631,103 @@ fn editor_form(
                 ),
         );
 
+    // One-click templates for the most common desktop shortcuts.
+    let templates: [(&str, &str, palmpad_server::ShortcutMods); 5] = [
+        (
+            "终端新标签",
+            "t",
+            palmpad_server::ShortcutMods {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: false,
+            },
+        ),
+        (
+            "关闭窗口",
+            "f4",
+            palmpad_server::ShortcutMods {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                meta: false,
+            },
+        ),
+        (
+            "关闭标签",
+            "w",
+            palmpad_server::ShortcutMods {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        ),
+        (
+            "显示桌面",
+            "d",
+            palmpad_server::ShortcutMods {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: true,
+            },
+        ),
+        (
+            "页内查找",
+            "f",
+            palmpad_server::ShortcutMods {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        ),
+    ];
+    let mut template_row = div().flex().flex_row().flex_wrap().gap_1();
+    for (label, key, mods) in templates {
+        template_row = template_row.child(
+            div()
+                .id(gpui::ElementId::Name(
+                    format!("shortcut-tpl-{key}-{label}").into(),
+                ))
+                .cursor_pointer()
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.surface)
+                .text_size(px(crate::ui::theme::TEXT_HINT))
+                .text_color(p.ink_2)
+                .hover(|s| s.bg(p.surface_3))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = shell.shortcut_editor.as_mut() {
+                            editor.key = Some(key.to_owned());
+                            editor.mods = mods;
+                            editor.error = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(label),
+        );
+    }
+    form = form.child(
+        div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .child("常用模板"),
+            )
+            .child(template_row),
+    );
+
     if let Some(input) = editor.label_input.as_ref() {
         form = form.child(
             div()
@@ -639,8 +763,10 @@ fn editor_form(
                 ))
                 .cursor_pointer()
                 .px(px(14.))
-                .py(px(6.))
-                .rounded(px(crate::ui::theme::RADIUS_MD))
+                .py(px(7.))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
+                .border_1()
+                .border_color(if active { p.accent } else { p.line_2 })
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .when(active, |pill| pill.bg(p.accent).text_color(p.accent_ink))
@@ -681,28 +807,64 @@ fn editor_form(
     );
 
     let selected_key = editor.key.clone();
-    let mut groups = div()
-        .id("shortcut-key-groups")
-        .v_flex()
-        .gap_2()
-        .max_h(px(220.))
-        .overflow_y_scroll();
-    for group in shortcut_key_groups() {
-        let mut grid = div().flex().flex_row().flex_wrap().gap_1();
-        for (key, label) in group.keys {
+    let groups = shortcut_key_groups();
+    let active_group = editor.active_group.min(groups.len().saturating_sub(1));
+    let mut tabs = div().flex().flex_row().flex_wrap().gap_1();
+    for (index, group) in groups.iter().enumerate() {
+        let active = index == active_group;
+        tabs = tabs.child(
+            div()
+                .id(gpui::ElementId::Name(
+                    format!("shortcut-group-{index}").into(),
+                ))
+                .cursor_pointer()
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
+                .text_size(px(crate::ui::theme::TEXT_HINT))
+                .when(active, |tab| {
+                    tab.bg(p.accent_soft)
+                        .text_color(p.accent_text)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!active, |tab| {
+                    tab.bg(p.surface)
+                        .text_color(p.ink_2)
+                        .hover(|s| s.bg(p.surface_3))
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = shell.shortcut_editor.as_mut() {
+                            editor.active_group = index;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(group.name),
+        );
+    }
+    let mut key_grid = div().flex().flex_row().flex_wrap().gap_1();
+    if let Some(group) = groups.get(active_group) {
+        for (key, label) in &group.keys {
+            let key: &'static str = key;
+            let label: &'static str = label;
             let selected = selected_key.as_deref() == Some(key);
             let icon = key_icon(key);
             let color = if selected { p.accent_ink } else { p.ink_2 };
-            grid = grid.child(
+            key_grid = key_grid.child(
                 div()
                     .id(gpui::ElementId::Name(format!("shortcut-key-{key}").into()))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .min_w(px(34.))
                     .px(px(10.))
-                    .py(px(5.))
+                    .py(px(6.))
                     .rounded(px(crate::ui::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(if selected { p.accent } else { p.line })
                     .text_size(px(12.))
                     .when(selected, |pill| pill.bg(p.accent).text_color(p.accent_ink))
                     .when(!selected, |pill| {
@@ -729,25 +891,14 @@ fn editor_form(
                     }),
             );
         }
-        groups = groups.child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(p.muted)
-                        .child(group.name),
-                )
-                .child(grid),
-        );
     }
     form = form.child(
         div()
             .v_flex()
-            .gap_1()
+            .gap_2()
             .child(div().text_size(px(11.)).text_color(p.muted).child("目标键"))
-            .child(groups),
+            .child(tabs)
+            .child(key_grid),
     );
 
     if let Some(error) = editor.error.as_ref() {
@@ -840,6 +991,7 @@ fn open_editor(
         mods,
         label_input: Some(input),
         error: None,
+        active_group: 0,
     });
     cx.notify();
 }
@@ -905,7 +1057,22 @@ fn delete_binding(shell: &mut ShellView, id: &str, cx: &mut Context<ShellView>) 
     };
     match result {
         Ok(_) => {
+            shell.shortcut_undo = Some((existing, Instant::now()));
             shell.saved_until = Some(Instant::now() + SAVED_FOR);
+            cx.spawn(async move |shell, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = shell.update(cx, |shell, cx| {
+                    if shell
+                        .shortcut_undo
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+                    {
+                        shell.shortcut_undo = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         Err(error) => {
             shell.error = Some(error);

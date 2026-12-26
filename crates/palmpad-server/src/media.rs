@@ -167,7 +167,16 @@ async fn stream_audio(
         let mut seq: u32 = 0;
         let mut sent: u64 = 0;
         let mut reason = "client_closed";
+        let (ping_interval, idle_timeout) = state.ws_heartbeat();
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_inbound = std::time::Instant::now();
         loop {
+            if last_inbound.elapsed() >= idle_timeout {
+                reason = "heartbeat_timeout";
+                break;
+            }
             if state.is_revoked(&device.id) {
                 reason = "revoked";
                 break;
@@ -275,10 +284,21 @@ async fn stream_audio(
             let wait = deadline.saturating_duration_since(now);
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
+                _ = ping.tick() => {
+                    if last_inbound.elapsed() >= idle_timeout {
+                        reason = "heartbeat_timeout";
+                        break;
+                    }
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
                 incoming = socket.recv() => {
                     match incoming {
                         None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                        Some(Ok(_)) => {}
+                        Some(Ok(_)) => {
+                            last_inbound = std::time::Instant::now();
+                        }
                     }
                 }
             }
@@ -385,6 +405,14 @@ async fn stream_video(
     let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_keyframe_request = std::time::Instant::now() - Duration::from_millis(1_000);
+    // Server-side liveness: a static screen produces no frames and a half-open
+    // Wi-Fi socket produces no Close, so ping every interval and drop after
+    // the idle timeout without any inbound traffic (Pong/requests).
+    let (ping_interval, idle_timeout) = state.ws_heartbeat();
+    let mut ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_inbound = std::time::Instant::now();
 
     // Cheap per-frame lease check: revoked, stale session or a removed scope
     // must stop the stream even between the 250 ms check ticks.
@@ -504,16 +532,37 @@ async fn stream_video(
                 match incoming {
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break 'stream,
                     Some(Ok(Message::Binary(bytes))) => {
-                        // A phone may request an IDR on this socket too.
-                        let decoded = palmpad_protocol::MediaFrame::decode(&bytes).ok();
-                        if decoded.is_some() {
-                            backend.request_keyframe();
+                        last_inbound = std::time::Instant::now();
+                        // A phone may request an IDR on this socket too. Only
+                        // a real H.264 frame counts, and the host-wide
+                        // throttle coalesces it with the control lane so a
+                        // broken client cannot force a full-frame re-encode
+                        // per message.
+                        let is_video = palmpad_protocol::MediaFrame::decode(&bytes)
+                            .is_ok_and(|frame| frame.kind == palmpad_protocol::KIND_VIDEO_H264);
+                        if is_video && state.request_video_keyframe() {
+                            last_keyframe_request = std::time::Instant::now();
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_inbound = std::time::Instant::now();
+                    }
+                }
+            }
+            _ = ping.tick() => {
+                if last_inbound.elapsed() >= idle_timeout {
+                    reason = "heartbeat_timeout".into();
+                    break 'stream;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break 'stream;
                 }
             }
             _ = check.tick() => {
+                if last_inbound.elapsed() >= idle_timeout {
+                    reason = "heartbeat_timeout".into();
+                    break 'stream;
+                }
                 if state.is_revoked(&device.id) {
                     reason = "revoked".into();
                     break 'stream;
@@ -574,150 +623,253 @@ async fn stream_mic(
         let _ = (device, kind, generation, epoch, &mut rx, &state);
         return;
     }
-    #[cfg(not(feature = "audio"))]
-    #[allow(unreachable_code, unused_variables)]
-    let mut sink: Option<Box<dyn palmpad_media::AudioSink>> = None;
     #[cfg(feature = "audio")]
-    let mic = state.virtual_mic().filter(|mic| mic.available());
-    #[cfg(feature = "audio")]
-    let Some(mic) = mic
-    else {
-        reject(&mut socket, "virtual microphone is not available").await;
-        return;
-    };
-    let (cancel, metrics) = state.begin_ws_media(&device.id, kind.clone(), generation, epoch);
-    metrics
-        .connected
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    state.audit("ws_mic_start", Some(&device), serde_json::json!({}));
-    state.broadcast_rtc_config();
+    {
+        if !state.mic_supported() {
+            reject(&mut socket, "virtual microphone is not available").await;
+            return;
+        }
+        let (cancel, metrics) = state.begin_ws_media(&device.id, kind.clone(), generation, epoch);
+        metrics
+            .connected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        state.audit("ws_mic_start", Some(&device), serde_json::json!({}));
+        state.broadcast_rtc_config();
 
-    #[cfg(feature = "audio")]
-    let mut sink: Option<Box<dyn palmpad_media::AudioSink>> = {
-        let mic = mic.clone();
-        match tokio::task::spawn_blocking(move || mic.open(palmpad_media::AudioFormat::VOICE)).await
+        #[cfg(feature = "audio")]
+        let mut sink: Option<Box<dyn palmpad_media::AudioSink>>;
+        #[cfg(not(feature = "audio"))]
+        let mut sink: Option<Box<dyn palmpad_media::AudioSink>> = None;
+        #[cfg(feature = "audio")]
+        let mut owner_epoch: Option<u64> = None;
+
+        #[cfg(feature = "audio")]
         {
-            Ok(Ok(sink)) => Some(sink),
-            Ok(Err(error)) => {
-                reject(
-                    &mut socket,
-                    &format!("virtual microphone open failed: {error}"),
-                )
-                .await;
-                state.finish_ws_media(&device.id, &kind, generation, epoch);
-                state.broadcast_rtc_config();
-                return;
+            // The media ticket is an explicit user intent to capture; claim the
+            // exclusive lease and open one lightweight writer bound to our epoch.
+            // No PCM is written until the first valid frame arrives.
+            let setup: Result<(u64, Box<dyn palmpad_media::AudioSink>), String> = async {
+                let owner = state
+                    .acquire_mic(
+                        &device.id,
+                        generation,
+                        crate::state::MicTransport::Ws,
+                        epoch,
+                    )
+                    .map_err(|code| format!("microphone lease refused: {code}"))?;
+                owner_epoch = Some(owner);
+                let mic = state
+                    .virtual_mic()
+                    .ok_or_else(|| "virtual microphone is not available".to_owned())?;
+                let mic_for_start = mic.clone();
+                match tokio::task::spawn_blocking(move || mic_for_start.ensure_started()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(format!("virtual mic start failed: {error}")),
+                    Err(error) => return Err(format!("virtual mic start task failed: {error}")),
+                }
+                match tokio::task::spawn_blocking(move || {
+                    mic.open_writer(palmpad_media::AudioFormat::VOICE, owner)
+                })
+                .await
+                {
+                    Ok(Ok(writer)) => Ok((owner, writer)),
+                    Ok(Err(error)) => Err(format!("virtual mic writer failed: {error}")),
+                    Err(error) => Err(format!("virtual mic writer task failed: {error}")),
+                }
             }
-            Err(error) => {
-                reject(
-                    &mut socket,
-                    &format!("virtual microphone task failed: {error}"),
-                )
-                .await;
-                state.finish_ws_media(&device.id, &kind, generation, epoch);
-                state.broadcast_rtc_config();
-                return;
+            .await;
+            match setup {
+                Ok((owner, writer)) => {
+                    owner_epoch = Some(owner);
+                    sink = Some(writer);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "ws microphone setup failed");
+                    if let Some(owner) = owner_epoch.take() {
+                        state.release_mic(
+                            &device.id,
+                            generation,
+                            crate::state::MicTransport::Ws,
+                            owner,
+                        );
+                    }
+                    metrics
+                        .connected
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    state.finish_ws_media(&device.id, &kind, generation, epoch);
+                    state.broadcast_rtc_config();
+                    reject(&mut socket, &error).await;
+                    return;
+                }
             }
         }
-    };
 
-    let mut cancel = cancel;
-    let mut packets: u64 = 0;
-    let mut bytes: u64 = 0;
-    let mut reason: String = "client_closed".into();
-    let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
-    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cancel = cancel;
+        let mut packets: u64 = 0;
+        let mut bytes: u64 = 0;
+        let mut reason: String = "client_closed".into();
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (ping_interval, idle_timeout) = state.ws_heartbeat();
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_inbound = std::time::Instant::now();
 
-    'stream: loop {
-        tokio::select! {
-            Some(why) = cancel.recv() => {
-                reason = why;
-                break 'stream;
-            }
-            incoming = socket.recv() => {
-                match incoming {
-                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break 'stream,
-                    Some(Ok(Message::Binary(data))) => {
-                        if state.is_revoked(&device.id)
-                            || !matches!(
-                                state.media_lease_kind(&device.id, generation, &kind, epoch),
-                                MediaLease::Current
-                            )
-                            || !state.devices.find_by_id(&device.id).is_some_and(|d| d.has_scope("mic"))
-                        {
-                            reason = "permission".into();
-                            break 'stream;
-                        }
-                        let opened = match rx.open(&data) {
-                            Ok(opened) => opened,
-                            Err(_) => continue,
-                        };
-                        let Ok(frame) = palmpad_protocol::MediaFrame::decode(&opened) else {
-                            continue;
-                        };
-                        if frame.kind != palmpad_protocol::KIND_MIC_PCM16
-                            || !palmpad_protocol::MediaFrame::mic_payload_valid(&frame.payload)
-                        {
-                            continue;
-                        }
-                        #[cfg(feature = "audio")]
-                        if let Some(sink) = sink.as_mut() {
-                            let (pairs, _): (&[[u8; 2]], &[u8]) = frame.payload.as_chunks::<2>();
-                            let samples: Vec<i16> = pairs
-                                .iter()
-                                .map(|pair| i16::from_le_bytes(*pair))
-                                .collect();
-                            if let Err(error) = sink.write(&samples) {
-                                tracing::warn!(%error, "virtual mic write failed");
-                                reason = "mic_error".into();
+        'stream: loop {
+            tokio::select! {
+                Some(why) = cancel.recv() => {
+                    reason = why;
+                    break 'stream;
+                }
+                incoming = socket.recv() => {
+                    match incoming {
+                        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break 'stream,
+                        Some(Ok(Message::Binary(data))) => {
+                            last_inbound = std::time::Instant::now();
+                            if state.is_revoked(&device.id)
+                                || !matches!(
+                                    state.media_lease_kind(&device.id, generation, &kind, epoch),
+                                    MediaLease::Current
+                                )
+                                || !state.devices.find_by_id(&device.id).is_some_and(|d| d.has_scope("mic"))
+                            {
+                                reason = "permission".into();
                                 break 'stream;
                             }
+                            let opened = match rx.open(&data) {
+                                Ok(opened) => opened,
+                                Err(_) => continue,
+                            };
+                            let Ok(frame) = palmpad_protocol::MediaFrame::decode(&opened) else {
+                                continue;
+                            };
+                            if frame.kind != palmpad_protocol::KIND_MIC_PCM16
+                                || !palmpad_protocol::MediaFrame::mic_payload_valid(&frame.payload)
+                            {
+                                continue;
+                            }
+                            #[cfg(feature = "audio")]
+                            {
+                                if owner_epoch.is_some()
+                                    && !state.mic_owner_matches(
+                                        &device.id,
+                                        generation,
+                                        crate::state::MicTransport::Ws,
+                                        epoch,
+                                    )
+                                {
+                                    reason = "preempted".into();
+                                    break 'stream;
+                                }
+                                if let Some(sink) = sink.as_mut() {
+                                    let (pairs, _): (&[[u8; 2]], &[u8]) =
+                                        frame.payload.as_chunks::<2>();
+                                    let samples: Vec<i16> = pairs
+                                        .iter()
+                                        .map(|pair| i16::from_le_bytes(*pair))
+                                        .collect();
+                                    if let Err(error) = sink.write(&samples) {
+                                        tracing::warn!(%error, "virtual mic write failed");
+                                        reason = "mic_error".into();
+                                        break 'stream;
+                                    }
+                                }
+                            }
+                            packets += 1;
+                            bytes += frame.payload.len() as u64;
+                            metrics
+                                .mic_packets_received
+                                .store(packets, std::sync::atomic::Ordering::Relaxed);
+                            metrics
+                                .mic_bytes_received
+                                .store(bytes, std::sync::atomic::Ordering::Relaxed);
                         }
-                        packets += 1;
-                        bytes += frame.payload.len() as u64;
-                        metrics.mic_packets_received.store(packets, std::sync::atomic::Ordering::Relaxed);
-                        metrics.mic_bytes_received.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                        Some(Ok(_)) => {
+                            last_inbound = std::time::Instant::now();
+                        }
                     }
-                    Some(Ok(_)) => {}
                 }
-            }
-            _ = check.tick() => {
-                if state.is_revoked(&device.id) {
-                    reason = "revoked".into();
-                    break 'stream;
-                }
-                match state.media_lease_kind(&device.id, generation, &kind, epoch) {
-                    MediaLease::Current => {}
-                    MediaLease::ControlClosed => {
-                        reason = "control_closed".into();
+                _ = ping.tick() => {
+                    if last_inbound.elapsed() >= idle_timeout {
+                        reason = "heartbeat_timeout".into();
                         break 'stream;
                     }
-                    MediaLease::Superseded => {
-                        reason = "superseded".into();
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break 'stream;
                     }
                 }
-                if !state.mic_available() {
-                    reason = "mic_unavailable".into();
-                    break 'stream;
+                _ = check.tick() => {
+                    if last_inbound.elapsed() >= idle_timeout {
+                        reason = "heartbeat_timeout".into();
+                        break 'stream;
+                    }
+                    if state.is_revoked(&device.id) {
+                        reason = "revoked".into();
+                        break 'stream;
+                    }
+                    match state.media_lease_kind(&device.id, generation, &kind, epoch) {
+                        MediaLease::Current => {}
+                        MediaLease::ControlClosed => {
+                            reason = "control_closed".into();
+                            break 'stream;
+                        }
+                        MediaLease::Superseded => {
+                            reason = "superseded".into();
+                            break 'stream;
+                        }
+                    }
+                    if !state.mic_supported() {
+                        reason = "mic_unavailable".into();
+                        break 'stream;
+                    }
+                    let has_scope = state
+                        .devices
+                        .find_by_id(&device.id)
+                        .is_some_and(|d| d.has_scope("mic"));
+                    if !has_scope {
+                        reason = "permission".into();
+                        break 'stream;
+                    }
+                    #[cfg(feature = "audio")]
+                    if owner_epoch.is_some()
+                        && !state.mic_owner_matches(
+                            &device.id,
+                            generation,
+                            crate::state::MicTransport::Ws,
+                            epoch,
+                        )
+                    {
+                        reason = "preempted".into();
+                        break 'stream;
+                    }
                 }
             }
         }
+        if let Some(sink) = sink.as_mut() {
+            sink.stop();
+        }
+        #[cfg(feature = "audio")]
+        if let Some(owner) = owner_epoch.take() {
+            state.release_mic(
+                &device.id,
+                generation,
+                crate::state::MicTransport::Ws,
+                owner,
+            );
+        }
+        metrics
+            .connected
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        state.finish_ws_media(&device.id, &kind, generation, epoch);
+        state.broadcast_rtc_config();
+        state.audit(
+            "ws_mic_stop",
+            Some(&device),
+            serde_json::json!({ "packets": packets, "reason": &reason }),
+        );
+        let _ = socket.send(Message::Close(None)).await;
     }
-    if let Some(sink) = sink.as_mut() {
-        sink.stop();
-    }
-    metrics
-        .connected
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-    state.finish_ws_media(&device.id, &kind, generation, epoch);
-    state.broadcast_rtc_config();
-    state.audit(
-        "ws_mic_stop",
-        Some(&device),
-        serde_json::json!({ "packets": packets, "reason": &reason }),
-    );
-    let _ = socket.send(Message::Close(None)).await;
 }
 
 async fn reject(socket: &mut WebSocket, reason: &str) {

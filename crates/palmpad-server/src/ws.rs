@@ -11,7 +11,7 @@ use palmpad_core::{
     decode_control, encode_control, AppList, AsrCancel, AsrChunk, AsrError, AsrResult, AsrStart,
     AsrStop, AudioTicket, AuthChallenge, AuthOk, ClientRole, Config, ControlMessage, ErrorMessage,
     FileAccept, FileAck, FileListResult, FileResult, FileStatus, Hello, HistoryList, MicError,
-    MicStart, MicTicket, MouseAction, MouseButton, MouseEvent, Pong, TextResult, TextStatus,
+    MicStart, MicTicket, MouseAction, MouseButton, MouseEvent, Ping, Pong, TextResult, TextStatus,
     VideoError, VideoKeyframe, VideoTicket, PROTOCOL_VERSION,
 };
 use palmpad_crypto::{CryptoError, Direction, Handshake, LaneCipher};
@@ -21,7 +21,7 @@ use thiserror::Error;
 use crate::devices::Device;
 use crate::history::NewEntry;
 use crate::share::FETCH_CHUNK_SIZE;
-use crate::state::{AppState, ControlOwner};
+use crate::state::{AppState, ClientMicPermission, ControlOwner};
 use crate::text::TextOutcome;
 
 #[derive(Debug, Error)]
@@ -301,6 +301,34 @@ async fn finish_session(
         }),
     )
     .await?;
+    // When the desktop opts into syncing its accent palette, hand it to the
+    // phone at session start so a fresh connection picks it up immediately.
+    if settings
+        .extra
+        .get("sync_accent_to_phone")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+    {
+        let accent = settings
+            .extra
+            .get("desktop_accent")
+            .and_then(|value| value.as_str())
+            .unwrap_or("cupertino");
+        let mode = settings
+            .extra
+            .get("desktop_theme")
+            .and_then(|value| value.as_str())
+            .unwrap_or("auto");
+        send_lane(
+            socket,
+            &mut tx,
+            &ControlMessage::Config(Config {
+                key: "theme".into(),
+                value: serde_json::json!({ "accent": accent, "mode": mode }),
+            }),
+        )
+        .await?;
+    }
     // A Wayland session without uinput access silently loses native-window
     // input; tell the phone instead of letting it show "已上屏" for a paste
     // that never reached the focused app.
@@ -328,6 +356,16 @@ async fn finish_session(
     )
     .await?;
 
+    // Server-side liveness: ping every interval and drop a half-open socket
+    // once no inbound framed message (client ping/Pong/input) has arrived for
+    // the idle timeout. Older clients still send their own pings, keeping the
+    // inbound timestamp fresh even if they do not answer our Ping.
+    let (ping_interval, idle_timeout) = state.ws_heartbeat();
+    let mut ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_inbound = std::time::Instant::now();
+
     loop {
         tokio::select! {
             frame = recv_lane(socket, &mut rx) => {
@@ -336,6 +374,7 @@ async fn finish_session(
                     Err(SessionError::Closed) => return Ok(()),
                     Err(error) => return Err(error),
                 };
+                last_inbound = std::time::Instant::now();
                 for response in handle_frame(&frame, state, &device, generation, peer).await? {
                     send_lane(socket, &mut tx, &response).await?;
                 }
@@ -345,6 +384,21 @@ async fn finish_session(
                     Some(message) => send_lane(socket, &mut tx, &message).await?,
                     None => return Ok(()),
                 }
+            }
+            _ = ping.tick() => {
+                if last_inbound.elapsed() >= idle_timeout {
+                    tracing::info!(
+                        device = %device.id,
+                        "control heartbeat timed out; closing half-open session"
+                    );
+                    return Ok(());
+                }
+                send_lane(
+                    socket,
+                    &mut tx,
+                    &ControlMessage::Ping(Ping { t: unix_seconds() }),
+                )
+                .await?;
             }
         }
     }
@@ -682,9 +736,9 @@ async fn handle_frame(
             if !state.session_current(&device.id, session_generation) {
                 return Ok(Vec::new());
             }
-            if let Some(backend) = state.video_backend() {
-                backend.request_keyframe();
-            }
+            // Rate-limited host-wide: a client that spams `video_keyframe`
+            // must not force a full-frame IDR encode per message.
+            state.request_video_keyframe();
             Ok(Vec::new())
         }
         ControlMessage::MicStart(start) => {
@@ -705,6 +759,35 @@ async fn handle_frame(
             state.cancel_ws_media_mic_device(&device.id, "client");
             Ok(Vec::new())
         }
+        ControlMessage::MicPermission(report) => {
+            let Some(permission) = ClientMicPermission::parse(&report.state) else {
+                return Ok(vec![ControlMessage::Error(ErrorMessage {
+                    code: "bad_request".into(),
+                    message: format!("invalid microphone permission: {}", report.state),
+                })]);
+            };
+            state.set_client_mic_permission(&device.id, session_generation, permission);
+            Ok(Vec::new())
+        }
+        ControlMessage::MicRelease(_) => {
+            if !state.session_current(&device.id, session_generation) {
+                return Ok(Vec::new());
+            }
+            state.release_mic_for_session(&device.id, session_generation);
+            state.retire_media_ticket(
+                &device.id,
+                crate::state::MediaTicketKind::Mic {
+                    sample_rate: 48_000,
+                    channels: 1,
+                    frame_ms: 20,
+                },
+            );
+            state.cancel_ws_media_mic_device(&device.id, "client");
+            state.notify_mic_demand();
+            state.broadcast_rtc_config();
+            Ok(Vec::new())
+        }
+        ControlMessage::MicPreempted(_) => Ok(Vec::new()),
         ControlMessage::RtcOffer(offer) => Ok(vec![
             crate::rtc::handle_offer(state.clone(), device, session_generation, offer, peer).await,
         ]),
@@ -1002,15 +1085,11 @@ async fn handle_frame(
                 })]);
             }
             if config.key == "asr" {
-                // Voice transcription status: whether this PC has the local
-                // engine/model/helper ready, and a readable reason otherwise.
-                let status = state.asr_status();
+                // Voice transcription status: whether this PC has a usable
+                // API backend configured, and a readable reason otherwise.
                 return Ok(vec![ControlMessage::Config(Config {
                     key: "asr".into(),
-                    value: serde_json::json!({
-                        "available": status.available,
-                        "detail": status.detail,
-                    }),
+                    value: state.asr_config_json(),
                 })]);
             }
             if config.key == "control" {
@@ -1184,7 +1263,7 @@ fn handle_asr_start(
     if !status.available {
         let message = status
             .detail
-            .unwrap_or_else(|| "电脑端本地语音识别不可用".into());
+            .unwrap_or_else(|| "电脑端语音识别不可用".into());
         state.audit(
             "asr_error",
             Some(device),
@@ -1249,14 +1328,14 @@ fn handle_asr_stop(
         return vec![asr_error_message(
             &stop.id,
             "asr_unavailable",
-            "电脑端未配置本地语音识别",
+            "电脑端未配置语音识别 API",
         )];
     };
     let status = engine.status();
     if !status.available {
         let message = status
             .detail
-            .unwrap_or_else(|| "电脑端本地语音识别不可用".into());
+            .unwrap_or_else(|| "电脑端语音识别不可用".into());
         state.cancel_asr(&device.id, Some(&stop.id), "unavailable");
         state.audit(
             "asr_error",
@@ -1313,7 +1392,7 @@ fn handle_asr_cancel(
 }
 
 /// Run one transcription off the control loop. Cancellation, timeouts and
-/// session/scope changes drop the result and kill the helper process.
+/// session/scope changes drop the result and cancel the engine request.
 fn spawn_asr_job(
     state: Arc<AppState>,
     device_id: String,
@@ -1638,8 +1717,11 @@ fn handle_mic_start(
             "device lacks scope: mic",
         )];
     }
+    // A legacy client that starts a mic stream without reporting permission
+    // expresses explicit intent; treat it as granted so the node starts.
+    state.set_client_mic_permission(&device.id, generation, ClientMicPermission::Granted);
     let Some(ticket) = state.issue_mic_ticket(&device.id, generation) else {
-        let code = if !state.mic_available() {
+        let code = if !state.mic_supported() {
             "mic_unavailable"
         } else {
             "not_ready"
@@ -1715,6 +1797,8 @@ impl Drop for ControlGuard<'_> {
         {
             self.state.release_control(self.device_id);
             self.state.broadcast_control_config();
+            self.state.notify_mic_demand();
+            self.state.broadcast_rtc_config();
         }
     }
 }

@@ -2,7 +2,8 @@ import { app } from "./state.svelte.js";
 import { PalmpadClient, RequestError } from "../client";
 import { shouldFallbackFromRtc, videoFailureDetail } from "../mediaFallback";
 import { shouldRaceVideo } from "../mediaRace";
-import { MIC_INSECURE_MESSAGE, MIC_UNAVAILABLE_MESSAGE, MIC_UNSUPPORTED_MESSAGE, describeRtcMicError, syncPreservedReconcileFailure } from "../micSession";
+import { MIC_INSECURE_MESSAGE, MIC_UNAVAILABLE_MESSAGE, MIC_UNSUPPORTED_MESSAGE, describeRtcMicError, micStandbyMessage, syncPreservedReconcileFailure } from "../micSession";
+import { toBase64Url } from "../bytes";
 import { RtcController, supportsRtc } from "../rtcSession";
 import * as shell from "./shell.js";
 import * as wsMedia from "./wsMedia.js";
@@ -366,6 +367,77 @@ export function toggleMic(): void {
       failure instanceof Error ? failure.message : String(failure),
     );
     app.error = app.micDetail;
+  });
+}
+
+/** Hide-timeout action: keep audio/mic sessions alive, drop video decoding. */
+export function suspendVideoForBackground(): void {
+  if (!app.videoOpen) return;
+  app.videoOpen = false;
+  wsMedia.clearWsVideoRetry(true);
+  wsMedia.stopWsVideo("visibility_hidden");
+  app.videoStream = null;
+  app.videoSurface = null;
+  app.videoSurfaceSize = null;
+  app.videoCursor = null;
+  app.videoStats = null;
+  app.videoPhase = "idle";
+  app.videoDetail = "";
+  // Reconcile negotiates the remaining media without video; a mic or audio
+  // track keeps running and is reused by the staged RTC switch.
+  void reconcileRtc().catch(() => {
+    // Video will retry automatically when the page becomes visible again.
+  });
+}
+
+/** Foreground recovery: restore the video subscription without touching mic. */
+export function resumeVideoAfterBackground(): void {
+  app.videoOpen = true;
+  app.videoPhase = "starting";
+  app.videoDetail = "";
+  app.videoStats = null;
+  app.videoStream = null;
+  app.videoCursor = null;
+  wsMedia.clearWsVideoRetry(true);
+  if (!app.client || !app.connected) {
+    app.videoReconnectIntent = true;
+    app.videoReconnectPk =
+      app.currentPk ||
+      (app.client?.serverPublicKey ? toBase64Url(app.client.serverPublicKey) : "");
+    return;
+  }
+  app.videoSurface = null;
+  app.videoSurfaceSize = null;
+  void reconcileRtc().catch((failure) => {
+    if (app.videoOpen && !app.videoFallback) {
+      app.videoPhase = "failed";
+      app.videoDetail = videoFailureDetail(failure);
+    }
+  });
+}
+
+/**
+ * Another device explicitly took the microphone lease. Stop our local
+ * getUserMedia tracks immediately (dark recording indicator), stay in standby
+ * without auto-retrying, and let the tap on the mic button take over again.
+ */
+export function handleMicPreempted(byDeviceId: string, byDeviceName: string): void {
+  const hadMic =
+    app.micWanted ||
+    app.micState === "on" ||
+    app.micState === "starting" ||
+    app.wsMic !== null;
+  if (!hadMic) return;
+  app.micWanted = false;
+  app.micState = "standby";
+  app.micDetail = micStandbyMessage(byDeviceName);
+  app.error = "";
+  app.rtc.dropMicCapture();
+  wsMedia.clearWsMicRetry(true);
+  wsMedia.stopWsMic();
+  app.client?.releaseMic();
+  void reconcileRtc().catch(() => {
+    // The standby UI stays; taking over again is an explicit user action.
   });
 }
 

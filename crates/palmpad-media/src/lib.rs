@@ -60,20 +60,89 @@ pub trait AudioSink: Send {
     }
 }
 
-/// A persistent virtual microphone source (phone -> PC). The source stays
-/// alive for the lifetime of the handle; each RTC mic session opens a feed
-/// sink that writes PCM into it.
+/// Lifecycle state of the host virtual microphone node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualMicNodeState {
+    Unsupported,
+    Stopped,
+    Starting,
+    Running,
+    Degraded,
+    Error,
+}
+
+impl VirtualMicNodeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Degraded => "degraded",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// A persistently described virtual microphone (phone -> PC). The backend is a
+/// lazy controller: probing checks capabilities without spawning helpers, and
+/// `ensure_started` creates the PipeWire source only when a qualified client is
+/// alive. Each active `MicOwner` opens one lightweight writer for an epoch.
 pub trait VirtualMic: Send + Sync {
     /// Human-readable backend name for logs and status.
     fn name(&self) -> &'static str;
 
-    /// Whether the persistent source is still running and usable.
-    fn available(&self) -> bool {
-        true
+    /// Static capability check (zero side effects).
+    fn supported(&self) -> bool {
+        self.available()
     }
 
-    /// Open a fresh PCM feed into the persistent source for one session.
+    /// Whether the persistent source is currently running and usable.
+    fn available(&self) -> bool {
+        self.is_running()
+    }
+
+    /// Current node lifecycle state.
+    fn node_state(&self) -> VirtualMicNodeState {
+        if self.available() {
+            VirtualMicNodeState::Running
+        } else {
+            VirtualMicNodeState::Stopped
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.node_state(), VirtualMicNodeState::Running)
+    }
+
+    /// Idempotently start the node and its singleton output pump.
+    fn ensure_started(&self) -> Result<(), MediaError> {
+        Ok(())
+    }
+
+    /// Idempotently stop the node and its helper processes.
+    fn stop(&self) {}
+
+    /// Switch the epoch allowed to feed the output pump. Older epochs are
+    /// silently discarded by `write`.
+    fn set_active_epoch(&self, _epoch: Option<u64>) {}
+
+    /// Human-readable last node failure, if any.
+    fn detail(&self) -> Option<String> {
+        None
+    }
+
+    /// Open a fresh PCM feed into the persistent source (legacy interface).
     fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSink>, MediaError>;
+
+    /// Open a lightweight logical writer bound to `epoch`.
+    fn open_writer(
+        &self,
+        format: AudioFormat,
+        _epoch: u64,
+    ) -> Result<Box<dyn AudioSink>, MediaError> {
+        self.open(format)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -127,12 +196,13 @@ pub fn platform_audio() -> std::sync::Arc<dyn AudioSourceFactory> {
     std::sync::Arc::new(UnsupportedAudio)
 }
 
-/// Start the persistent Linux virtual microphone (`pw-loopback` + `pw-cat`).
-/// Other platforms are unsupported.
+/// Probe the Linux virtual microphone backend without spawning any helper.
+/// The returned controller starts `pw-loopback` + its singleton output pump
+/// only when `ensure_started` is called. Other platforms are unsupported.
 pub fn platform_virtual_mic() -> Result<std::sync::Arc<dyn VirtualMic>, MediaError> {
     #[cfg(target_os = "linux")]
     {
-        let mic = linux::PipeWireVirtualMic::start()?;
+        let mic = linux::PipeWireVirtualMic::probe()?;
         Ok(std::sync::Arc::new(mic))
     }
     #[cfg(not(target_os = "linux"))]

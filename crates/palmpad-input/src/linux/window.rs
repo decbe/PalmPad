@@ -15,7 +15,7 @@ use std::time::Duration;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _,
-    EventMask, StackMode, Window,
+    EventMask, MapState, StackMode, Window,
 };
 
 /// What one X11 toplevel advertises, in the fields activation can match.
@@ -69,25 +69,164 @@ pub fn is_hidden(states: &[u32], hidden_atom: u32) -> bool {
     hidden_atom != 0 && states.contains(&hidden_atom)
 }
 
+/// Panels, trays, HUDs and other helper toplevels must never stand in for
+/// the application's real window. PalmPad itself keeps a small always-on-top
+/// HUD window with `SKIP_TASKBAR`; matching that instead of falling through to
+/// the single-instance relaunch was what made a hidden console impossible to
+/// wake.
+pub fn is_auxiliary_state(states: &[u32], skip_taskbar: u32, skip_pager: u32) -> bool {
+    (skip_taskbar != 0 && states.contains(&skip_taskbar))
+        || (skip_pager != 0 && states.contains(&skip_pager))
+}
+
+/// Window types that describe helper surfaces rather than an app window.
+pub fn is_auxiliary_type(types: &[u32], auxiliary: &[u32]) -> bool {
+    types
+        .iter()
+        .any(|kind| *kind != 0 && auxiliary.contains(kind))
+}
+
 /// Whether an X display is available at all.
 pub fn available() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
 }
 
-/// Find the first toplevel window matching `keys`, if any.
+/// Find the first usable toplevel window matching `keys`, if any.
+///
+/// Only managed windows that are currently viewable or minimised belong to a
+/// real app window. A window hidden by the app itself (for example PalmPad's
+/// console after close-to-background) is no longer in `_NET_CLIENT_LIST`, and
+/// its still-viewable HUD sibling is skipped as auxiliary: the caller then
+/// falls through to the desktop launcher instead of trying to activate a
+/// helper surface.
 pub fn find_window(keys: &[String]) -> Option<Window> {
     if !available() || keys.is_empty() {
         return None;
     }
     let (conn, screen) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots.get(screen)?.root;
-    for window in toplevels(&conn, root) {
+    let atoms = Atoms::new(&conn);
+    let mut minimized = None;
+    // Client lists are oldest-to-newest / bottom-to-top; prefer the topmost
+    // matching window when an app has more than one.
+    for window in toplevels(&conn, root).into_iter().rev() {
         let info = window_info(&conn, window);
-        if window_matches(&info, keys) {
-            return Some(window);
+        if !window_matches(&info, keys) {
+            continue;
+        }
+        let Some(candidate) = window_candidate(&conn, window, &atoms) else {
+            continue;
+        };
+        match candidate {
+            Candidate::Viewable => return Some(window),
+            Candidate::Minimized => {
+                if minimized.is_none() {
+                    minimized = Some(window);
+                }
+            }
         }
     }
-    None
+    minimized
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    Viewable,
+    Minimized,
+}
+
+/// Eligibility does not depend on Focus/MapState details beyond: skip helper
+/// windows, accept visible windows, and accept minimised windows that a
+/// `_NET_ACTIVE_WINDOW` request can un-minimise.
+fn candidate_for(viewable: bool, hidden: bool, auxiliary: bool) -> Option<Candidate> {
+    if auxiliary {
+        return None;
+    }
+    if viewable {
+        Some(Candidate::Viewable)
+    } else if hidden {
+        Some(Candidate::Minimized)
+    } else {
+        None
+    }
+}
+
+struct Atoms {
+    net_wm_state: Option<u32>,
+    hidden: u32,
+    skip_taskbar: u32,
+    skip_pager: u32,
+    net_wm_window_type: Option<u32>,
+    auxiliary_types: Vec<u32>,
+    active: u32,
+}
+
+impl Atoms {
+    fn new(conn: &x11rb::rust_connection::RustConnection) -> Self {
+        let auxiliary_types = [
+            &b"_NET_WM_WINDOW_TYPE_DOCK"[..],
+            &b"_NET_WM_WINDOW_TYPE_DESKTOP"[..],
+            &b"_NET_WM_WINDOW_TYPE_TOOLBAR"[..],
+            &b"_NET_WM_WINDOW_TYPE_MENU"[..],
+            &b"_NET_WM_WINDOW_TYPE_UTILITY"[..],
+            &b"_NET_WM_WINDOW_TYPE_SPLASH"[..],
+            &b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU"[..],
+            &b"_NET_WM_WINDOW_TYPE_POPUP_MENU"[..],
+            &b"_NET_WM_WINDOW_TYPE_TOOLTIP"[..],
+            &b"_NET_WM_WINDOW_TYPE_NOTIFICATION"[..],
+            &b"_NET_WM_WINDOW_TYPE_DND"[..],
+            &b"_NET_WM_WINDOW_TYPE_COMBO"[..],
+        ]
+        .into_iter()
+        .filter_map(|name| atom(conn, name))
+        .collect();
+        Self {
+            net_wm_state: atom(conn, b"_NET_WM_STATE"),
+            hidden: atom(conn, b"_NET_WM_STATE_HIDDEN").unwrap_or(0),
+            skip_taskbar: atom(conn, b"_NET_WM_STATE_SKIP_TASKBAR").unwrap_or(0),
+            skip_pager: atom(conn, b"_NET_WM_STATE_SKIP_PAGER").unwrap_or(0),
+            net_wm_window_type: atom(conn, b"_NET_WM_WINDOW_TYPE"),
+            auxiliary_types,
+            active: atom(conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0),
+        }
+    }
+}
+
+fn property_atoms(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: Window,
+    property: Option<u32>,
+) -> Vec<u32> {
+    let Some(property) = property else {
+        return Vec::new();
+    };
+    let Ok(reply) = conn.get_property(false, window, property, AtomEnum::ATOM, 0, 64) else {
+        return Vec::new();
+    };
+    let Ok(reply) = reply.reply() else {
+        return Vec::new();
+    };
+    reply
+        .value32()
+        .map(|values| values.collect())
+        .unwrap_or_default()
+}
+
+fn window_candidate(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: Window,
+    atoms: &Atoms,
+) -> Option<Candidate> {
+    let attributes = conn.get_window_attributes(window).ok()?.reply().ok()?;
+    let states = property_atoms(conn, window, atoms.net_wm_state);
+    let types = property_atoms(conn, window, atoms.net_wm_window_type);
+    let auxiliary = is_auxiliary_state(&states, atoms.skip_taskbar, atoms.skip_pager)
+        || is_auxiliary_type(&types, &atoms.auxiliary_types);
+    candidate_for(
+        attributes.map_state == MapState::VIEWABLE,
+        is_hidden(&states, atoms.hidden),
+        auxiliary,
+    )
 }
 
 fn atom(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> Option<u32> {
@@ -96,6 +235,10 @@ fn atom(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> Option<u3
 
 /// EWMH client list, with the stacking list as fallback and the raw root
 /// children as a last resort (some minimal WMs publish neither property).
+///
+/// An existing-but-empty client list is authoritative: falling through to the
+/// raw window tree there would expose withdrawn windows the window manager no
+/// longer manages (including hidden helper windows).
 fn toplevels(conn: &x11rb::rust_connection::RustConnection, root: Window) -> Vec<Window> {
     for name in [&b"_NET_CLIENT_LIST"[..], &b"_NET_CLIENT_LIST_STACKING"[..]] {
         let Some(atom) = atom(conn, name) else {
@@ -107,13 +250,10 @@ fn toplevels(conn: &x11rb::rust_connection::RustConnection, root: Window) -> Vec
         let Ok(reply) = reply.reply() else {
             continue;
         };
-        let windows: Vec<Window> = reply
-            .value32()
-            .map(|values| values.filter(|id| *id != 0).collect())
-            .unwrap_or_default();
-        if !windows.is_empty() {
-            return windows;
-        }
+        let Some(windows) = reply.value32() else {
+            continue;
+        };
+        return windows.filter(|id| *id != 0).collect();
     }
     let Ok(reply) = conn.query_tree(root) else {
         return Vec::new();
@@ -177,7 +317,19 @@ fn process_names(pid: u32) -> (Option<String>, Option<String>) {
     (comm, exe)
 }
 
+fn map_state(conn: &x11rb::rust_connection::RustConnection, window: Window) -> Option<MapState> {
+    conn.get_window_attributes(window)
+        .ok()?
+        .reply()
+        .ok()
+        .map(|reply| reply.map_state)
+}
+
 /// Un-minimise (when needed), activate and raise an existing window.
+///
+/// Returns an error when the window cannot actually be brought back on
+/// screen, so the caller can fall back to launching the desktop entry (which
+/// lets a single-instance app restore a window it hid itself).
 pub fn raise_window(window: Window) -> Result<(), String> {
     let (conn, screen) = x11rb::connect(None).map_err(|error| format!("X11: {error}"))?;
     let root = conn
@@ -186,16 +338,23 @@ pub fn raise_window(window: Window) -> Result<(), String> {
         .get(screen)
         .map(|screen| screen.root)
         .ok_or_else(|| "X11: no screen".to_string())?;
-    let net_wm_state = atom(&conn, b"_NET_WM_STATE");
-    let hidden = atom(&conn, b"_NET_WM_STATE_HIDDEN").unwrap_or(0);
-    let active = atom(&conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0);
+    let atoms = Atoms::new(&conn);
+    let Some(state) = map_state(&conn, window) else {
+        return Err("X11: window no longer exists".to_string());
+    };
+    let hidden_state = property_atoms(&conn, window, atoms.net_wm_state);
+    let minimized = is_hidden(&hidden_state, atoms.hidden);
 
-    if let Some(net_wm_state) = net_wm_state {
-        if hidden != 0 && window_is_hidden(&conn, window, net_wm_state, hidden) {
+    if state != MapState::VIEWABLE && !minimized {
+        return Err("X11: window is not mapped".to_string());
+    }
+
+    if minimized {
+        if let Some(net_wm_state) = atoms.net_wm_state {
             // _NET_WM_STATE client message: action 0 = remove, source 2 = pager
             // (pagers are allowed to change state without focus-stealing
             // prevention kicking in).
-            let data = ClientMessageData::from([0u32, hidden, 0, 2, 0]);
+            let data = ClientMessageData::from([0u32, atoms.hidden, 0, 2, 0]);
             send_client_message(&conn, root, window, net_wm_state, data)?;
         }
     }
@@ -204,38 +363,43 @@ pub fn raise_window(window: Window) -> Result<(), String> {
     // requestor window. A pager source bypasses strict focus-stealing checks
     // in GNOME/KDE, which is what an explicit user tap on the phone is.
     let data = ClientMessageData::from([2u32, 0, 0, 0, 0]);
-    send_client_message(&conn, root, window, active, data)?;
+    send_client_message(&conn, root, window, atoms.active, data)?;
 
-    // Raise after activating: some WMs activate without restacking.
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-    )
-    .map_err(|error| format!("X11 stack: {error}"))?
-    .check()
-    .map_err(|error| format!("X11 stack: {error}"))?;
-    conn.flush()
-        .map_err(|error| format!("X11 flush: {error}"))?;
-    Ok(())
-}
+    if state == MapState::VIEWABLE {
+        // Raise after activating: some WMs activate without restacking.
+        conn.configure_window(
+            window,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        )
+        .map_err(|error| format!("X11 stack: {error}"))?
+        .check()
+        .map_err(|error| format!("X11 stack: {error}"))?;
+        conn.flush()
+            .map_err(|error| format!("X11 flush: {error}"))?;
+        return Ok(());
+    }
 
-fn window_is_hidden(
-    conn: &x11rb::rust_connection::RustConnection,
-    window: Window,
-    state_atom: u32,
-    hidden_atom: u32,
-) -> bool {
-    let Ok(reply) = conn.get_property(false, window, state_atom, AtomEnum::ATOM, 0, 32) else {
-        return false;
-    };
-    let Ok(reply) = reply.reply() else {
-        return false;
-    };
-    let states: Vec<u32> = reply
-        .value32()
-        .map(|values| values.collect())
-        .unwrap_or_default();
-    is_hidden(&states, hidden_atom)
+    // A minimised window is mapped asynchronously by the WM; only report
+    // success once it is actually back on screen. Activate again after it
+    // maps because some WMs drop an activation request that raced the
+    // un-minimise.
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(50));
+        if map_state(&conn, window) == Some(MapState::VIEWABLE) {
+            send_client_message(&conn, root, window, atoms.active, data)?;
+            conn.configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .map_err(|error| format!("X11 stack: {error}"))?
+            .check()
+            .map_err(|error| format!("X11 stack: {error}"))?;
+            conn.flush()
+                .map_err(|error| format!("X11 flush: {error}"))?;
+            return Ok(());
+        }
+    }
+    Err("X11: window did not become viewable".to_string())
 }
 
 fn send_client_message(
@@ -272,18 +436,23 @@ pub fn raise_after_launch(keys: Vec<String>) {
     let _ = std::thread::Builder::new()
         .name("palmpad-app-raise".into())
         .spawn(move || {
+            let mut last_error = None;
             for attempt in 0..30u32 {
                 std::thread::sleep(Duration::from_millis(100));
                 if let Some(window) = find_window(&keys) {
-                    if let Err(error) = raise_window(window) {
-                        tracing::debug!(%error, "cannot raise the launched app window");
+                    match raise_window(window) {
+                        Ok(()) => return,
+                        Err(error) => last_error = Some(error),
                     }
-                    return;
                 }
                 // Give up sooner when the process never created an X11 window
                 // (native Wayland or a launcher that only focuses itself).
                 if attempt == 29 {
-                    tracing::debug!("no X11 window appeared for the launched app");
+                    if let Some(ref error) = last_error {
+                        tracing::debug!(%error, "cannot raise the launched app window");
+                    } else {
+                        tracing::debug!("no X11 window appeared for the launched app");
+                    }
                 }
             }
         });
@@ -339,5 +508,33 @@ mod tests {
         assert_eq!(normalize(" Code.desktop "), "code");
         assert_eq!(normalize("WeChat.EXE"), "wechat");
         assert_eq!(normalize("org.gnome.Nautilus"), "org.gnome.nautilus");
+    }
+
+    #[test]
+    fn skip_taskbar_and_skip_pager_windows_are_auxiliary() {
+        assert!(is_auxiliary_state(&[7, 42], 42, 43));
+        assert!(is_auxiliary_state(&[7, 43], 42, 43));
+        assert!(!is_auxiliary_state(&[7], 42, 43));
+        // Missing atoms never match.
+        assert!(!is_auxiliary_state(&[7], 0, 0));
+        assert!(is_auxiliary_type(&[9, 17], &[17, 18]));
+        assert!(!is_auxiliary_type(&[9], &[17, 18]));
+        assert!(!is_auxiliary_type(&[0], &[0]));
+    }
+
+    #[test]
+    fn helper_windows_are_never_activation_candidates() {
+        // A viewable helper (PalmPad's HUD/tray) must be ignored even though it
+        // matches the app's WM_CLASS.
+        assert_eq!(candidate_for(true, false, true), None);
+        // A hidden/withdrawn window is not a candidate; fall through to the
+        // launcher so single-instance apps can restore their real window.
+        assert_eq!(candidate_for(false, false, false), None);
+        assert_eq!(candidate_for(true, false, false), Some(Candidate::Viewable));
+        assert_eq!(
+            candidate_for(false, true, false),
+            Some(Candidate::Minimized)
+        );
+        assert_eq!(candidate_for(true, true, false), Some(Candidate::Viewable));
     }
 }

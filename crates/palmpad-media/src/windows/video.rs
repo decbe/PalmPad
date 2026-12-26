@@ -34,6 +34,7 @@ pub(crate) struct WindowsVideoBackend {
     bitrate_kbps: Arc<AtomicU32>,
     stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl WindowsVideoBackend {
@@ -64,6 +65,7 @@ impl WindowsVideoBackend {
             bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
             stop: Arc::new(Mutex::new(None)),
             thread: Mutex::new(None),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -131,6 +133,8 @@ impl VideoBackend for WindowsVideoBackend {
         self.frames_tx.send_replace(None);
         self.cursor_supported.store(false, Ordering::Relaxed);
         self.keyframe.store(0, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self.generation.load(Ordering::Acquire);
         let stop = Arc::new(AtomicBool::new(false));
         *self.stop.lock().unwrap() = Some(stop.clone());
         let context = WorkerContext {
@@ -143,6 +147,8 @@ impl VideoBackend for WindowsVideoBackend {
             keyframe: self.keyframe.clone(),
             frame_seq: self.frame_seq.clone(),
             bitrate_kbps: self.bitrate_kbps.clone(),
+            generation,
+            shared_generation: self.generation.clone(),
         };
         match std::thread::Builder::new()
             .name("palmpad-win-video".into())
@@ -187,6 +193,8 @@ struct WorkerContext {
     keyframe: Arc<AtomicU32>,
     frame_seq: Arc<AtomicU64>,
     bitrate_kbps: Arc<AtomicU32>,
+    generation: u64,
+    shared_generation: Arc<AtomicU64>,
 }
 
 enum Encoder {
@@ -506,29 +514,33 @@ fn run_worker(context: WorkerContext) {
             keyframe,
             seq: context.frame_seq.fetch_add(1, Ordering::Relaxed),
         };
-        context.frames_tx.send_replace(Some(Arc::new(frame)));
-        if let Ok(mut status) = context.status.lock() {
-            if status.enabled {
-                status.capturing = true;
-                status.width = *width;
-                status.height = *height;
-                status.fps = context.config.max_fps;
-                status.detail = None;
+        if context.generation == context.shared_generation.load(Ordering::Acquire) {
+            context.frames_tx.send_replace(Some(Arc::new(frame)));
+            if let Ok(mut status) = context.status.lock() {
+                if status.enabled {
+                    status.capturing = true;
+                    status.width = *width;
+                    status.height = *height;
+                    status.fps = context.config.max_fps;
+                    status.detail = None;
+                }
             }
         }
     }
 
-    context.frames_tx.send_replace(None);
-    context.cursor_supported.store(false, Ordering::Relaxed);
-    context.cursor_tx.send_replace(Some(VideoCursor {
-        x: 0.0,
-        y: 0.0,
-        visible: false,
-    }));
-    if let Ok(mut status) = context.status.lock() {
-        status.capturing = false;
-        if status.enabled {
-            status.detail = Some("屏幕采集已停止".to_owned());
+    if context.generation == context.shared_generation.load(Ordering::Acquire) {
+        context.frames_tx.send_replace(None);
+        context.cursor_supported.store(false, Ordering::Relaxed);
+        context.cursor_tx.send_replace(Some(VideoCursor {
+            x: 0.0,
+            y: 0.0,
+            visible: false,
+        }));
+        if let Ok(mut status) = context.status.lock() {
+            status.capturing = false;
+            if status.enabled {
+                status.detail = Some("屏幕采集已停止".to_owned());
+            }
         }
     }
 }

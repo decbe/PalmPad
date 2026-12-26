@@ -67,6 +67,9 @@ pub struct PortalVideoBackend {
     bitrate_kbps: Arc<AtomicU32>,
     stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Bumped on every start/stop so a stale pipeline teardown never clears
+    /// the status, frames or cache of a newer pipeline.
+    generation: Arc<AtomicU64>,
 }
 
 impl PortalVideoBackend {
@@ -106,6 +109,7 @@ impl PortalVideoBackend {
             bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
             stop: Arc::new(Mutex::new(None)),
             task: Mutex::new(None),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -150,31 +154,38 @@ impl VideoBackend for PortalVideoBackend {
             };
         }
         if !enabled {
+            // Graceful teardown: let run_pipeline exit its loop and join the
+            // capture/encoder threads instead of aborting it mid-flight. The
+            // waiter aborts only if the pipeline refuses to finish within 2s.
             if let Some(stop) = self.stop.lock().unwrap().take() {
                 stop.store(true, Ordering::Relaxed);
             }
-            if let Some(task) = self.task.lock().unwrap().take() {
-                task.abort();
+            self.keyframe_wake.notify_waiters();
+            if let Some(mut task) = self.task.lock().unwrap().take() {
+                self.runtime.spawn(async move {
+                    if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                        .await
+                        .is_err()
+                    {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                });
             }
-            self.frames_tx.send_replace(None);
-            self.cursor_supported.store(false, Ordering::Relaxed);
-            *self.cached_raw.lock().unwrap() = None;
-            self.cursor_tx.send_replace(Some(VideoCursor {
-                x: 0.0,
-                y: 0.0,
-                visible: false,
-            }));
             return;
         }
 
         self.frames_tx.send_replace(None);
         self.cursor_supported.store(false, Ordering::Relaxed);
         *self.cached_raw.lock().unwrap() = None;
+        self.keyframe_wake.notify_waiters();
         // A clean restart: no stale stop flag, encoder state or keyframe
         // request may survive into the new pipeline.
         self.keyframe.store(0, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let stop = Arc::new(AtomicBool::new(false));
         *self.stop.lock().unwrap() = Some(stop.clone());
+        let generation = self.generation.load(Ordering::Acquire);
         let context = PipelineContext {
             config: self.config,
             restore_token_path: self.restore_path.clone(),
@@ -188,6 +199,8 @@ impl VideoBackend for PortalVideoBackend {
             cached_raw: self.cached_raw.clone(),
             keyframe_wake: self.keyframe_wake.clone(),
             bitrate_kbps: self.bitrate_kbps.clone(),
+            generation,
+            shared_generation: self.generation.clone(),
         };
         let restore_token = self.restore_token();
         let handle = self
@@ -244,6 +257,14 @@ struct PipelineContext {
     cached_raw: Arc<Mutex<Option<Arc<RawFrame>>>>,
     keyframe_wake: Arc<tokio::sync::Notify>,
     bitrate_kbps: Arc<AtomicU32>,
+    generation: u64,
+    shared_generation: Arc<AtomicU64>,
+}
+
+impl PipelineContext {
+    fn is_current(&self) -> bool {
+        self.generation == self.shared_generation.load(Ordering::Acquire)
+    }
 }
 
 struct PortalCapture {
@@ -264,7 +285,12 @@ async fn open_portal(restore_token: Option<&str>) -> Result<PortalCapture, Strin
         .create_session()
         .await
         .map_err(|error| format!("portal CreateSession failed: {error}"))?;
-    let persist = PersistMode::Application;
+    // Persistent mode: the system picker (GNOME 48+) then offers the
+    // "记住此选择" option and stores the chosen monitor in the portal's
+    // permission store, so the restore token survives app/portal restarts.
+    // Transient `Application` mode only lives in the portal's memory and
+    // forgets a multi-monitor selection on every restart.
+    let persist = PersistMode::ExplicitlyRevoked;
     // Cursor metadata lets the phone follow the PC pointer. Older portals
     // (for example wlroots without metadata support) keep the embedded cursor
     // and simply do not advertise the pointer-following mode.
@@ -332,12 +358,14 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
         Ok(capture) => capture,
         Err(error) => {
             tracing::warn!(%error, "screen capture portal failed");
-            if let Ok(mut status) = context.status.lock() {
-                status.enabled = false;
-                status.capturing = false;
-                status.detail = Some(error);
+            if context.is_current() {
+                if let Ok(mut status) = context.status.lock() {
+                    status.enabled = false;
+                    status.capturing = false;
+                    status.detail = Some(error);
+                }
+                context.frames_tx.send_replace(None);
             }
-            context.frames_tx.send_replace(None);
             return;
         }
     };
@@ -371,10 +399,12 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
             context.config.max_width,
             context.config.max_height,
         );
-        if let Ok(mut status) = context.status.lock() {
-            status.width = fit.0;
-            status.height = fit.1;
-            status.detail = None;
+        if context.is_current() {
+            if let Ok(mut status) = context.status.lock() {
+                status.width = fit.0;
+                status.height = fit.1;
+                status.detail = None;
+            }
         }
     }
 
@@ -410,6 +440,8 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
     let cached_capture = context.cached_raw.clone();
     let capture_cursor_tx = context.cursor_tx.clone();
     let capture_raw_tx = raw_tx.clone();
+    let capture_generation = context.generation;
+    let capture_shared_generation = context.shared_generation.clone();
     let capture_thread = std::thread::Builder::new()
         .name("palmpad-screen".into())
         .spawn(move || {
@@ -425,6 +457,8 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
                 cached_capture,
                 capture_cursor_tx,
                 error_capture_inner,
+                capture_generation,
+                capture_shared_generation,
             ) {
                 tracing::warn!(%error, "PipeWire screen capture failed");
                 if let Ok(mut slot) = error_capture.lock() {
@@ -466,6 +500,8 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
     let error_encoder_inner = error_encoder.clone();
     let cached_encoder = context.cached_raw.clone();
     let frame_seq = context.frame_seq.clone();
+    let encoder_generation = context.generation;
+    let encoder_shared_generation = context.shared_generation.clone();
     let encoder_thread = std::thread::Builder::new()
         .name("palmpad-h264".into())
         .spawn(move || {
@@ -480,6 +516,8 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
                 bitrate,
                 status_encoder,
                 error_encoder_inner,
+                encoder_generation,
+                encoder_shared_generation,
             ) {
                 tracing::warn!(%error, "H.264 encoder failed");
                 if let Ok(mut slot) = error_encoder.lock() {
@@ -555,6 +593,11 @@ async fn run_pipeline(context: PipelineContext, restore_token: Option<String>) {
     })
     .await;
     drop((_proxy, _session));
+    if !context.is_current() {
+        // A newer pipeline already owns the shared status/frames/cache; only
+        // clean up our own threads and exit.
+        return;
+    }
     context.frames_tx.send_replace(None);
     *context.cached_raw.lock().unwrap() = None;
     context.cursor_supported.store(false, Ordering::Relaxed);
@@ -835,6 +878,14 @@ struct CaptureData {
     cursor_cache: CursorCache,
     last_cursor: Option<VideoCursor>,
     cursor_meta_requested: bool,
+    generation: u64,
+    shared_generation: Arc<AtomicU64>,
+}
+
+impl CaptureData {
+    fn is_current(&self) -> bool {
+        self.generation == self.shared_generation.load(Ordering::Acquire)
+    }
 }
 
 fn cursor_meta_size(width: i32, height: i32) -> i32 {
@@ -945,6 +996,8 @@ fn run_pipewire_capture(
     cached_frame: Arc<Mutex<Option<Arc<RawFrame>>>>,
     cursor_tx: watch::Sender<Option<VideoCursor>>,
     error_slot: Arc<Mutex<Option<String>>>,
+    generation: u64,
+    shared_generation: Arc<AtomicU64>,
 ) -> Result<(), String> {
     init_pipewire();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
@@ -980,6 +1033,8 @@ fn run_pipewire_capture(
         cursor_cache: CursorCache::default(),
         last_cursor: None,
         cursor_meta_requested: false,
+        generation,
+        shared_generation,
     };
 
     let stream = pw::stream::StreamRc::new(
@@ -1006,10 +1061,12 @@ fn run_pipewire_capture(
                         state.streaming_since.get_or_insert_with(Instant::now);
                         state.paused_since = None;
                     }
-                    if let Ok(mut status) = user_data.status.lock() {
-                        if status.enabled {
-                            status.capturing = true;
-                            status.detail = None;
+                    if user_data.is_current() {
+                        if let Ok(mut status) = user_data.status.lock() {
+                            if status.enabled {
+                                status.capturing = true;
+                                status.detail = None;
+                            }
                         }
                     }
                 }
@@ -1027,8 +1084,10 @@ fn run_pipewire_capture(
                             state.paused_since.get_or_insert_with(Instant::now);
                         }
                     }
-                    if let Ok(mut status) = user_data.status.lock() {
-                        status.capturing = false;
+                    if user_data.is_current() {
+                        if let Ok(mut status) = user_data.status.lock() {
+                            status.capturing = false;
+                        }
                     }
                 }
                 StreamState::Error(message) => {
@@ -1079,9 +1138,11 @@ fn run_pipewire_capture(
                 config.max_width,
                 config.max_height,
             );
-            if let Ok(mut status) = user_data.status.lock() {
-                status.width = fit.0;
-                status.height = fit.1;
+            if user_data.is_current() {
+                if let Ok(mut status) = user_data.status.lock() {
+                    status.width = fit.0;
+                    status.height = fit.1;
+                }
             }
         })
         .process(|stream, user_data| {
@@ -1187,8 +1248,10 @@ fn run_pipewire_capture(
             }
             // The cached frame lets us answer keyframe requests even when
             // Mutter produces no new damage (screen fully static).
-            if let Ok(mut cached) = user_data.cached_frame.lock() {
-                *cached = Some(frame.clone());
+            if user_data.is_current() {
+                if let Ok(mut cached) = user_data.cached_frame.lock() {
+                    *cached = Some(frame.clone());
+                }
             }
             let _ = user_data.raw_tx.try_send((*frame).clone());
         })
@@ -1293,6 +1356,8 @@ fn run_encoder(
     bitrate_kbps: Arc<AtomicU32>,
     status: Arc<Mutex<StatusState>>,
     error_slot: Arc<Mutex<Option<String>>>,
+    generation: u64,
+    shared_generation: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let mut state: Option<EncoderState> = None;
     let mut started = Instant::now();
@@ -1369,6 +1434,9 @@ fn run_encoder(
             // and is left pending for the next frame.
             acknowledge_keyframe_requests(&keyframe, keyframe_seq);
         }
+        if generation != shared_generation.load(Ordering::Acquire) {
+            continue;
+        }
         last_encoded = Some(Instant::now());
         let frame = EncodedVideoFrame {
             data,
@@ -1379,14 +1447,16 @@ fn run_encoder(
             seq: frame_seq.fetch_add(1, Ordering::Relaxed),
         };
         frames_tx.send_replace(Some(Arc::new(frame)));
-        if let Ok(mut status) = status.lock() {
-            if status.enabled {
-                status.capturing = true;
-                status.width = width;
-                status.height = height;
-                status.fps = config.max_fps;
-                status.bitrate_kbps = requested_bitrate;
-                status.detail = None;
+        if generation == shared_generation.load(Ordering::Acquire) {
+            if let Ok(mut status) = status.lock() {
+                if status.enabled {
+                    status.capturing = true;
+                    status.width = width;
+                    status.height = height;
+                    status.fps = config.max_fps;
+                    status.bitrate_kbps = requested_bitrate;
+                    status.detail = None;
+                }
             }
         }
         let _ = &error_slot;

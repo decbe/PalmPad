@@ -15,7 +15,7 @@ import {
   mediaUrl as defaultMediaUrl,
 } from "./media";
 import { Pcm16Resampler } from "./asr";
-import { describeRtcMicError } from "./micSession";
+import { describeRtcMicError, rememberMicPermission, type MicPermission } from "./micSession";
 
 export const WS_MIC_SAMPLE_RATE = 48_000;
 
@@ -23,6 +23,8 @@ export const WS_MIC_SAMPLE_RATE = 48_000;
 export interface WsMicClientLike {
   requestWsMic(): Promise<{ ticket: string; sampleRate: number; channels: number; frameMs: number }>;
   stopWsMic(): void;
+  reportMicPermission?(state: MicPermission): void;
+  releaseMic?(): void;
 }
 
 export interface MicStreamLike {
@@ -178,12 +180,19 @@ export class WsMicController {
           },
         });
       } catch (cause) {
-        throw mapMicError(cause, secure);
+        const mapped = mapMicError(cause, secure);
+        if (mapped.code === "permission") {
+          rememberMicPermission("denied");
+          this.options.client.reportMicPermission?.("denied");
+        }
+        throw mapped;
       }
       if (epoch !== this.epoch || this.stopped) {
         for (const track of stream.getTracks()) track.stop();
         return;
       }
+      rememberMicPermission("granted");
+      this.options.client.reportMicPermission?.("granted");
       this.stream = stream;
 
       let ticket;
@@ -343,6 +352,7 @@ export class WsMicController {
     const ws = this.ws;
     this.release();
     this.setState("closed");
+    this.options.client.releaseMic?.();
     this.options.client.stopWsMic();
     if (ws) {
       try {

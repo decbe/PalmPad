@@ -31,6 +31,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 x509-parser = { version = "0.16", features = ["verify"] }
 time = { version = "0.3", features = ["std"] }
+# OpenAI-compatible speech-to-text client (blocking, called on spawn_blocking).
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

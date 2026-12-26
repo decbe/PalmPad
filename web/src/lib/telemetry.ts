@@ -50,7 +50,6 @@ export interface TelemetrySnapshot {
   audioUnderruns: number;
   /** Received / expected frames while playing; null before audio starts. */
   audioCoverage: number | null;
-  autoSend: boolean;
   inputBackend: string;
   inputDetail: string | null;
   audioBackend: string;
@@ -82,7 +81,6 @@ export function formatMain(s: TelemetrySnapshot): string {
     if (s.audioUnderruns > 0) audio += ` 欠载${s.audioUnderruns}`;
     parts.push(audio);
   }
-  parts.push(`上屏 ${s.autoSend ? "自动" : "手动"}`);
   if (s.inputBackend) parts.push(`输入 ${s.inputBackend}`);
   if (s.video) {
     parts.push(
@@ -101,7 +99,6 @@ export function formatVars(s: TelemetrySnapshot): string {
     return `连接方式 ${s.paired ? "已配对身份" : "扫码 / 令牌"} · ${host}`;
   }
   const vars = [
-    `PALMPAD_TEXT_MODE=${s.autoSend ? "auto" : "manual"}`,
     `PALMPAD_INPUT=${s.inputBackend || "unknown"}`,
     `PALMPAD_AUDIO=${s.audioBackend || "unknown"}`,
     `PALMPAD_AUDIO_FRAMES=${s.audioFrames}`,
@@ -173,7 +170,6 @@ export function formatFields(s: TelemetrySnapshot): HudField[] {
       fields.push({ label: "欠载", value: String(s.audioUnderruns) });
     }
   }
-  fields.push({ label: "发送", value: s.autoSend ? "自动" : "手动" });
   fields.push({ label: "指针", value: String(s.pointerEvents) });
   fields.push({
     label: "速度",

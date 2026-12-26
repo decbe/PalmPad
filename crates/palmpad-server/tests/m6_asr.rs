@@ -2,8 +2,7 @@
 //! `asr_stop` / `asr_cancel` → `asr_result` / `asr_error`.
 //!
 //! Most tests use a stub [`AsrEngine`] so the protocol, scope check, length
-//! cap, cancellation and audit trail are deterministic. One `#[ignore]`d test
-//! runs the real local Node helper against the sample WAV on this PC.
+//! cap, cancellation and audit trail are deterministic.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -570,105 +569,4 @@ async fn removing_the_scope_cancels_the_job() {
     {
         panic!("removed scope must not deliver a result: {message:?}");
     }
-}
-
-/// Full path through the real Node helper + transcribe-cpp + SenseVoice model
-/// using the sample WAV on this PC. Run with:
-/// `cargo test -p palmpad-server --test m6_asr -- --ignored real_speech`.
-#[tokio::test]
-#[ignore = "needs Orca's transcribe-cpp engine, SenseVoice model and the sample WAV"]
-async fn real_speech_round_trip_over_control_lane() {
-    let wav_path = std::env::var("PALMPAD_ASR_TEST_WAV")
-        .unwrap_or_else(|_| "/home/bbc/.omnivoice/outputs/2e42f81a.wav".into());
-    let wav = std::fs::read(&wav_path).expect("sample wav");
-    let pcm = wav_to_16k_s16le(&wav).expect("24k/24-bit mono wav");
-    let engine = palmpad_server::LocalAsr::from_env();
-    let status = engine.status();
-    assert!(
-        status.available,
-        "local ASR unavailable: {:?}",
-        status.detail
-    );
-    let server = start_with(Some(Arc::new(engine))).await;
-    let keys = StaticKeypair::generate().unwrap();
-    let (mut ws, mut tx, mut rx, _) = pair(&server, &keys).await;
-
-    send_start(&mut ws, &mut tx, "real-1").await;
-    send_pcm(&mut ws, &mut tx, "real-1", &pcm).await;
-    send_stop(&mut ws, &mut tx, "real-1").await;
-    let message = tokio::time::timeout(Duration::from_secs(30), recv_lane(&mut ws, &mut rx))
-        .await
-        .expect("real transcription timed out");
-    match message {
-        ControlMessage::AsrResult(result) => {
-            assert_eq!(result.id, "real-1");
-            eprintln!("recognized: {}", result.text);
-            assert!(
-                result.text.contains("欢迎使用"),
-                "unexpected transcript: {}",
-                result.text
-            );
-            assert!(
-                result.text.contains("声音"),
-                "unexpected transcript: {}",
-                result.text
-            );
-            assert_eq!(result.language.as_deref(), Some("zh"));
-        }
-        other => panic!("expected asr_result, got {other:?}"),
-    }
-}
-
-fn wav_to_16k_s16le(wav: &[u8]) -> Option<Vec<u8>> {
-    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut offset = 12;
-    let mut channels = 0u16;
-    let mut sample_rate = 0u32;
-    let mut bits = 0u16;
-    let mut data: Option<&[u8]> = None;
-    while offset + 8 <= wav.len() {
-        let id = &wav[offset..offset + 4];
-        let size = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().ok()?) as usize;
-        let body_start = offset + 8;
-        let body_end = (body_start + size).min(wav.len());
-        let body = &wav[body_start..body_end];
-        match id {
-            b"fmt " if body.len() >= 16 => {
-                channels = u16::from_le_bytes(body[2..4].try_into().ok()?);
-                sample_rate = u32::from_le_bytes(body[4..8].try_into().ok()?);
-                bits = u16::from_le_bytes(body[14..16].try_into().ok()?);
-            }
-            b"data" => data = Some(body),
-            _ => {}
-        }
-        offset = body_start + size + (size & 1);
-    }
-    let data = data?;
-    if channels != 1 || bits != 24 || sample_rate == 0 {
-        return None;
-    }
-    let frames = data.len() / 3;
-    let mut mono = Vec::with_capacity(frames);
-    for index in 0..frames {
-        let bytes = &data[index * 3..index * 3 + 3];
-        let value = ((bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i8 as i32) << 16))
-            as f32
-            / 8_388_608.0;
-        mono.push(value);
-    }
-    let target = (frames as u64 * 16_000 / sample_rate as u64) as usize;
-    let mut pcm = Vec::with_capacity(target * 2);
-    for out_index in 0..target {
-        let position = out_index as f64 * sample_rate as f64 / 16_000.0;
-        let left = position.floor() as usize;
-        let frac = position - left as f64;
-        let a = mono.get(left).copied().unwrap_or(0.0);
-        let b = mono.get(left + 1).copied().unwrap_or(a);
-        let sample = a + (b - a) * frac as f32;
-        let quantized = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        pcm.extend_from_slice(&quantized.to_le_bytes());
-    }
-    Some(pcm)
 }

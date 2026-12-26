@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
     decode_control, encode_control, Auth, AuthChallenge, ClientRole, ControlMessage, Hello,
-    RtcOffer, RtcStop, PROTOCOL_VERSION,
+    MicStart, RtcOffer, RtcStop, PROTOCOL_VERSION,
 };
 use palmpad_crypto::{Direction, Handshake, LaneCipher, StaticKeypair};
 use palmpad_input::UnsupportedBackend;
@@ -36,14 +36,16 @@ struct FakeSinkState {
 #[derive(Clone, Default)]
 struct FakeVirtualMic {
     sinks: Arc<Mutex<Vec<Arc<Mutex<FakeSinkState>>>>>,
-    available: Arc<AtomicBool>,
+    supported: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    active_epoch: Arc<Mutex<Option<u64>>>,
     fail_writes: Arc<AtomicBool>,
 }
 
 impl FakeVirtualMic {
     fn ready() -> Self {
         let mic = Self::default();
-        mic.available.store(true, Ordering::Relaxed);
+        mic.supported.store(true, Ordering::Relaxed);
         mic
     }
 
@@ -58,6 +60,8 @@ impl FakeVirtualMic {
 
 struct FakeSink {
     format: AudioFormat,
+    epoch: u64,
+    active_epoch: Arc<Mutex<Option<u64>>>,
     state: Arc<Mutex<FakeSinkState>>,
     fail_writes: Arc<AtomicBool>,
 }
@@ -70,6 +74,10 @@ impl AudioSink for FakeSink {
     fn write(&mut self, samples: &[i16]) -> Result<(), MediaError> {
         if self.fail_writes.load(Ordering::Relaxed) {
             return Err(MediaError::Device("fake sink write failed".into()));
+        }
+        let active = *self.active_epoch.lock().unwrap();
+        if active != Some(self.epoch) {
+            return Ok(());
         }
         let mut state = self.state.lock().unwrap();
         if state.stopped {
@@ -90,18 +98,60 @@ impl VirtualMic for FakeVirtualMic {
         "fake virtual mic"
     }
 
+    fn supported(&self) -> bool {
+        self.supported.load(Ordering::Relaxed)
+    }
+
     fn available(&self) -> bool {
-        self.available.load(Ordering::Relaxed)
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn node_state(&self) -> palmpad_media::VirtualMicNodeState {
+        use palmpad_media::VirtualMicNodeState as State;
+        if !self.supported() {
+            State::Unsupported
+        } else if self.running.load(Ordering::Relaxed) {
+            State::Running
+        } else {
+            State::Stopped
+        }
+    }
+
+    fn ensure_started(&self) -> Result<(), MediaError> {
+        if !self.supported() {
+            return Err(MediaError::Unsupported);
+        }
+        self.running.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+
+    fn set_active_epoch(&self, epoch: Option<u64>) {
+        *self.active_epoch.lock().unwrap() = epoch;
     }
 
     fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSink>, MediaError> {
-        if !self.available() {
+        let epoch = self.active_epoch.lock().unwrap().unwrap_or(0);
+        self.open_writer(format, epoch)
+    }
+
+    fn open_writer(
+        &self,
+        format: AudioFormat,
+        epoch: u64,
+    ) -> Result<Box<dyn AudioSink>, MediaError> {
+        if !self.running.load(Ordering::Relaxed) {
             return Err(MediaError::Device("fake virtual mic stopped".into()));
         }
         let state = Arc::new(Mutex::new(FakeSinkState::default()));
         self.sinks.lock().unwrap().push(state.clone());
         Ok(Box::new(FakeSink {
             format,
+            epoch,
+            active_epoch: self.active_epoch.clone(),
             state,
             fail_writes: self.fail_writes.clone(),
         }))
@@ -212,6 +262,7 @@ struct Paired {
     tx: LaneCipher,
     rx: LaneCipher,
     device_id: String,
+    hash: Vec<u8>,
 }
 
 async fn pair(server: &TestServer, keys: &StaticKeypair) -> Paired {
@@ -276,6 +327,7 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> Paired {
         tx,
         rx,
         device_id,
+        hash: hash.to_vec(),
     }
 }
 
@@ -510,7 +562,9 @@ async fn mic_offer_requires_scope_and_available_virtual_mic() {
     let mut phone = pair(&server, &keys).await;
     let (_browser, offer_sdp) = BrowserOffer::new_mic().await;
 
-    // Default scopes exclude `mic`.
+    // New devices start with every scope; narrow it so this test still
+    // exercises the permission gate for `mic`.
+    server.state.set_scopes(&phone.device_id, &["text".into()]);
     match offer_mic(&mut phone, &offer_sdp, "mic-denied").await {
         ControlMessage::RtcError(error) => {
             assert_eq!(error.code, "permission");
@@ -549,6 +603,10 @@ async fn mic_offer_requires_scope_and_available_virtual_mic() {
 #[tokio::test]
 async fn mic_only_session_does_not_need_audio_or_video_backends() {
     let fake = FakeVirtualMic::ready();
+    assert!(
+        !fake.is_running(),
+        "capability probe must not spawn the lazy virtual mic node"
+    );
     let server = start(Some(Arc::new(fake.clone()))).await;
     let keys = StaticKeypair::generate().unwrap();
     let mut phone = pair(&server, &keys).await;
@@ -573,10 +631,14 @@ async fn mic_only_session_does_not_need_audio_or_video_backends() {
     assert_eq!(config["mic_active"], true);
     assert_eq!(config["video_active"], false);
     assert_eq!(config["active"], true);
+    assert!(
+        fake.is_running(),
+        "a qualified mic offer starts the lazy node"
+    );
     assert_eq!(
         fake.sinks().len(),
         1,
-        "opening a mic session opens one feed"
+        "opening a mic session opens one logical writer"
     );
 
     let audit = std::fs::read_to_string(server.audit_dir.join("audit.jsonl")).unwrap();
@@ -788,9 +850,27 @@ async fn unrelated_scope_change_keeps_a_mic_only_session_alive() {
         .unwrap();
     assert_eq!(server.state.rtc_config_json()["active"], true);
     assert_eq!(server.state.rtc_config_json()["mic_active"], true);
+    assert!(
+        fake.is_running(),
+        "unrelated scope edit must not stop the lazy node"
+    );
+    assert!(server
+        .state
+        .mic_owner()
+        .device_id()
+        .is_some_and(|id| id == phone.device_id));
     tokio::time::sleep(Duration::from_millis(650)).await;
     assert_eq!(server.state.rtc_config_json()["active"], true);
     assert_eq!(server.state.rtc_config_json()["mic_active"], true);
+    assert!(
+        fake.is_running(),
+        "unrelated scope edit must keep the lazy node running"
+    );
+    assert!(server
+        .state
+        .mic_owner()
+        .device_id()
+        .is_some_and(|id| id == phone.device_id));
     assert!(!sinks[0].lock().unwrap().stopped);
 
     send_lane(
@@ -998,6 +1078,14 @@ async fn mic_feed_is_cleaned_up_on_revoke_control_close_and_miceless_offer() {
     assert_eq!(config["active"], true);
     assert_eq!(config["mic_active"], false);
     assert_eq!(
+        server.state.mic_owner(),
+        palmpad_server::state::MicOwner::Free
+    );
+    assert!(
+        fake.is_running(),
+        "mic-less offer releases MicOwner but keeps the authorized client's node"
+    );
+    assert_eq!(
         fake.sinks().len(),
         3,
         "mic-less offer must not open a mic feed"
@@ -1012,4 +1100,124 @@ async fn mic_feed_is_cleaned_up_on_revoke_control_close_and_miceless_offer() {
     )
     .await;
     assert!(wait_session_inactive(&server, Duration::from_secs(3)).await);
+}
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn two_clients_rtc_plus_ws_never_mix_audio() {
+    let fake = FakeVirtualMic::ready();
+    let server = start(Some(Arc::new(fake.clone()))).await;
+
+    // Phone A sends the microphone over WebRTC.
+    let keys_a = StaticKeypair::generate().unwrap();
+    let mut phone_a = pair(&server, &keys_a).await;
+    server
+        .state
+        .set_scopes(&phone_a.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+    let (mut browser, offer_sdp) = BrowserOffer::new_mic().await;
+    let answer = match offer_mic(&mut phone_a, &offer_sdp, "a-rtc").await {
+        ControlMessage::RtcAnswer(answer) => answer,
+        other => panic!("expected rtc_answer, got {other:?}"),
+    };
+    browser.accept_answer(&answer.sdp);
+    assert!(
+        browser.send_mic_packets(&server, 10).await,
+        "phone A should connect and send Opus packets"
+    );
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && sinks[0].lock().unwrap().samples.len() < 960 * 3 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sinks[0].lock().unwrap().samples.len() >= 960 * 3);
+
+    // Phone B explicitly starts the WS fallback mic and takes over.
+    let keys_b = StaticKeypair::generate().unwrap();
+    let mut phone_b = pair(&server, &keys_b).await;
+    server
+        .state
+        .set_scopes(&phone_b.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+    send_lane(
+        &mut phone_b.ws,
+        &mut phone_b.tx,
+        &ControlMessage::MicStart(MicStart {
+            request_id: Some("b-ws".into()),
+        }),
+    )
+    .await;
+    let ticket = loop {
+        if let Some(message) =
+            recv_lane_timeout(&mut phone_b.ws, &mut phone_b.rx, Duration::from_secs(2)).await
+        {
+            match message {
+                ControlMessage::Config(_) | ControlMessage::Ping(_) => continue,
+                ControlMessage::MicTicket(ticket) => break ticket,
+                other => panic!("expected mic_ticket, got {other:?}"),
+            }
+        }
+        panic!("timed out waiting for mic ticket");
+    };
+    let media_ws = server.control_url.replace("/ws/control", "/ws/media");
+    let url = format!("{media_ws}?ticket={}", ticket.ticket);
+    let (mut media, _) = connect_async(url).await.unwrap();
+    let (mut media_tx, _) =
+        LaneCipher::for_peer(&phone_b.hash, b"media", Direction::InitiatorToResponder).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && fake.sinks().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sinks = fake.sinks();
+    assert_eq!(sinks.len(), 2, "B should open its own logical writer");
+    assert!(server
+        .state
+        .mic_owner()
+        .device_id()
+        .is_some_and(|id| id == phone_b.device_id));
+
+    // B sends a constant PCM frame; only the new owner epoch may write.
+    let pcm: Vec<u8> = (0..960).flat_map(|_| 2222i16.to_le_bytes()).collect();
+    let frame = palmpad_protocol::MediaFrame::mic(1, 1, 0, pcm).encode();
+    media
+        .send(Message::Binary(media_tx.seal(&frame).unwrap().into()))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && sinks[1].lock().unwrap().samples.len() < 960 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let samples = sinks[1].lock().unwrap().samples.clone();
+        assert_eq!(samples.len(), 960);
+        assert!(
+            samples.iter().all(|&sample| sample == 2222),
+            "new owner's PCM must reach the sink untouched"
+        );
+    }
+
+    // A gets mic_preempted and its old epoch writes are silently discarded.
+    let mut preempted = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && preempted.is_none() {
+        if let Some(ControlMessage::MicPreempted(event)) =
+            recv_lane_timeout(&mut phone_a.ws, &mut phone_a.rx, Duration::from_millis(300)).await
+        {
+            preempted = Some(event);
+        }
+    }
+    let preempted = preempted.expect("A must receive mic_preempted");
+    assert_eq!(preempted.by_device_id, phone_b.device_id);
+    assert!(!preempted.by_device_name.is_empty());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let frozen_before = sinks[0].lock().unwrap().samples.len();
+    assert!(browser.send_mic_packets(&server, 10).await);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        sinks[0].lock().unwrap().samples.len(),
+        frozen_before,
+        "preempted RTC writer must not add samples mixed with the new owner"
+    );
 }

@@ -15,7 +15,6 @@ const base: TelemetrySnapshot = {
   audioBytes: 900 * 1024,
   audioUnderruns: 2,
   audioCoverage: 0.987,
-  autoSend: true,
   inputBackend: "linux-uinput",
   inputDetail: null,
   audioBackend: "pipewire",
@@ -53,7 +52,6 @@ describe("hud lines", () => {
     expect(line).toContain("音频 1200帧/900 KB");
     expect(line).toContain("覆盖99%");
     expect(line).toContain("欠载2");
-    expect(line).toContain("上屏 自动");
     expect(line).toContain("输入 linux-uinput");
     expect(line).toContain("指针 320");
     expect(line).toContain("上屏 5");
@@ -61,7 +59,6 @@ describe("hud lines", () => {
 
   it("keeps the PALMPAD variable names on the second line", () => {
     const line = formatVars(base);
-    expect(line).toContain("PALMPAD_TEXT_MODE=auto");
     expect(line).toContain("PALMPAD_AUDIO_FRAMES=1200");
     expect(line).toContain("PALMPAD_AUDIO_COVERAGE=0.987");
     expect(line).toContain("PALMPAD_INPUT=linux-uinput");
@@ -120,7 +117,6 @@ describe("hud field panel", () => {
     expect(fields).toContainEqual({ label: "音频", value: "1200 帧 · 900 KB" });
     expect(fields).toContainEqual({ label: "覆盖", value: "99%" });
     expect(fields).toContainEqual({ label: "欠载", value: "2" });
-    expect(fields).toContainEqual({ label: "发送", value: "自动" });
     expect(fields).toContainEqual({ label: "指针", value: "320" });
     expect(fields[fields.length - 1]).toEqual({
       label: "速度",

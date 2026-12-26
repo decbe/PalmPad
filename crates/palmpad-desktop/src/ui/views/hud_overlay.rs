@@ -77,6 +77,8 @@ pub struct HudOverlayView {
     layout_generation: u64,
     /// Ignore transient "pointer left" reports while a resize/move lands.
     hover_settle_until: Option<Instant>,
+    /// Brief green "已发送" acknowledgement after a preview clears.
+    sent_until: Option<Instant>,
 }
 
 impl HudOverlayView {
@@ -92,6 +94,7 @@ impl HudOverlayView {
             collapse_generation: 0,
             layout_generation: 0,
             hover_settle_until: None,
+            sent_until: None,
         }
     }
 
@@ -196,8 +199,12 @@ impl HudOverlayView {
         if self.text == text {
             return;
         }
+        let was_empty = self.text.trim().is_empty();
         self.text = text;
         let empty = self.text.trim().is_empty();
+        if !was_empty && empty {
+            self.sent_until = Some(Instant::now() + Duration::from_millis(600));
+        }
         if !empty {
             self.collapse_generation += 1;
             if self.collapsed {
@@ -496,12 +503,14 @@ impl Render for HudOverlayView {
         let empty = self.text.trim().is_empty();
         let opacity = card_opacity(empty, self.hovered, self.dragging, self.collapsed);
         let locked = self.locked;
+        let p = crate::ui::theme::Palette::current(cx);
         let hover_bg = Hsla {
             h: 0.615,
             s: 0.045,
             l: 0.082,
             a: 0.85,
         };
+        let just_sent = self.sent_until.is_some_and(|until| Instant::now() < until);
 
         if self.collapsed {
             // Compact 180×52 pill filling its small window; stays faint and
@@ -518,16 +527,16 @@ impl Render for HudOverlayView {
                 .rounded(px(16.))
                 .bg(hover_bg)
                 .border_1()
-                .border_color(rgb(0xffffff).opacity(0.12))
+                .border_color(gpui::Hsla::from(rgb(0xffffff)).opacity(0.12))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|view, _, window, cx| view.begin_drag(window, cx)),
                 )
-                .child(div().size(px(6.)).rounded_full().bg(rgb(0xff9f0a)))
+                .child(div().size(px(6.)).rounded_full().bg(p.ok))
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(0x9a9aa0))
+                        .text_color(gpui::Hsla::from(rgb(0x9a9aa0)))
                         .child("PalmPad"),
                 );
             // On X11 the pointer poll is authoritative (GPUI hover events
@@ -553,19 +562,23 @@ impl Render for HudOverlayView {
 
         let show_controls = self.hovered || self.dragging;
         let border = if self.dragging {
-            rgb(0xff9f0a).opacity(0.65)
+            p.accent.opacity(0.65)
         } else if self.hovered {
-            rgb(0xffffff).opacity(0.24)
+            gpui::Hsla::from(rgb(0xffffff)).opacity(0.24)
         } else {
-            rgb(0xffffff).opacity(0.12)
+            gpui::Hsla::from(rgb(0xffffff)).opacity(0.12)
         };
 
-        let label = if self.dragging {
+        let label = if just_sent {
+            "已发送 ✓"
+        } else if self.dragging {
             "拖动中 · 松开保存位置"
         } else if locked && self.hovered {
             "位置已锁定 · 点击解锁"
         } else if self.hovered {
             "按住卡片拖动调整位置"
+        } else if !empty {
+            "手机输入中…"
         } else {
             "实时输入预览"
         };
@@ -601,11 +614,19 @@ impl Render for HudOverlayView {
                         MouseButton::Left,
                         cx.listener(|view, _, window, cx| view.begin_drag(window, cx)),
                     )
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(0xff9f0a)))
+                    .child(div().size(px(6.)).rounded_full().bg(if just_sent {
+                        p.ok
+                    } else {
+                        p.accent
+                    }))
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(0x9a9aa0))
+                            .text_color(if just_sent {
+                                p.ok
+                            } else {
+                                gpui::Hsla::from(rgb(0x9a9aa0))
+                            })
                             .child(label),
                     ),
             );
@@ -619,11 +640,15 @@ impl Render for HudOverlayView {
                     .py(px(3.))
                     .rounded(px(7.))
                     .bg(if locked {
-                        rgb(0xff9f0a).opacity(0.22)
+                        p.accent.opacity(0.22)
                     } else {
-                        rgb(0xffffff).opacity(0.12)
+                        gpui::Hsla::from(rgb(0xffffff)).opacity(0.12)
                     })
-                    .text_color(if locked { rgb(0xffb340) } else { rgb(0xe5e5ea) })
+                    .text_color(if locked {
+                        p.accent
+                    } else {
+                        gpui::Hsla::from(rgb(0xe5e5ea))
+                    })
                     .text_size(px(10.))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -639,8 +664,8 @@ impl Render for HudOverlayView {
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(7.))
-                    .bg(rgb(0xffffff).opacity(0.12))
-                    .text_color(rgb(0xe5e5ea))
+                    .bg(gpui::Hsla::from(rgb(0xffffff)).opacity(0.12))
+                    .text_color(gpui::Hsla::from(rgb(0xe5e5ea)))
                     .text_size(px(10.))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -677,7 +702,11 @@ impl Render for HudOverlayView {
                 .flex_1()
                 .w_full()
                 .min_w_0()
+                .min_h_0()
                 .overflow_hidden()
+                .flex()
+                .flex_col()
+                .justify_end()
                 .when(!locked, |drag| drag.cursor_pointer())
                 .on_mouse_down(
                     MouseButton::Left,

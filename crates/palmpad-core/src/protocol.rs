@@ -594,6 +594,29 @@ pub struct MicStop {
     pub request_id: Option<String>,
 }
 
+/// Phone → PC: report whether the browser has microphone permission.
+/// Values: `granted`, `prompt`, `denied`, `unknown` (unsupported browsers).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicPermission {
+    pub state: String,
+}
+
+/// Phone → PC: the phone is done with the microphone and releases its lease.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicRelease {
+    #[serde(default)]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+/// PC → phone: another device took over the virtual microphone. The phone must
+/// stop its `getUserMedia` tracks immediately and show a standby hint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MicPreempted {
+    pub by_device_id: String,
+    pub by_device_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MicError {
     #[serde(default)]
@@ -780,6 +803,9 @@ pub enum ControlMessage {
     MicTicket(MicTicket),
     MicStop(MicStop),
     MicError(MicError),
+    MicPermission(MicPermission),
+    MicRelease(MicRelease),
+    MicPreempted(MicPreempted),
     RtcOffer(RtcOffer),
     RtcAnswer(RtcAnswer),
     RtcError(RtcError),

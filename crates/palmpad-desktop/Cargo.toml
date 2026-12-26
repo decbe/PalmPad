@@ -30,6 +30,7 @@ anyhow = "1"
 async-channel = "2"
 axum.workspace = true
 tokio.workspace = true
+time = { version = "0.3", features = ["std", "local-offset"] }
 
 # Window-control X11 calls (window_ctl.rs) and the HUD XShape work. On Windows
 # x11rb's `allow-unsafe-code` feature emits `#[link(name = "xcb")]` even though
@@ -67,7 +68,9 @@ name = "palm-pad"
 maintainer = "decbe <decbe@users.noreply.github.com>"
 copyright = "Copyright 2024-2026 PalmPad contributors"
 depends = "$auto, libfontconfig1, libfreetype6, libwayland-client0"
-recommends = "gnome-shell-extension-appindicator | extension-manager"
+# GNOME needs the AppIndicator extension for the tray icon, but installing it
+# as a Recommends makes apt pull the whole GNOME stack on XFCE/KDE hosts.
+suggests = "gnome-shell-extension-appindicator"
 section = "utils"
 extended-description = """PalmPad turns a phone into a trackpad and text input device for the desktop. The desktop console serves the phone's web app, injects text and pointer events, and mirrors drafts on a transparent HUD overlay."""
 assets = [
@@ -78,7 +81,6 @@ assets = [
     ["linux/PalmPad.desktop", "usr/share/applications/", "644"],
     ["linux/99-palmpad-uinput.rules", "usr/lib/udev/rules.d/99-palmpad-uinput.rules", "644"],
     ["../../web/dist/**/*", "usr/lib/PalmPad/web/", "644"],
-    ["../../scripts/asr-helper.mjs", "usr/lib/PalmPad/scripts/asr-helper.mjs", "644"],
 ]
 maintainer-scripts = "linux/"
 conf-files = ["/usr/lib/udev/rules.d/99-palmpad-uinput.rules"]

@@ -3,5 +3,6 @@
 pub mod assets;
 pub mod components;
 pub mod layout;
+pub mod motion;
 pub mod theme;
 pub mod views;

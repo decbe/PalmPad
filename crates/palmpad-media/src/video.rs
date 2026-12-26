@@ -455,6 +455,13 @@ fn platform_backend(
     runtime: tokio::runtime::Handle,
     restore_token_path: Option<std::path::PathBuf>,
 ) -> Arc<dyn VideoBackend> {
+    // X11 sessions (XFCE, Xorg KDE/GNOME, xrdp) capture the root window
+    // directly: Ubuntu 24.04 has no ScreenCast portal backend for XFCE, and
+    // direct XShm capture avoids a portal round-trip everywhere else too.
+    // Wayland sessions keep the portal so native Wayland surfaces are seen.
+    if x11::preferred_for_session() {
+        return Arc::new(x11::X11VideoBackend::new(config, runtime));
+    }
     Arc::new(portal::PortalVideoBackend::new(
         config,
         runtime,
@@ -495,6 +502,8 @@ fn platform_backend(
 
 #[cfg(all(target_os = "linux", feature = "video"))]
 pub mod portal;
+#[cfg(all(target_os = "linux", feature = "video"))]
+pub mod x11;
 
 #[cfg(test)]
 mod tests {

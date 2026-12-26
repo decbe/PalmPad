@@ -13,6 +13,7 @@ pub mod devices;
 pub mod diagnostics;
 pub mod history;
 pub mod media;
+pub mod mic_lifecycle;
 pub mod migrate;
 pub mod net;
 pub mod pairing;
@@ -25,6 +26,7 @@ pub mod store;
 pub mod text;
 pub mod tls;
 pub mod transfer;
+pub mod video_idle;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -45,8 +47,8 @@ use tower_http::services::ServeDir;
 
 pub use apps::AppRegistry;
 pub use asr::{
-    AsrConfig, AsrEngine, AsrError, AsrStatus, AsrTranscript, DisabledAsr, LocalAsr,
-    MAX_ASR_AUDIO_MS, MAX_ASR_PCM_BYTES, MIN_ASR_PCM_BYTES,
+    engine_for_config, ApiAsr, AsrApiConfig, AsrEngine, AsrError, AsrStatus, AsrTranscript,
+    DisabledAsr, ASR_UNCONFIGURED_DETAIL, MAX_ASR_AUDIO_MS, MAX_ASR_PCM_BYTES, MIN_ASR_PCM_BYTES,
 };
 pub use audit::AuditLog;
 pub use commands::{CommandPipeline, CommandRunner, CommandTextSink};

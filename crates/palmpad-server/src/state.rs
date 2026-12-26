@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::asr::{
-    AsrEngine, AsrError, AsrStatus, MAX_ASR_AUDIO_MS, MAX_ASR_PCM_BYTES, MIN_ASR_PCM_BYTES,
+    AsrEngine, AsrError, AsrStatus, ASR_UNCONFIGURED_DETAIL, MAX_ASR_AUDIO_MS, MAX_ASR_PCM_BYTES,
+    MIN_ASR_PCM_BYTES,
 };
 use palmpad_core::{ControlMessage, ErrorMessage, TextResult};
 use palmpad_crypto::Identity;
@@ -19,6 +20,7 @@ use crate::devices::{Device, DeviceStore};
 use crate::pairing::{
     generate_token, PairingApprover, PairingInfo, PairingToken, PAIRING_TOKEN_TTL,
 };
+use crate::rtc_gate::KEYFRAME_REQUEST_INTERVAL;
 use crate::settings::Settings;
 use crate::share::ShareFolder;
 use crate::text::TextSink;
@@ -31,6 +33,109 @@ const MAX_REMEMBERED_RESULTS: usize = 4096;
 /// valid for one `/ws/media` upgrade. Keep it short: the client connects
 /// immediately after asking for it.
 pub const MEDIA_TICKET_TTL: Duration = Duration::from_secs(60);
+
+/// How long screen capture may stay enabled with no viewer before it is
+/// automatically stopped while at least one control session is still alive
+/// (tab switch / temporary preview close).
+pub const VIDEO_IDLE_GRACE: Duration = Duration::from_secs(10);
+/// Shorter grace when no control session is alive at all: preserve a tiny
+/// reconnect window, then release capture immediately.
+pub const VIDEO_NO_CLIENT_GRACE: Duration = Duration::from_secs(2);
+/// How long the virtual microphone node stays alive after the last qualified
+/// client leaves (OBS/Zoom do not lose the device across a brief Wi-Fi blip).
+pub const MIC_TEARDOWN_GRACE: Duration = Duration::from_secs(20);
+
+/// Browser-reported microphone permission for one control session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientMicPermission {
+    #[default]
+    Unknown,
+    Prompt,
+    Granted,
+    Denied,
+}
+
+impl ClientMicPermission {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "granted" => Some(Self::Granted),
+            "prompt" => Some(Self::Prompt),
+            "denied" => Some(Self::Denied),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Prompt => "prompt",
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicTransport {
+    Rtc,
+    Ws,
+}
+
+impl MicTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtc => "rtc",
+            Self::Ws => "ws",
+        }
+    }
+}
+
+/// Exclusive virtual-microphone lease. At most one session may feed the
+/// singleton output pump; other qualified sessions stay in standby without
+/// capturing their microphone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MicOwner {
+    #[default]
+    Free,
+    Device {
+        device_id: String,
+        generation: u64,
+        transport: MicTransport,
+        session_id: u64,
+    },
+}
+
+impl MicOwner {
+    pub fn device_id(&self) -> Option<&str> {
+        match self {
+            Self::Free => None,
+            Self::Device { device_id, .. } => Some(device_id),
+        }
+    }
+}
+
+/// A grace deadline armed while screen capture has no viewer.
+#[derive(Debug, Clone, Copy)]
+struct VideoGrace {
+    deadline: Instant,
+    period: Duration,
+    no_clients: bool,
+}
+
+/// Result of an atomic idle-stop decision, carrying the policy that was
+/// actually applied for the audit record.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoIdleStop {
+    pub period: Duration,
+    pub no_clients: bool,
+}
+
+impl VideoIdleStop {
+    pub fn grace_secs(&self) -> f64 {
+        self.period.as_secs_f64()
+    }
+}
 
 /// What a redeemed media ticket authorizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +257,8 @@ struct SessionEntry {
     audio_epoch: u64,
     video_epoch: u64,
     mic_epoch: u64,
+    /// Browser-reported microphone permission for this session.
+    client_mic_permission: ClientMicPermission,
 }
 
 impl SessionEntry {
@@ -290,6 +397,28 @@ pub struct AppState {
     /// Active WebSocket fallback streams, keyed by (device, kind name).
     ws_media: Mutex<HashMap<(String, String), WsMedia>>,
     ws_media_cancel: Mutex<HashMap<(String, String), tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Deadline for auto-stopping idle screen capture. `Some` means grace is
+    /// armed; see `update_video_grace` for the invariant.
+    video_grace: Mutex<Option<VideoGrace>>,
+    video_grace_period: Mutex<Duration>,
+    video_no_client_grace: Mutex<Duration>,
+    /// Serializes video idle-stop decisions with new viewers/start requests.
+    video_lifecycle_lock: Mutex<()>,
+    /// Exclusive phone microphone owner (RTC or WS).
+    mic_owner: Mutex<MicOwner>,
+    mic_epoch: AtomicU64,
+    /// Serializes mic node start/stop decisions and demand rechecks.
+    mic_grace_deadline: Mutex<Option<Instant>>,
+    mic_teardown_grace: Mutex<Duration>,
+    mic_demand_notify: tokio::sync::Notify,
+    mic_demand_seq: AtomicU64,
+    ws_ping_interval: Mutex<Duration>,
+    ws_idle_timeout: Mutex<Duration>,
+    rtc_connect_timeout: Mutex<Duration>,
+    /// Last accepted IDR request for screen capture. Bounds full-frame
+    /// H.264 re-encodes so a client cannot force one per message on any
+    /// lane. See `request_video_keyframe`.
+    keyframe_request_at: Mutex<Option<Instant>>,
     /// PC settings (`settings.json`): insertion mode, phone defaults.
     settings: Mutex<Settings>,
     /// Apps the phone may activate. `None` means the shortcut row is empty.
@@ -372,6 +501,20 @@ impl AppState {
             rtc_ids: AtomicU64::new(1),
             ws_media: Mutex::new(HashMap::new()),
             ws_media_cancel: Mutex::new(HashMap::new()),
+            video_grace: Mutex::new(None),
+            video_grace_period: Mutex::new(VIDEO_IDLE_GRACE),
+            video_no_client_grace: Mutex::new(VIDEO_NO_CLIENT_GRACE),
+            video_lifecycle_lock: Mutex::new(()),
+            mic_owner: Mutex::new(MicOwner::Free),
+            mic_epoch: AtomicU64::new(1),
+            mic_grace_deadline: Mutex::new(None),
+            mic_teardown_grace: Mutex::new(MIC_TEARDOWN_GRACE),
+            mic_demand_notify: tokio::sync::Notify::new(),
+            mic_demand_seq: AtomicU64::new(0),
+            ws_ping_interval: Mutex::new(Duration::from_secs(10)),
+            ws_idle_timeout: Mutex::new(Duration::from_secs(25)),
+            rtc_connect_timeout: Mutex::new(Duration::from_secs(12)),
+            keyframe_request_at: Mutex::new(None),
             settings: Mutex::new(Settings::default()),
             apps: Mutex::new(None),
             history: Mutex::new(None),
@@ -647,6 +790,10 @@ impl AppState {
     /// Replace a device's scopes. Running sessions keep the scopes they
     /// authenticated with until they reconnect.
     pub fn set_scopes(&self, id: &str, scopes: &[String]) -> Option<Device> {
+        let had_mic = self
+            .devices
+            .find_by_id(id)
+            .is_some_and(|device| device.has_scope("mic"));
         let device = self.devices.update_scopes(id, scopes)?;
         // Cancel only when the active session actually uses a scope that was
         // just removed. A mic-only or audio-only session must survive unrelated
@@ -680,6 +827,12 @@ impl AppState {
         if !device.has_scope("asr") {
             self.cancel_asr(id, None, "permission");
         }
+        if had_mic != device.has_scope("mic") {
+            if !device.has_scope("mic") {
+                self.release_mic_device(id);
+            }
+            self.notify_mic_demand();
+        }
         self.audit(
             "device_scopes",
             Some(&device),
@@ -698,6 +851,8 @@ impl AppState {
         self.cancel_rtc(id, "revoked");
         self.cancel_asr(id, None, "revoked");
         self.cancel_ws_media_device(id, "revoked");
+        self.release_mic_device(id);
+        self.notify_mic_demand();
         // A revoked device must not keep holding keyboard/pointer control;
         // announce the new owner to every remaining session.
         let held = self.control_state().device_id() == Some(id);
@@ -741,6 +896,7 @@ impl AppState {
         let generation = self.session_generation.fetch_add(1, Ordering::Relaxed);
         let mut sessions = self.sessions.lock().unwrap();
         let previous = sessions.remove(device_id);
+        let previous_generation = previous.as_ref().map(|entry| entry.generation);
         let audio_epoch = previous
             .as_ref()
             .map(|entry| entry.audio_epoch.wrapping_add(1))
@@ -771,13 +927,18 @@ impl AppState {
                 audio_epoch,
                 video_epoch,
                 mic_epoch,
+                client_mic_permission: ClientMicPermission::Unknown,
             },
         );
         drop(sessions);
         // A replacement control session retires the old media planes.
+        if let Some(old_generation) = previous_generation {
+            self.release_mic_for_session(device_id, old_generation);
+        }
         self.cancel_rtc(device_id, "superseded");
         self.cancel_asr(device_id, None, "superseded");
         self.cancel_ws_media_device(device_id, "superseded");
+        self.notify_mic_demand();
         (rx, generation)
     }
 
@@ -802,6 +963,8 @@ impl AppState {
             self.cancel_rtc(device_id, "control_closed");
             self.cancel_asr(device_id, None, "control_closed");
             self.cancel_ws_media_device(device_id, "control_closed");
+            self.release_mic_for_session(device_id, generation);
+            self.notify_mic_demand();
         }
         removed
     }
@@ -919,7 +1082,7 @@ impl AppState {
         if device.revoked || !device.has_scope(scope) || self.is_revoked(&device.id) {
             return None;
         }
-        if matches!(ticket.kind, MediaTicketKind::Mic { .. }) && !self.mic_available() {
+        if matches!(ticket.kind, MediaTicketKind::Mic { .. }) && !self.mic_supported() {
             return None;
         }
         Some(RedeemedMedia {
@@ -1230,7 +1393,7 @@ impl AppState {
     /// Mint a microphone ticket. `None` when the host has no virtual mic, the
     /// caller is stale, or the device lacks the `mic` scope.
     pub fn issue_mic_ticket(&self, device_id: &str, caller_generation: u64) -> Option<String> {
-        if !self.mic_available() {
+        if !self.mic_supported() {
             return None;
         }
         let device = self.devices.find_by_id(device_id)?;
@@ -1318,6 +1481,48 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// (ping interval, idle timeout) for `/ws/control` and `/ws/media`.
+    pub fn ws_heartbeat(&self) -> (Duration, Duration) {
+        (
+            *self.ws_ping_interval.lock().unwrap(),
+            *self.ws_idle_timeout.lock().unwrap(),
+        )
+    }
+
+    pub fn set_ws_heartbeat(&self, ping_interval: Duration, idle_timeout: Duration) {
+        *self.ws_ping_interval.lock().unwrap() = ping_interval;
+        *self.ws_idle_timeout.lock().unwrap() = idle_timeout;
+    }
+
+    pub fn rtc_connect_timeout(&self) -> Duration {
+        *self.rtc_connect_timeout.lock().unwrap()
+    }
+
+    pub fn set_rtc_connect_timeout(&self, timeout: Duration) {
+        *self.rtc_connect_timeout.lock().unwrap() = timeout;
+    }
+
+    /// Ask the capture backend for an IDR. Coalesces requests from the
+    /// control lane (`video_keyframe`) and the `/ws/media` video lane so no
+    /// client can force a full-frame H.264 re-encode per message. Returns
+    /// whether the request reached the backend.
+    pub fn request_video_keyframe(&self) -> bool {
+        self.request_video_keyframe_at(Instant::now())
+    }
+
+    fn request_video_keyframe_at(&self, now: Instant) -> bool {
+        let Some(backend) = self.video_backend() else {
+            return false;
+        };
+        let mut last = self.keyframe_request_at.lock().unwrap();
+        if last.is_some_and(|at| now.saturating_duration_since(at) < KEYFRAME_REQUEST_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        backend.request_keyframe();
+        true
+    }
+
     /// Install the persistent virtual microphone backend (Linux: PipeWire).
     pub fn configure_virtual_mic(&self, backend: Arc<dyn VirtualMic>) {
         *self.virtual_mic.lock().unwrap() = Some(backend);
@@ -1327,10 +1532,377 @@ impl AppState {
         self.virtual_mic.lock().unwrap().clone()
     }
 
-    /// Whether the host can receive the phone microphone: the build needs
-    /// Opus decoding and a healthy persistent virtual microphone source.
+    /// Whether the host can receive the phone microphone at all. Capability is
+    /// independent from whether the lazy node is running right now.
+    pub fn mic_supported(&self) -> bool {
+        cfg!(feature = "audio") && self.virtual_mic().is_some_and(|mic| mic.supported())
+    }
+
+    /// Backwards-compatible capability alias used by older call sites/tests.
     pub fn mic_available(&self) -> bool {
-        cfg!(feature = "audio") && self.virtual_mic().is_some_and(|mic| mic.available())
+        self.mic_supported()
+    }
+
+    pub fn mic_node_running(&self) -> bool {
+        cfg!(feature = "audio") && self.virtual_mic().is_some_and(|mic| mic.is_running())
+    }
+
+    pub fn mic_node_state_name(&self) -> &'static str {
+        if !self.mic_supported() {
+            return "unsupported";
+        }
+        match self.virtual_mic() {
+            Some(mic) => mic.node_state().as_str(),
+            None => "unsupported",
+        }
+    }
+
+    pub fn mic_node_detail(&self) -> Option<String> {
+        self.virtual_mic().and_then(|mic| mic.detail())
+    }
+
+    /// Store the browser-reported permission for the current control session.
+    pub fn set_client_mic_permission(
+        &self,
+        device_id: &str,
+        generation: u64,
+        permission: ClientMicPermission,
+    ) -> bool {
+        let changed = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(entry) = sessions.get_mut(device_id) else {
+                return false;
+            };
+            if entry.generation != generation {
+                return false;
+            }
+            let previous = entry.client_mic_permission;
+            entry.client_mic_permission = permission;
+            previous != permission
+        };
+        if !changed {
+            return true;
+        }
+        if permission != ClientMicPermission::Granted {
+            let ours = matches!(
+                &*self.mic_owner.lock().unwrap(),
+                MicOwner::Device { device_id: id, generation: gen, .. }
+                    if id == device_id && *gen == generation
+            );
+            if ours {
+                self.clear_mic_owner_for_session(device_id, generation);
+                self.cancel_ws_media_mic_device(device_id, "permission");
+            }
+        }
+        self.audit(
+            "mic_permission",
+            self.devices.find_by_id(device_id).as_ref(),
+            serde_json::json!({ "state": permission.as_str() }),
+        );
+        self.notify_mic_demand();
+        self.broadcast_rtc_config();
+        true
+    }
+
+    pub fn client_mic_permission(&self, device_id: &str) -> Option<ClientMicPermission> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|entry| entry.client_mic_permission)
+    }
+
+    fn session_qualified_for_mic(&self, device_id: &str, entry: &SessionEntry) -> bool {
+        entry.client_mic_permission == ClientMicPermission::Granted
+            && !self.is_revoked(device_id)
+            && self
+                .devices
+                .find_by_id(device_id)
+                .is_some_and(|device| !device.revoked && device.has_scope("mic"))
+    }
+
+    /// Whether the lazy virtual-mic node should be running: at least one live
+    /// control session has both the PC `mic` scope and client permission.
+    pub fn should_run_virtual_mic_node(&self) -> bool {
+        if !self.mic_supported() {
+            return false;
+        }
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .iter()
+            .any(|(device_id, entry)| self.session_qualified_for_mic(device_id, entry))
+    }
+
+    /// Qualified live clients that are not currently the MicOwner.
+    pub fn mic_standby_count(&self) -> usize {
+        let owner = self
+            .mic_owner
+            .lock()
+            .unwrap()
+            .device_id()
+            .map(str::to_owned);
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .iter()
+            .filter(|(device_id, entry)| {
+                self.session_qualified_for_mic(device_id, entry)
+                    && owner.as_deref() != Some(device_id.as_str())
+            })
+            .count()
+    }
+
+    pub fn notify_mic_demand(&self) {
+        self.mic_demand_seq.fetch_add(1, Ordering::AcqRel);
+        self.mic_demand_notify.notify_waiters();
+    }
+
+    pub fn mic_demand_seq(&self) -> u64 {
+        self.mic_demand_seq.load(Ordering::Acquire)
+    }
+
+    pub async fn mic_demand_changed(&self) {
+        self.mic_demand_notify.notified().await;
+    }
+
+    pub fn mic_teardown_grace(&self) -> Duration {
+        *self.mic_teardown_grace.lock().unwrap()
+    }
+
+    pub fn set_mic_teardown_grace_period(&self, period: Duration) {
+        *self.mic_teardown_grace.lock().unwrap() = period;
+    }
+
+    pub fn mic_grace_deadline(&self) -> Option<Instant> {
+        *self.mic_grace_deadline.lock().unwrap()
+    }
+
+    pub fn cancel_mic_grace(&self) {
+        *self.mic_grace_deadline.lock().unwrap() = None;
+    }
+
+    /// Arm the teardown grace once when no qualified client needs the node.
+    pub fn arm_mic_grace(&self) -> Option<Instant> {
+        if self.should_run_virtual_mic_node() {
+            self.cancel_mic_grace();
+            return None;
+        }
+        let mut grace = self.mic_grace_deadline.lock().unwrap();
+        if grace.is_none() {
+            *grace = Some(Instant::now() + self.mic_teardown_grace());
+        }
+        *grace
+    }
+
+    /// Called by the lifecycle task after re-checking demand at the deadline.
+    pub fn take_expired_mic_grace(&self, now: Instant) -> bool {
+        let mut grace = self.mic_grace_deadline.lock().unwrap();
+        if grace.is_some_and(|deadline| now >= deadline) {
+            *grace = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mic_owner(&self) -> MicOwner {
+        self.mic_owner.lock().unwrap().clone()
+    }
+
+    pub fn mic_owner_epoch(&self) -> u64 {
+        self.mic_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn mic_owner_matches(
+        &self,
+        device_id: &str,
+        generation: u64,
+        transport: MicTransport,
+        session_id: u64,
+    ) -> bool {
+        matches!(
+            &*self.mic_owner.lock().unwrap(),
+            MicOwner::Device {
+                device_id: id,
+                generation: gen,
+                transport: t,
+                session_id: s,
+            } if id == device_id && *gen == generation && *t == transport && *s == session_id
+        )
+    }
+
+    /// Acquire or take over the exclusive microphone lease. Takeover mode is
+    /// explicit and preempts the previous device with `mic_preempted`.
+    pub fn acquire_mic(
+        &self,
+        device_id: &str,
+        generation: u64,
+        transport: MicTransport,
+        session_id: u64,
+    ) -> Result<u64, String> {
+        let Some(device) = self.devices.find_by_id(device_id) else {
+            return Err("permission".into());
+        };
+        if device.revoked || self.is_revoked(device_id) {
+            return Err("revoked".into());
+        }
+        if !device.has_scope("mic") {
+            return Err("permission".into());
+        }
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(entry) = sessions.get_mut(device_id) else {
+                return Err("not_ready".into());
+            };
+            if entry.generation != generation {
+                return Err("not_ready".into());
+            }
+            // A successful explicit mic intent is an implicit grant for
+            // legacy clients that never send `mic_permission`.
+            entry.client_mic_permission = ClientMicPermission::Granted;
+        }
+        let mut preempted: Option<String> = None;
+        let epoch = {
+            let mut owner = self.mic_owner.lock().unwrap();
+            let same = matches!(
+                &*owner,
+                MicOwner::Device {
+                    device_id: id,
+                    generation: gen,
+                    transport: t,
+                    session_id: s,
+                } if id == device_id && *gen == generation && *t == transport && *s == session_id
+            );
+            if same {
+                self.mic_epoch.load(Ordering::Acquire)
+            } else {
+                let epoch = self.mic_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                if let MicOwner::Device { device_id: old, .. } = &*owner {
+                    if old != device_id {
+                        preempted = Some(old.clone());
+                    }
+                }
+                *owner = MicOwner::Device {
+                    device_id: device_id.to_owned(),
+                    generation,
+                    transport,
+                    session_id,
+                };
+                epoch
+            }
+        };
+        if let Some(mic) = self.virtual_mic() {
+            mic.set_active_epoch(Some(epoch));
+        }
+        if let Some(old_device) = preempted {
+            let new_name = self
+                .devices
+                .find_by_id(device_id)
+                .map(|device| device.name)
+                .unwrap_or_else(|| device_id.to_owned());
+            let _ = self.push_to_device(
+                &old_device,
+                ControlMessage::MicPreempted(palmpad_core::MicPreempted {
+                    by_device_id: device_id.to_owned(),
+                    by_device_name: new_name,
+                }),
+            );
+            self.audit(
+                "mic_preempted",
+                self.devices.find_by_id(&old_device).as_ref(),
+                serde_json::json!({ "by": device_id }),
+            );
+        }
+        self.notify_mic_demand();
+        self.broadcast_rtc_config();
+        Ok(epoch)
+    }
+
+    /// Release an exact microphone lease.
+    pub fn release_mic(
+        &self,
+        device_id: &str,
+        generation: u64,
+        transport: MicTransport,
+        session_id: u64,
+    ) -> bool {
+        let matched = {
+            let mut owner = self.mic_owner.lock().unwrap();
+            let matches = matches!(
+                &*owner,
+                MicOwner::Device {
+                    device_id: id,
+                    generation: gen,
+                    transport: t,
+                    session_id: s,
+                } if id == device_id && *gen == generation && *t == transport && *s == session_id
+            );
+            if matches {
+                *owner = MicOwner::Free;
+                self.mic_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            matches
+        };
+        if matched {
+            if let Some(mic) = self.virtual_mic() {
+                mic.set_active_epoch(None);
+            }
+            self.notify_mic_demand();
+            self.broadcast_rtc_config();
+        }
+        matched
+    }
+
+    /// Release any lease owned by a specific control session generation.
+    pub fn release_mic_for_session(&self, device_id: &str, generation: u64) -> bool {
+        let matched = {
+            let mut owner = self.mic_owner.lock().unwrap();
+            let matches = matches!(
+                &*owner,
+                MicOwner::Device { device_id: id, generation: gen, .. }
+                    if id == device_id && *gen == generation
+            );
+            if matches {
+                *owner = MicOwner::Free;
+                self.mic_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            matches
+        };
+        if matched {
+            if let Some(mic) = self.virtual_mic() {
+                mic.set_active_epoch(None);
+            }
+            self.broadcast_rtc_config();
+        }
+        matched
+    }
+
+    fn clear_mic_owner_for_session(&self, device_id: &str, generation: u64) {
+        self.release_mic_for_session(device_id, generation);
+        self.notify_mic_demand();
+    }
+
+    /// Release any lease held by a device (revoked or lost `mic` scope).
+    pub fn release_mic_device(&self, device_id: &str) -> bool {
+        let matched = {
+            let mut owner = self.mic_owner.lock().unwrap();
+            let matches = matches!(
+                &*owner,
+                MicOwner::Device { device_id: id, .. } if id == device_id
+            );
+            if matches {
+                *owner = MicOwner::Free;
+                self.mic_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            matches
+        };
+        if matched {
+            if let Some(mic) = self.virtual_mic() {
+                mic.set_active_epoch(None);
+            }
+            self.notify_mic_demand();
+            self.broadcast_rtc_config();
+        }
+        matched
     }
 
     /// True while `generation` is still the device's current control session.
@@ -1360,6 +1932,7 @@ impl AppState {
         cancel: tokio::sync::oneshot::Sender<String>,
         metrics: RtcMetrics,
     ) -> bool {
+        let _lifecycle = self.video_lifecycle_lock.lock().unwrap();
         let old = {
             let sessions = self.sessions.lock().unwrap();
             match sessions.get(device_id) {
@@ -1384,6 +1957,19 @@ impl AppState {
         if let Some(sender) = old {
             let _ = sender.send("replaced".to_owned());
         }
+        if has_video {
+            // A viewer registered in the same critical section as the idle
+            // check can never be killed by a concurrent timeout stop. If an
+            // idle stop disabled the backend just before this offer/ticket
+            // arrived, re-enable the pre-authorized share once.
+            if let Some(backend) = self.video_backend() {
+                if !backend.status().enabled {
+                    backend.set_enabled(true);
+                }
+            }
+            *self.video_grace.lock().unwrap() = None;
+        }
+        self.derive_video_grace_locked();
         true
     }
 
@@ -1436,13 +2022,16 @@ impl AppState {
 
     /// Remove the session entry only when it still belongs to `rtc_id`.
     pub fn finish_rtc(&self, device_id: &str, rtc_id: u64) {
-        let mut rtc = self.rtc.lock().unwrap();
-        if rtc
-            .get(device_id)
-            .is_some_and(|entry| entry.rtc_id == rtc_id)
         {
-            rtc.remove(device_id);
+            let mut rtc = self.rtc.lock().unwrap();
+            if rtc
+                .get(device_id)
+                .is_some_and(|entry| entry.rtc_id == rtc_id)
+            {
+                rtc.remove(device_id);
+            }
         }
+        self.update_video_grace();
     }
 
     /// True while this RTC session is still the current one for the device
@@ -1474,8 +2063,10 @@ impl AppState {
         if let Some(old) = self.ws_media_cancel.lock().unwrap().remove(&key) {
             let _ = old.send("replaced".to_owned());
         }
+        let _lifecycle = self.video_lifecycle_lock.lock().unwrap();
         let (cancel, receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
         let metrics = RtcMetrics::default();
+        let has_video = matches!(kind, MediaTicketKind::Video { .. });
         self.ws_media.lock().unwrap().insert(
             key.clone(),
             WsMedia {
@@ -1490,6 +2081,15 @@ impl AppState {
             .lock()
             .unwrap()
             .insert(key, cancel.clone());
+        if has_video {
+            if let Some(backend) = self.video_backend() {
+                if !backend.status().enabled {
+                    backend.set_enabled(true);
+                }
+            }
+            *self.video_grace.lock().unwrap() = None;
+        }
+        self.derive_video_grace_locked();
         (receiver, metrics)
     }
 
@@ -1515,6 +2115,8 @@ impl AppState {
             media.remove(&key);
             self.ws_media_cancel.lock().unwrap().remove(&key);
         }
+        drop(media);
+        self.update_video_grace();
     }
 
     /// Cancel WS streams by predicate. Returns the number signalled.
@@ -1599,11 +2201,143 @@ impl AppState {
         count
     }
 
+    /// True while any RTC video session or WS video fallback stream is live.
+    /// Shared by `rtc_config_json` and the idle-stop supervisor so they cannot
+    /// disagree about whether a viewer is present.
+    pub fn video_active(&self) -> bool {
+        let rtc = self.rtc.lock().unwrap();
+        let ws = self.ws_media.lock().unwrap();
+        Self::video_active_with(&rtc, &ws)
+    }
+
+    fn video_active_with(
+        rtc: &HashMap<String, ActiveRtc>,
+        ws: &HashMap<(String, String), WsMedia>,
+    ) -> bool {
+        rtc.values().any(|entry| entry.has_video)
+            || ws
+                .values()
+                .any(|entry| matches!(entry.kind, MediaTicketKind::Video { .. }))
+    }
+
+    fn any_control_sessions(&self) -> bool {
+        !self.sessions.lock().unwrap().is_empty()
+    }
+
+    /// Re-derive the idle-stop grace deadline from live state.
+    ///
+    /// Invariant: grace is armed iff `backend.status().enabled && !video_active()`.
+    /// A no-client state uses the short 2 s grace; while another control
+    /// session is still alive the normal 10 s grace tolerates tab switches.
+    /// An existing deadline is never extended by subsequent no-viewer updates.
+    fn derive_video_grace_locked(&self) {
+        let enabled = self
+            .video_backend()
+            .is_some_and(|backend| backend.status().enabled);
+        let active = self.video_active();
+        let no_clients = !self.any_control_sessions();
+        let period = if no_clients {
+            *self.video_no_client_grace.lock().unwrap()
+        } else {
+            *self.video_grace_period.lock().unwrap()
+        };
+        let mut grace = self.video_grace.lock().unwrap();
+        if enabled && !active {
+            match *grace {
+                None => {
+                    *grace = Some(VideoGrace {
+                        deadline: Instant::now() + period,
+                        period,
+                        no_clients,
+                    });
+                }
+                Some(existing) if existing.no_clients && !no_clients => {
+                    // A control client reconnected while no viewer is active:
+                    // keep the earlier deadline so grace is never extended.
+                }
+                Some(existing) if !existing.no_clients && no_clients => {
+                    // Last control client left: switch to the short grace
+                    // without extending an already earlier deadline.
+                    let short_deadline = Instant::now() + period;
+                    *grace = Some(VideoGrace {
+                        deadline: existing.deadline.min(short_deadline),
+                        period,
+                        no_clients: true,
+                    });
+                }
+                Some(_) => {}
+            }
+        } else {
+            *grace = None;
+        }
+    }
+
+    pub fn update_video_grace(&self) {
+        let _lifecycle = self.video_lifecycle_lock.lock().unwrap();
+        self.derive_video_grace_locked();
+    }
+
+    pub fn video_grace_deadline(&self) -> Option<Instant> {
+        self.video_grace.lock().unwrap().map(|grace| grace.deadline)
+    }
+
+    pub fn cancel_video_grace(&self) {
+        let _lifecycle = self.video_lifecycle_lock.lock().unwrap();
+        *self.video_grace.lock().unwrap() = None;
+    }
+
+    /// Override the idle grace period (tests only). Sets both the normal and
+    /// no-client grace to the same value for existing tests.
+    pub fn set_video_grace_period(&self, period: Duration) {
+        *self.video_grace_period.lock().unwrap() = period;
+        *self.video_no_client_grace.lock().unwrap() = period;
+        self.update_video_grace();
+    }
+
+    /// Override normal (control alive) and short (no clients) grace periods.
+    pub fn set_video_grace_periods(&self, normal: Duration, no_clients: Duration) {
+        *self.video_grace_period.lock().unwrap() = normal;
+        *self.video_no_client_grace.lock().unwrap() = no_clients;
+        self.update_video_grace();
+    }
+
+    /// Atomically re-check the idle deadline and stop screen capture while
+    /// holding the same lifecycle lock that `ensure_video_sharing` and viewer
+    /// registration take. Returns `Some` only when capture was actually
+    /// disabled; the backend stop happens before the lock is released.
+    pub fn try_idle_stop_video(&self) -> Option<VideoIdleStop> {
+        let _lifecycle = self.video_lifecycle_lock.lock().unwrap();
+        let now = Instant::now();
+        let grace = (*self.video_grace.lock().unwrap())?;
+        if now < grace.deadline {
+            return None;
+        }
+        if self.video_active() {
+            *self.video_grace.lock().unwrap() = None;
+            return None;
+        }
+        let Some(backend) = self.video_backend() else {
+            *self.video_grace.lock().unwrap() = None;
+            return None;
+        };
+        if !backend.status().enabled {
+            *self.video_grace.lock().unwrap() = None;
+            return None;
+        }
+        backend.set_enabled(false);
+        *self.video_grace.lock().unwrap() = None;
+        Some(VideoIdleStop {
+            period: grace.period,
+            no_clients: grace.no_clients,
+        })
+    }
+
     /// Ensure the video backend is enabled for a phone-initiated stream.
     /// Returns `false` only when sharing was requested but could not start.
     /// Shared by the RTC offer and the WS video ticket paths so the passive
     /// permission request cannot drift between transports.
     pub fn ensure_video_sharing(&self, device: &crate::devices::Device) -> bool {
+        let _lifecycle = self.video_lifecycle_lock.lock().unwrap();
         let Some(backend) = self.video_backend() else {
             return false;
         };
@@ -1615,65 +2349,128 @@ impl AppState {
             );
             backend.set_enabled(true);
             if !backend.status().enabled {
+                *self.video_grace.lock().unwrap() = None;
+                self.derive_video_grace_locked();
                 return false;
             }
             self.broadcast_rtc_config();
         }
+        // A fresh viewer request cancels any armed grace and starts a full
+        // window for the offer/ticket to register its viewer.
+        *self.video_grace.lock().unwrap() = None;
+        self.derive_video_grace_locked();
         true
     }
 
     /// Snapshot of the RTC capability/status sent as `config {key: "rtc"}`.
+    ///
+    /// Each shared table is read under its own short-lived lock; never hold
+    /// one table lock while taking another (or while calling helpers such as
+    /// `mic_standby_count`). RTC registration/teardown locks `sessions` before
+    /// `rtc`, so taking `rtc` then `sessions` here would deadlock with an
+    /// active RTC session loop (and freeze the desktop UI that calls this).
     pub fn rtc_config_json(&self) -> serde_json::Value {
         let status = self.video_status();
-        let rtc = self.rtc.lock().unwrap();
-        let ws = self.ws_media.lock().unwrap();
-        let ws_video = ws
-            .values()
-            .filter(|entry| matches!(entry.kind, MediaTicketKind::Video { .. }))
-            .last();
-        let ws_mic = ws
-            .values()
-            .filter(|entry| matches!(entry.kind, MediaTicketKind::Mic { .. }))
-            .last();
-        let video_active = rtc.values().any(|entry| entry.has_video) || ws_video.is_some();
-        let mic_active = rtc.values().any(|entry| entry.has_mic) || ws_mic.is_some();
-        let audio_active = rtc.values().any(|entry| entry.has_audio);
-        // `active` must reflect any live media session, including a WS-only
-        // microphone stream with no video or RTC peer connection.
-        let any_active = video_active || mic_active || audio_active;
-        let latest_video = rtc
-            .iter()
-            .filter(|(_, entry)| entry.has_video)
-            .last()
-            .or_else(|| rtc.iter().last());
-        let (active_flag, viewer, metrics) = match latest_video {
-            Some((device_id, entry)) => (
-                true,
-                self.devices.find_by_id(device_id).map(|device| device.name),
-                Some(entry.metrics.clone()),
-            ),
-            None => match ws_video {
-                Some(entry) => (
-                    true,
-                    self.devices
-                        .find_by_id(&entry.device_id)
-                        .map(|device| device.name),
-                    Some(entry.metrics.clone()),
-                ),
-                None => (false, None, None),
-            },
-        };
         let audio_available = cfg!(feature = "audio") && self.audio_factory().is_some();
-        let mic_available = self.mic_available();
+        let mic_supported = self.mic_supported();
+        let mic_node_state = self.mic_node_state_name();
+        let mic_node_detail = self.mic_node_detail();
         let cursor_available = self
             .video_backend()
             .map(|backend| backend.cursor().is_some())
             .unwrap_or(false);
+        let owner = self.mic_owner();
+        let mic_active = matches!(owner, MicOwner::Device { .. });
+        let mic_owner_id = owner.device_id().map(str::to_owned);
+        let mic_owner_name = mic_owner_id
+            .as_deref()
+            .and_then(|id| self.devices.find_by_id(id).map(|device| device.name));
+
+        let (audio_active, latest_rtc_video, rtc_viewers, rtc_mic_metrics) = {
+            let rtc = self.rtc.lock().unwrap();
+            let audio_active = rtc.values().any(|entry| entry.has_audio);
+            let latest_rtc_video = rtc
+                .iter()
+                .filter(|(_, entry)| entry.has_video)
+                .max_by_key(|(_, entry)| entry.rtc_id)
+                .map(|(device_id, entry)| (device_id.clone(), entry.metrics.clone()));
+            let rtc_viewers = rtc.values().filter(|entry| entry.has_video).count();
+            let rtc_mic_metrics = match &owner {
+                MicOwner::Device {
+                    device_id,
+                    transport: MicTransport::Rtc,
+                    session_id,
+                    ..
+                } => rtc
+                    .get(device_id)
+                    .filter(|entry| entry.rtc_id == *session_id)
+                    .map(|entry| entry.metrics.clone()),
+                _ => None,
+            };
+            (audio_active, latest_rtc_video, rtc_viewers, rtc_mic_metrics)
+        };
+
+        let (latest_ws_video, ws_viewers, ws_mic_metrics) = {
+            let ws = self.ws_media.lock().unwrap();
+            let latest_ws_video = ws
+                .iter()
+                .filter(|(_, entry)| matches!(entry.kind, MediaTicketKind::Video { .. }))
+                .max_by(|(left, _), (right, _)| left.cmp(right))
+                .map(|(_, entry)| (entry.device_id.clone(), entry.metrics.clone()));
+            let ws_viewers = ws
+                .values()
+                .filter(|entry| matches!(entry.kind, MediaTicketKind::Video { .. }))
+                .count();
+            let ws_mic_metrics = match &owner {
+                MicOwner::Device {
+                    device_id,
+                    transport: MicTransport::Ws,
+                    session_id,
+                    ..
+                } => ws
+                    .get(&(device_id.clone(), "mic".to_owned()))
+                    .filter(|entry| entry.epoch == *session_id)
+                    .map(|entry| entry.metrics.clone()),
+                _ => None,
+            };
+            (latest_ws_video, ws_viewers, ws_mic_metrics)
+        };
+
+        let (active_flag, viewer_device, metrics) = match latest_rtc_video {
+            Some((device_id, metrics)) => (true, Some(device_id), Some(metrics)),
+            None => match latest_ws_video {
+                Some((device_id, metrics)) => (true, Some(device_id), Some(metrics)),
+                None => (false, None, None),
+            },
+        };
+        let viewer = viewer_device
+            .as_deref()
+            .and_then(|id| self.devices.find_by_id(id).map(|device| device.name));
+        let video_active = rtc_viewers + ws_viewers > 0;
+        let any_active = video_active || mic_active || audio_active;
+        let mic_metrics = match &owner {
+            MicOwner::Device {
+                transport: MicTransport::Rtc,
+                ..
+            } => rtc_mic_metrics,
+            MicOwner::Device {
+                transport: MicTransport::Ws,
+                ..
+            } => ws_mic_metrics,
+            MicOwner::Free => None,
+        };
         serde_json::json!({
             "available": status.available,
             "video": status.available,
             "audio": audio_available,
-            "mic": mic_available,
+            "mic": mic_supported,
+            "mic_node_state": mic_node_state,
+            "mic_node_detail": mic_node_detail,
+            "mic_active": mic_active,
+            "mic_owner_id": mic_owner_id,
+            "mic_owner_name": mic_owner_name,
+            "mic_standby_count": self.mic_standby_count(),
+            "mic_mode": "takeover",
             "ws_media": true,
             "cursor": cursor_available,
             "codecs": ["h264", "opus"],
@@ -1681,8 +2478,7 @@ impl AppState {
             "capturing": status.capturing,
             "active": active_flag || any_active,
             "video_active": video_active,
-            "mic_active": mic_active,
-            "viewers": rtc.len() + ws.values().filter(|e| matches!(e.kind, MediaTicketKind::Video { .. })).count(),
+            "viewers": rtc_viewers + ws_viewers,
             "viewer": viewer,
             "width": status.width,
             "height": status.height,
@@ -1694,10 +2490,8 @@ impl AppState {
             "connected": metrics.as_ref().map(|m| m.connected.load(Ordering::Relaxed)).unwrap_or(false),
             "frames_sent": metrics.as_ref().map(|m| m.frames_sent.load(Ordering::Relaxed)).unwrap_or(0),
             "bytes_sent": metrics.as_ref().map(|m| m.bytes_sent.load(Ordering::Relaxed)).unwrap_or(0),
-            "mic_packets_received": metrics.as_ref().map(|m| m.mic_packets_received.load(Ordering::Relaxed)).unwrap_or(0)
-                + ws_mic.map(|m| m.metrics.mic_packets_received.load(Ordering::Relaxed)).unwrap_or(0),
-            "mic_bytes_received": metrics.as_ref().map(|m| m.mic_bytes_received.load(Ordering::Relaxed)).unwrap_or(0)
-                + ws_mic.map(|m| m.metrics.mic_bytes_received.load(Ordering::Relaxed)).unwrap_or(0),
+            "mic_packets_received": mic_metrics.as_ref().map(|m| m.mic_packets_received.load(Ordering::Relaxed)).unwrap_or(0),
+            "mic_bytes_received": mic_metrics.as_ref().map(|m| m.mic_bytes_received.load(Ordering::Relaxed)).unwrap_or(0),
         })
     }
 
@@ -1725,9 +2519,26 @@ impl AppState {
             Some(engine) => engine.status(),
             None => AsrStatus {
                 available: false,
-                detail: Some("电脑端未配置本地语音识别".into()),
+                detail: Some(ASR_UNCONFIGURED_DETAIL.into()),
             },
         }
+    }
+
+    /// Wire payload for `config {key:"asr"}` (also broadcast after saving).
+    pub fn asr_config_json(&self) -> serde_json::Value {
+        let status = self.asr_status();
+        serde_json::json!({
+            "available": status.available,
+            "detail": status.detail,
+        })
+    }
+
+    /// Push the current ASR availability to every live control session.
+    pub fn broadcast_asr_config(&self) {
+        self.broadcast(ControlMessage::Config(palmpad_core::Config {
+            key: "asr".into(),
+            value: self.asr_config_json(),
+        }));
     }
 
     /// Start buffering a new utterance, replacing any capture or job the
@@ -2077,6 +2888,60 @@ mod tests {
     }
 
     #[test]
+    fn rtc_config_and_session_check_do_not_deadlock() {
+        let state = state();
+        let device = Device::new("phone", vec![18u8; 32]);
+        let id = device.id.clone();
+        state.devices.insert(device);
+        let (_rx, generation) = state.register_session(&id, &[3u8; 32]);
+        let (cancel, _cancel_rx) = tokio::sync::oneshot::channel();
+        assert!(state.begin_rtc(
+            &id,
+            generation,
+            1,
+            false,
+            true,
+            false,
+            cancel,
+            RtcMetrics::default(),
+        ));
+
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        for index in 0..4 {
+            let state = state.clone();
+            let id = id.clone();
+            let barrier = barrier.clone();
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..3_000 {
+                    if index % 2 == 0 {
+                        // Locks sessions -> rtc (same order as begin_rtc).
+                        assert!(state.rtc_session_current(&id, generation, 1));
+                    } else {
+                        // Used to lock rtc -> ws -> mic_owner -> sessions.
+                        let config = state.rtc_config_json();
+                        assert_eq!(config["active"], serde_json::json!(true));
+                    }
+                }
+                let _ = done_tx.send(index);
+            });
+        }
+        drop(done_tx);
+        barrier.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for _ in 0..4 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero() && done_rx.recv_timeout(remaining).is_ok(),
+                "rtc config/session lock ordering deadlocked"
+            );
+        }
+        state.finish_rtc(&id, 1);
+    }
+
+    #[test]
     fn input_warning_explains_the_wayland_fallback() {
         assert!(input_warning_for("linux-uinput", true).is_none());
         assert!(input_warning_for("linux-x11", false).is_none());
@@ -2318,5 +3183,138 @@ mod tests {
         // Results are scoped per device: one phone cannot replay another
         // phone's committed draft ids.
         assert_eq!(state.result_for("device-2", "id-1"), None);
+    }
+
+    #[test]
+    fn video_grace_is_armed_only_when_enabled_without_a_viewer() {
+        use palmpad_media::video::{SyntheticVideoBackend, VideoConfig};
+        let state = state();
+        let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig::default()));
+        state.configure_video(backend.clone());
+
+        assert!(state.video_grace_deadline().is_none());
+        backend.set_enabled(true);
+        state.update_video_grace();
+        let deadline = state.video_grace_deadline().expect("grace should be armed");
+
+        // Repeated no-viewer updates must not extend the deadline.
+        std::thread::sleep(Duration::from_millis(20));
+        state.update_video_grace();
+        assert_eq!(state.video_grace_deadline(), Some(deadline));
+
+        let (_, generation) = state.register_session("phone", &[7u8; 32]);
+        let (cancel, _rx) = tokio::sync::oneshot::channel();
+        assert!(state.begin_rtc(
+            "phone",
+            generation,
+            1,
+            true,
+            false,
+            false,
+            cancel,
+            Default::default(),
+        ));
+        assert!(state.video_grace_deadline().is_none());
+
+        state.finish_rtc("phone", 1);
+        assert!(state.video_grace_deadline().is_some());
+
+        state.update_video_grace();
+        backend.set_enabled(false);
+        crate::rtc::on_sharing_changed(&state, false);
+        assert!(state.video_grace_deadline().is_none());
+    }
+
+    #[test]
+    fn ws_video_stream_arms_and_clears_video_grace() {
+        use palmpad_media::video::{SyntheticVideoBackend, VideoConfig};
+        let state = state();
+        let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig::default()));
+        state.configure_video(backend.clone());
+        backend.set_enabled(true);
+        state.update_video_grace();
+        assert!(state.video_grace_deadline().is_some());
+
+        let (_, generation) = state.register_session("phone", &[7u8; 32]);
+        let kind = MediaTicketKind::Video {
+            max_fps: 20,
+            max_width: 320,
+            max_height: 240,
+            bitrate_kbps: 500,
+        };
+        state.begin_ws_media("phone", kind.clone(), generation, 1);
+        assert!(state.video_active());
+        assert!(state.video_grace_deadline().is_none());
+
+        state.finish_ws_media("phone", &kind, generation, 1);
+        assert!(!state.video_active());
+        assert!(state.video_grace_deadline().is_some());
+    }
+
+    /// Counts IDR requests so the host-wide coalescing window is observable.
+    struct CountingVideo {
+        enabled: AtomicBool,
+        keyframes: AtomicU64,
+    }
+
+    impl VideoBackend for CountingVideo {
+        fn status(&self) -> VideoStatus {
+            VideoStatus {
+                available: true,
+                enabled: self.enabled.load(Ordering::Relaxed),
+                capturing: self.enabled.load(Ordering::Relaxed),
+                detail: None,
+                width: 1280,
+                height: 720,
+                max_width: 1280,
+                max_height: 720,
+                fps: 30,
+                bitrate_kbps: 2000,
+            }
+        }
+
+        fn set_enabled(&self, enabled: bool) {
+            self.enabled.store(enabled, Ordering::Relaxed);
+        }
+
+        fn frames(
+            &self,
+        ) -> tokio::sync::watch::Receiver<Option<Arc<palmpad_media::video::EncodedVideoFrame>>>
+        {
+            let (_, rx) = tokio::sync::watch::channel(None);
+            rx
+        }
+
+        fn request_keyframe(&self) {
+            self.keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn set_bitrate(&self, _bitrate_kbps: u32) {}
+    }
+
+    #[test]
+    fn keyframe_requests_coalesce_across_lanes() {
+        let state = state();
+        assert!(
+            !state.request_video_keyframe(),
+            "without a backend nothing is requested"
+        );
+
+        let video = Arc::new(CountingVideo {
+            enabled: AtomicBool::new(false),
+            keyframes: AtomicU64::new(0),
+        });
+        state.configure_video(video.clone());
+
+        let start = Instant::now();
+        assert!(state.request_video_keyframe_at(start));
+        // Control-lane `video_keyframe` spam and junk `/ws/media` frames share
+        // one window: neither may force a full IDR encode per message.
+        assert!(!state.request_video_keyframe_at(start + Duration::from_millis(1)));
+        assert!(!state.request_video_keyframe_at(start + Duration::from_millis(499)));
+        assert!(state.request_video_keyframe_at(
+            start + crate::rtc_gate::KEYFRAME_REQUEST_INTERVAL
+        ));
+        assert_eq!(video.keyframes.load(Ordering::Relaxed), 2);
     }
 }

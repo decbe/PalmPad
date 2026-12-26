@@ -10,6 +10,8 @@ import {
   MIC_INSECURE_MESSAGE,
   MIC_UNSUPPORTED_MESSAGE,
   describeMicCaptureError,
+  rememberMicPermission,
+  type MicPermission,
 } from "./micSession";
 
 export interface RtcOfferOptions {
@@ -22,6 +24,8 @@ export interface RtcOfferOptions {
 export interface RtcSignaling {
   requestRtc(offerSdp: string, options?: RtcOfferOptions): Promise<string>;
   stopRtc(requestId?: string): void;
+  reportMicPermission?(state: MicPermission): void;
+  releaseMic?(requestId?: string): void;
 }
 
 export type RtcPhase = "idle" | "starting" | "connecting" | "playing" | "failed" | "closed";
@@ -665,12 +669,20 @@ export class RtcController {
     } catch (cause) {
       if (!isCurrent()) return null;
       const mapped = describeMicCaptureError(cause);
+      if (mapped.code === "mic_permission") {
+        rememberMicPermission("denied");
+        this.signaling?.reportMicPermission?.("denied");
+      }
       throw codedError(mapped.code, mapped.message);
     }
     if (!isCurrent()) {
       stopStreamTracks(stream);
       return null;
     }
+    // A successful capture proves the browser permission is granted; report
+    // it immediately (also refreshes the iOS localStorage fallback).
+    rememberMicPermission("granted");
+    this.signaling?.reportMicPermission?.("granted");
     const audioTracks =
       typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
     const allTracks = stream.getTracks();
@@ -683,6 +695,15 @@ export class RtcController {
       throw codedError("mic_no_device", "没有找到麦克风，请确认手机已连接麦克风");
     }
     return { stream, track };
+  }
+
+  /**
+   * Immediately release the local microphone capture (preemption/off). The
+   * system recording indicator goes dark without waiting for renegotiation.
+   */
+  dropMicCapture(): void {
+    this.stopMicTracks();
+    this.wantMic = false;
   }
 
   /** Stop the local microphone capture; the sender must not keep it live. */
@@ -751,6 +772,7 @@ export class RtcController {
       this.phase === "starting" ||
       this.phase === "connecting" ||
       this.phase === "playing";
+    const hadMic = this.micTrack !== null || this.wantMic;
     this.hostSession = false;
     this.epoch += 1;
     this.cleanupPeer();
@@ -759,6 +781,7 @@ export class RtcController {
     this.wantMic = false;
     if (notifyHost && hadSession) {
       try {
+        if (hadMic) this.signaling?.releaseMic?.();
         this.signaling?.stopRtc();
       } catch {
         // Control lane may already be closed.

@@ -35,13 +35,15 @@ struct FakeSinkState {
 #[derive(Clone, Default)]
 struct FakeVirtualMic {
     sinks: Arc<Mutex<Vec<Arc<Mutex<FakeSinkState>>>>>,
-    available: Arc<AtomicBool>,
+    supported: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    active_epoch: Arc<Mutex<Option<u64>>>,
 }
 
 impl FakeVirtualMic {
     fn ready() -> Self {
         let mic = Self::default();
-        mic.available.store(true, Ordering::Relaxed);
+        mic.supported.store(true, Ordering::Relaxed);
         mic
     }
 
@@ -55,22 +57,69 @@ impl VirtualMic for FakeVirtualMic {
         "fake virtual mic"
     }
 
+    fn supported(&self) -> bool {
+        self.supported.load(Ordering::Relaxed)
+    }
+
     fn available(&self) -> bool {
-        self.available.load(Ordering::Relaxed)
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn node_state(&self) -> palmpad_media::VirtualMicNodeState {
+        use palmpad_media::VirtualMicNodeState as State;
+        if !self.supported() {
+            State::Unsupported
+        } else if self.running.load(Ordering::Relaxed) {
+            State::Running
+        } else {
+            State::Stopped
+        }
+    }
+
+    fn ensure_started(&self) -> Result<(), MediaError> {
+        if !self.supported() {
+            return Err(MediaError::Unsupported);
+        }
+        self.running.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+
+    fn set_active_epoch(&self, epoch: Option<u64>) {
+        *self.active_epoch.lock().unwrap() = epoch;
     }
 
     fn open(&self, format: AudioFormat) -> Result<Box<dyn AudioSink>, MediaError> {
-        if !self.available() {
+        let epoch = self.active_epoch.lock().unwrap().unwrap_or(0);
+        self.open_writer(format, epoch)
+    }
+
+    fn open_writer(
+        &self,
+        format: AudioFormat,
+        epoch: u64,
+    ) -> Result<Box<dyn AudioSink>, MediaError> {
+        if !self.running.load(Ordering::Relaxed) {
             return Err(MediaError::Device("fake virtual mic stopped".into()));
         }
         let state = Arc::new(Mutex::new(FakeSinkState::default()));
         self.sinks.lock().unwrap().push(state.clone());
-        Ok(Box::new(FakeSink { format, state }))
+        Ok(Box::new(FakeSink {
+            format,
+            epoch,
+            active_epoch: self.active_epoch.clone(),
+            state,
+        }))
     }
 }
 
 struct FakeSink {
     format: AudioFormat,
+    epoch: u64,
+    active_epoch: Arc<Mutex<Option<u64>>>,
     state: Arc<Mutex<FakeSinkState>>,
 }
 
@@ -80,6 +129,10 @@ impl AudioSink for FakeSink {
     }
 
     fn write(&mut self, samples: &[i16]) -> Result<(), MediaError> {
+        let active = *self.active_epoch.lock().unwrap();
+        if active != Some(self.epoch) {
+            return Ok(());
+        }
         let mut state = self.state.lock().unwrap();
         if state.stopped {
             return Err(MediaError::Device("fake sink stopped".into()));
@@ -264,7 +317,9 @@ async fn pair(server: &TestServer, keys: &StaticKeypair) -> Paired {
 async fn recv_video_ticket(ws: &mut Ws, rx: &mut LaneCipher) -> ControlMessage {
     loop {
         match recv_lane(ws, rx).await {
-            ControlMessage::Config(_) => continue,
+            ControlMessage::Config(_) | ControlMessage::Ping(_) | ControlMessage::Pong(_) => {
+                continue
+            }
             other => return other,
         }
     }
@@ -456,6 +511,10 @@ async fn ws_video_requires_scope_and_backend() {
     let server = start_server(None, None).await;
     let keys = StaticKeypair::generate().unwrap();
     let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into()])
+        .unwrap();
 
     // No video scope -> permission error.
     send_lane(
@@ -506,6 +565,10 @@ async fn ws_mic_requires_scope_and_available_backend() {
     let server = start_server(None, None).await;
     let keys = StaticKeypair::generate().unwrap();
     let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into()])
+        .unwrap();
 
     send_lane(
         &mut paired.ws,
@@ -784,4 +847,118 @@ async fn closing_control_socket_cancels_ws_media_tickets() {
         server.state.redeem_media_ticket(&ticket.ticket).is_none(),
         "a closed control session must retire its issued media tickets"
     );
+}
+
+#[tokio::test]
+async fn idle_screen_capture_stops_when_the_last_viewer_leaves() {
+    use palmpad_server::video_idle;
+    use std::time::Instant;
+
+    let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig {
+        max_width: 320,
+        max_height: 240,
+        max_fps: 20,
+        bitrate_kbps: 500,
+    }));
+    let server = start_server(Some(backend.clone()), None).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into(), "video".into()])
+        .unwrap();
+
+    server
+        .state
+        .set_video_grace_period(Duration::from_millis(150));
+    let supervisor = tokio::spawn(video_idle::run(server.state.clone()));
+
+    // Phone passively enables capture via VideoStart (WS fallback).
+    send_lane(
+        &mut paired.ws,
+        &mut paired.tx,
+        &ControlMessage::VideoStart(VideoStart {
+            request_id: None,
+            options: None,
+        }),
+    )
+    .await;
+    let _ticket = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
+        ControlMessage::VideoTicket(t) => t,
+        other => panic!("expected video_ticket, got {other:?}"),
+    };
+    assert!(backend.status().enabled);
+    assert!(server.state.video_grace_deadline().is_some());
+
+    // With no /ws/media viewer attached, the supervisor stops capture after
+    // the grace period.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while backend.status().enabled && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!backend.status().enabled, "idle capture should be stopped");
+    assert!(server.state.video_grace_deadline().is_none());
+    assert!(!server.state.video_active());
+
+    supervisor.abort();
+}
+
+#[tokio::test]
+async fn half_open_static_screen_idle_stops() {
+    let backend = Arc::new(SyntheticVideoBackend::new(VideoConfig {
+        max_width: 320,
+        max_height: 240,
+        max_fps: 20,
+        bitrate_kbps: 500,
+    }));
+    let server = start_server(Some(backend.clone()), None).await;
+    server
+        .state
+        .set_ws_heartbeat(Duration::from_millis(40), Duration::from_millis(180));
+    server
+        .state
+        .set_video_grace_periods(Duration::from_millis(50), Duration::from_millis(50));
+    let keys = StaticKeypair::generate().unwrap();
+    let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into(), "video".into()])
+        .unwrap();
+
+    send_lane(
+        &mut paired.ws,
+        &mut paired.tx,
+        &ControlMessage::VideoStart(VideoStart {
+            request_id: None,
+            options: None,
+        }),
+    )
+    .await;
+    let ticket = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
+        ControlMessage::VideoTicket(t) => t,
+        other => panic!("expected video_ticket, got {other:?}"),
+    };
+    assert!(backend.status().enabled);
+    let _media = connect_async(media_url(&server.control_url, &ticket.ticket))
+        .await
+        .unwrap();
+    assert!(server.state.video_active());
+    let supervisor = tokio::spawn(palmpad_server::video_idle::run(server.state.clone()));
+
+    // The browser stops reading both sockets (half-open Wi-Fi) while the
+    // screen stays static. Neither Pong nor media arrives; the server must
+    // expire the control session and idle-stop capture.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline
+        && (backend.status().enabled || !server.state.online_devices().is_empty())
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !backend.status().enabled,
+        "half-open viewer must trigger idle capture stop"
+    );
+    assert!(!server.state.video_active());
+    assert!(server.state.online_devices().is_empty());
+    supervisor.abort();
 }

@@ -71,6 +71,8 @@ export interface ClientHandlers {
   onHistory?: (entries: HistoryItem[]) => void;
   /** The PC pushed `rtc_stop` (sharing stopped, session superseded, revoked). */
   onRtcStop?: (reason: string) => void;
+  /** Another device explicitly took over the phone microphone lease. */
+  onMicPreempted?: (byDeviceId: string, byDeviceName: string) => void;
   /** An `asr_error` arrived outside an `asrStop` wait (while still recording). */
   onAsrError?: (error: { id: string; code: string; message: string }) => void;
 }
@@ -510,10 +512,13 @@ export class PalmpadClient {
     this.sendLane(message);
   }
 
+  /**
+   * Commit a draft to the host. The phone always sends immediately: the old
+   * manual-confirm mode was only a client-side switch and is gone.
+   */
   async commit(
     id: string,
     text: string,
-    autoSend: boolean,
     attachments: string[] = [],
   ): Promise<CommitResult> {
     if (!this.tx) throw new Error("not connected");
@@ -536,7 +541,7 @@ export class PalmpadClient {
       type: "text_commit",
       id,
       text,
-      auto_send: autoSend,
+      auto_send: true,
     };
     // Keep text-only commits byte-identical to the pre-attachment protocol;
     // the host defaults a missing field to an empty list.
@@ -925,6 +930,16 @@ export class PalmpadClient {
 
   stopWsMic(): void {
     this.sendRemote({ type: "mic_stop", request_id: null });
+  }
+
+  /** Report the browser's microphone permission for the lazy PC node gate. */
+  reportMicPermission(state: "granted" | "prompt" | "denied" | "unknown"): void {
+    this.sendRemote({ type: "mic_permission", state });
+  }
+
+  /** Release an active microphone lease immediately (turn off / preempted). */
+  releaseMic(requestId?: string): void {
+    this.sendRemote({ type: "mic_release", request_id: requestId ?? null });
   }
 
   private rejectWsMedia(error: Error): void {
@@ -1329,6 +1344,12 @@ export class PalmpadClient {
       case "rtc_stop":
         this.handlers.onRtcStop?.(String(message.reason ?? "stopped"));
         break;
+      case "mic_preempted":
+        this.handlers.onMicPreempted?.(
+          String(message.by_device_id ?? ""),
+          String(message.by_device_name ?? ""),
+        );
+        break;
       case "text_result": {
         const id = String(message.id);
         const pending = this.pendingText.get(id);
@@ -1506,6 +1527,17 @@ export class PalmpadClient {
       case "config":
         this.applyConfigMessage(message);
         break;
+      case "ping": {
+        // Server liveness probe over the encrypted control lane: answer with a
+        // pong so /ws/control neither times out nor sends protocol pings that
+        // a hidden mobile browser might stall.
+        try {
+          this.sendLane({ type: "pong", t: Number(message.t ?? Date.now()) });
+        } catch {
+          // Send failures surface through the socket error/close path.
+        }
+        break;
+      }
       case "pong":
         if (this.pingSentAt > 0) {
           this.handlers.onLatency?.(Date.now() - this.pingSentAt);

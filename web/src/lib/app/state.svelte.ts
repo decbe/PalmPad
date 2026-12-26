@@ -95,7 +95,6 @@ export class AppState {
   error = $state("");
   notice = $state("");
   text = $state("");
-  autoSend = $state(true);
   latency = $state<number | null>(null);
   token = $state("");
   manualToken = $state("");
@@ -167,7 +166,9 @@ export class AppState {
   appsOpen = $state(false);
   historyOpen = $state(false);
   composerPanel = $state<"keyboard" | null>(null);
-  composerH = $state(198);
+  composerExpanded = $state(false);
+  composerH = $state(112);
+  dictationSeconds = $state(0);
   kbInset = $state(0);
   submitBusy = $state(false);
   coach = $state(false);
@@ -183,6 +184,8 @@ export class AppState {
   audioTransport = $state<AudioTransport | null>(null);
   asrHost = $state<AsrHostStatus | null>(null);
   dictationState = $state<DictationState>("idle");
+  /** After a dictation result or a sent draft, the voice key shows 回车. */
+  enterReady = $state(false);
   rtcStatus = $state<Record<string, unknown> | null>(null);
   micWanted = false;
   micState = $state<PhoneMicState>("off");
@@ -265,7 +268,7 @@ export class AppState {
   canRetry = $derived(this.pendingPairing !== null || this.knownServers.length > 0);
   asrButtonTitle = $derived(
     this.dictationState === "recording"
-      ? "点击停止并识别"
+      ? "点击完成，长按取消"
       : this.dictationState === "transcribing"
         ? "正在识别，点击取消"
         : this.dictationState === "starting"

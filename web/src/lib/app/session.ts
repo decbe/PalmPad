@@ -11,11 +11,27 @@ import * as network from "./network.js";
 import * as connect from "./connect.js";
 import * as wsMedia from "./wsMedia.js";
 import * as rtcMedia from "./rtcMedia.js";
+import { VisibilityVideoController } from "../visibilityVideo";
 import * as composer from "./composer.js";
 import * as input from "./input.js";
 import { setReconnectRunner } from "./network.js";
 
 import { loadServers, migrateLegacy } from "../servers";
+const visibilityVideo = new VisibilityVideoController({
+  isVisible: () =>
+    typeof document === "undefined" || document.visibilityState === "visible",
+  isVideoActive: () => app.videoOpen,
+  stopPlaybackCheck: () => wsMedia.stopWsVideoPlaybackCheck(),
+  resumePlaybackCheck: () => wsMedia.resumeWsVideoPlaybackCheck(),
+  suspendVideo: () => rtcMedia.suspendVideoForBackground(),
+  resumeVideo: () => rtcMedia.resumeVideoAfterBackground(),
+});
+
+/** Forget background-video pause state after deliberate session teardown. */
+export function resetVideoVisibilityPause(): void {
+  visibilityVideo.reset();
+}
+
 export async function startDiscovery(): Promise<void> {
   if (!app.nativeShell) {
     await probeSaved();
@@ -131,8 +147,10 @@ export function onVisibility(): void {
     // tears them down when the page is actually going away.
     app.visibilityResumeAt = 0;
     input.releaseDrag(true);
+    visibilityVideo.onHidden();
     return;
   }
+  visibilityVideo.onVisible();
   const now = Date.now();
   const duplicate = isDuplicateVisibilityResume({
     now,
@@ -188,6 +206,8 @@ export function onVisibility(): void {
 }
 
 export function cancelPairing(): void {
+  resetVideoVisibilityPause();
+  connect.stopMicPermissionWatch();
   app.manualClose = true;
   app.connectAttempt += 1;
   app.attemptStartedAt = 0;
@@ -215,6 +235,8 @@ export function cancelPairing(): void {
 }
 
 export function disconnectSession(): void {
+  resetVideoVisibilityPause();
+  connect.stopMicPermissionWatch();
   app.manualClose = true;
   app.connectAttempt += 1;
   app.attemptStartedAt = 0;
@@ -271,6 +293,8 @@ export function retryFromErrorSheet(): void {
 }
 
 export function switchComputer(): void {
+  resetVideoVisibilityPause();
+  connect.stopMicPermissionWatch();
   app.manualClose = true;
   app.connectAttempt += 1;
   app.attemptStartedAt = 0;
@@ -307,6 +331,8 @@ export function switchComputer(): void {
 }
 
 export function resetPairing(): void {
+  resetVideoVisibilityPause();
+  connect.stopMicPermissionWatch();
   app.manualClose = true;
   app.connectAttempt += 1;
   app.attemptStartedAt = 0;
@@ -379,7 +405,7 @@ export function resetPairing(): void {
 
 export function init(): () => void {
   setReconnectRunner(() => { void connect.reconnectNow(); });
-  shell.applyTheme(app.prefs.theme);
+  shell.applyTheme(app.prefs.theme, app.prefs.accent);
   app.stored = loadState();
   app.knownServers = loadServers();
   if (app.knownServers.length === 0 && app.stored.deviceId && app.stored.serverPublicKey) {
@@ -450,7 +476,7 @@ export function init(): () => void {
       } catch {
         // Nothing to persist.
       }
-    }, 3200);
+    }, 4000);
   }
 
   app.fullscreenSupported = Boolean(
@@ -470,6 +496,8 @@ export function init(): () => void {
   app.networkSignature = readNetworkSignature();
   // Closing or navigating away must release the phone microphone track.
   const onPageHide = () => {
+    resetVideoVisibilityPause();
+    connect.stopMicPermissionWatch();
     app.videoReconnectIntent = false;
     app.videoReconnectPk = "";
     wsMedia.clearWsVideoRetry();
@@ -490,6 +518,8 @@ export function init(): () => void {
       app.connectionChangeTimer = null;
     }
     network.clearReconnect();
+    resetVideoVisibilityPause();
+    connect.stopMicPermissionWatch();
     if (viewportRaf) cancelAnimationFrame(viewportRaf);
     window.removeEventListener("resize", scheduleViewport);
     window.visualViewport?.removeEventListener("resize", scheduleViewport);
