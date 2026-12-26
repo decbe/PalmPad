@@ -297,8 +297,9 @@ fn configure_audio(state: &Arc<AppState>) {
     }
 }
 
-/// Phone → PC virtual microphone (Linux PipeWire source). The source stays
-/// alive while the desktop runs; `PALMPAD_MIC=off` disables it.
+/// Phone → PC virtual microphone (Linux PipeWire source, Windows Steam
+/// Streaming Microphone). The source stays alive while the desktop runs;
+/// `PALMPAD_MIC=off` disables it.
 fn configure_mic(state: &Arc<AppState>) {
     match std::env::var("PALMPAD_MIC").as_deref() {
         Ok("off") | Ok("0") => tracing::info!("virtual microphone disabled (PALMPAD_MIC=off)"),
