@@ -110,6 +110,15 @@ start "" "%~dp0palmpad.exe"
 $launcher = $launcher -replace "`r?`n", "`r`n"
 Set-Content -Path (Join-Path $stage 'PalmPad.cmd') -Value $launcher -Encoding Ascii -NoNewline
 
+# Optional UAC launcher for controlling elevated apps (for example streaming
+# tools that install with requireAdministrator).
+$adminLauncher = @'
+@echo off
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~dp0palmpad.exe' -WorkingDirectory '%~dp0' -Verb RunAs"
+'@
+$adminLauncher = $adminLauncher -replace "`r?`n", "`r`n"
+Set-Content -Path (Join-Path $stage 'PalmPad-Admin.cmd') -Value $adminLauncher -Encoding Ascii -NoNewline
+
 # --- zip -------------------------------------------------------------------
 $zip = Join-Path $outDir "PalmPad_${version}_win64.zip"
 Say "packing $zip"

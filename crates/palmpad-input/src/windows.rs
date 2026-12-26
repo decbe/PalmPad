@@ -143,7 +143,17 @@ impl InputBackend for WindowsBackend {
 
     fn inject_text(&self, text: &str, mode: TextMode) -> Result<(), InputError> {
         match mode {
-            TextMode::Paste => self.paste(text),
+            // Clipboard access can be temporarily held by another app; if the
+            // paste path fails, fall back to direct Unicode typing so voice
+            // dictation still lands instead of being lost.
+            TextMode::Paste => match self.paste(text) {
+                Ok(()) => Ok(()),
+                Err(paste_error) => self.type_unicode(text).map_err(|type_error| {
+                    InputError::Injection(format!(
+                        "paste failed ({paste_error}); unicode fallback failed ({type_error})"
+                    ))
+                }),
+            },
             TextMode::Type | TextMode::Direct => self.type_unicode(text),
         }
     }
@@ -169,9 +179,12 @@ impl InputBackend for WindowsBackend {
         point.y += i32::from(dy);
         unsafe {
             if SetCursorPos(point.x, point.y) == 0 {
+                let error = GetLastError();
+                if error == 5 {
+                    return Err(access_denied_error());
+                }
                 return Err(InputError::Injection(format!(
-                    "SetCursorPos failed: {}",
-                    GetLastError()
+                    "SetCursorPos failed: {error}"
                 )));
             }
         }
@@ -439,7 +452,20 @@ fn send(inputs: &[INPUT]) -> u32 {
 
 fn injection_error() -> InputError {
     let error = unsafe { GetLastError() };
+    if error == 5 {
+        return access_denied_error();
+    }
     InputError::Injection(format!("SendInput failed (GetLastError {error})"))
+}
+
+/// ERROR_ACCESS_DENIED from `SendInput`/`SetCursorPos` means the foreground
+/// window runs at a higher integrity level (UIPI). Give the phone a message it
+/// can act on instead of a bare Win32 error code.
+fn access_denied_error() -> InputError {
+    InputError::Injection(
+        "目标窗口以管理员身份运行，Windows 阻止了普通权限的输入；请以管理员身份运行 PalmPad 后重试"
+            .into(),
+    )
 }
 
 /// Map the protocol's canonical key names to virtual-key codes.

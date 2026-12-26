@@ -614,15 +614,15 @@ async fn handle_frame(
             if !failed {
                 state.remember_result(&device.id, &commit.id, result.clone());
             }
-            state.audit(
-                "text_commit",
-                Some(device),
-                serde_json::json!({
-                    "chars": composed.chars().count(),
-                    "attachments": commit.attachments.len(),
-                    "status": format!("{status:?}").to_lowercase(),
-                }),
-            );
+            let mut detail = serde_json::json!({
+                "chars": composed.chars().count(),
+                "attachments": commit.attachments.len(),
+                "status": format!("{status:?}").to_lowercase(),
+            });
+            if let Some(reason) = result.detail.as_deref() {
+                detail["detail"] = serde_json::Value::String(reason.to_owned());
+            }
+            state.audit("text_commit", Some(device), detail);
             Ok(vec![ControlMessage::TextResult(result)])
         }
         ControlMessage::AppActivate(request) => {

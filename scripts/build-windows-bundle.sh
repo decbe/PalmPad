@@ -88,6 +88,11 @@ cat > "$stage/PalmPad.cmd" <<'LAUNCH'
 set "PALMPAD_WEB_DIR=%~dp0web"
 start "" "%~dp0palmpad.exe"
 LAUNCH
+# Optional UAC launcher for controlling elevated apps (e.g. streaming tools).
+cat > "$stage/PalmPad-Admin.cmd" <<'LAUNCH'
+@echo off
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~dp0palmpad.exe' -WorkingDirectory '%~dp0' -Verb RunAs"
+LAUNCH
 
 zip="$mode_out/PalmPad_${version}_win64.zip"
 say "packing $zip"

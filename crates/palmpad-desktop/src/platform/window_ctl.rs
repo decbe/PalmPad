@@ -348,6 +348,128 @@ pub fn raw_hwnd(window: &gpui::Window) -> Option<isize> {
     }
 }
 
+/// Give a custom-titlebar window resize grips along all four edges.
+///
+/// With `hide_title_bar` GPUI only hit-tests the top edge itself; the other
+/// edges fall to `DefWindowProcW`, whose resize frame sits in the invisible
+/// border outside the client area. A DirectComposition window has no
+/// redirection surface there, so Windows 10 never routes those points to the
+/// window. Returning resize hit codes for points just inside the client edges
+/// makes every side and corner draggable.
+#[cfg(target_os = "windows")]
+pub fn install_resize_borders(window: &gpui::Window) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, IsZoomed, SetWindowLongPtrW, GWLP_WNDPROC,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT,
+        HTTOP, HTTOPLEFT, HTTOPRIGHT, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
+        WM_NCDESTROY, WM_NCHITTEST,
+    };
+
+    type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+    static ORIGINALS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+
+    unsafe extern "system" fn resize_borders_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd as isize;
+        let original = ORIGINALS
+            .get()
+            .and_then(|map| map.lock().ok().and_then(|map| map.get(&key).copied()));
+        let call_original = |msg: u32, wparam: WPARAM, lparam: LPARAM| -> LRESULT {
+            match original {
+                Some(original) => {
+                    let original: Proc = std::mem::transmute(original);
+                    CallWindowProcW(Some(original), hwnd, msg, wparam, lparam)
+                }
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        };
+
+        let result = if msg == WM_NCHITTEST {
+            let result = call_original(msg, wparam, lparam);
+            let hit = result as u32;
+            let is_caption_button = matches!(hit, HTCLOSE | HTMAXBUTTON | HTMINBUTTON);
+            if is_caption_button || IsZoomed(hwnd) != 0 {
+                result
+            } else {
+                let mut client_rect: RECT = std::mem::zeroed();
+                let mut origin = POINT { x: 0, y: 0 };
+                if GetClientRect(hwnd, &mut client_rect) == 0
+                    || ClientToScreen(hwnd, &mut origin) == 0
+                {
+                    result
+                } else {
+                    let x = (lparam as i16) as i32;
+                    let y = ((lparam >> 16) as i16) as i32;
+                    let client_right = origin.x + client_rect.right;
+                    let client_bottom = origin.y + client_rect.bottom;
+                    let dpi = GetDpiForWindow(hwnd);
+                    let band_x = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let band_y = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    if x < origin.x || x >= client_right || y < origin.y || y >= client_bottom {
+                        result
+                    } else {
+                        let left = x - origin.x < band_x;
+                        let right = client_right - 1 - x < band_x;
+                        let top = y - origin.y < band_y;
+                        let bottom = client_bottom - 1 - y < band_y;
+                        let edge = match (left, right, top, bottom) {
+                            (true, _, true, _) => Some(HTTOPLEFT),
+                            (_, true, true, _) => Some(HTTOPRIGHT),
+                            (true, _, _, true) => Some(HTBOTTOMLEFT),
+                            (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                            (true, _, _, _) => Some(HTLEFT),
+                            (_, true, _, _) => Some(HTRIGHT),
+                            (_, _, true, _) => Some(HTTOP),
+                            (_, _, _, true) => Some(HTBOTTOM),
+                            _ => None,
+                        };
+                        edge.map_or(result, |edge| edge as isize)
+                    }
+                }
+            }
+        } else {
+            call_original(msg, wparam, lparam)
+        };
+
+        if msg == WM_NCDESTROY {
+            if let Some(map) = ORIGINALS.get() {
+                if let Ok(mut map) = map.lock() {
+                    map.remove(&key);
+                }
+            }
+        }
+        result
+    }
+
+    let Some(raw) = raw_hwnd(window) else {
+        return;
+    };
+    let map = ORIGINALS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = map.lock() else {
+        return;
+    };
+    if map.contains_key(&raw) {
+        return;
+    }
+    let proc_ptr = resize_borders_proc as *const () as usize as isize;
+    let previous = unsafe { SetWindowLongPtrW(raw as HWND, GWLP_WNDPROC, proc_ptr) };
+    if previous != 0 && previous != proc_ptr {
+        map.insert(raw, previous);
+    }
+}
+
 /// Hide the window passed directly to a close callback. Using the live
 /// `Window` reference avoids re-entering `AnyWindowHandle::update` while
 /// GPUI is already handling that window's close request.
