@@ -10,14 +10,14 @@
       (function () {
         try {
           var prefs = JSON.parse(localStorage.getItem("palmpad.prefs") || "{}") || {};
-          var accents = ["cupertino", "google", "graphite", "iris", "sage", "teal"];
+          var accents = ["cupertino", "graphite", "sage"];
           var theme = prefs.theme === "light" || prefs.theme === "dark" ? prefs.theme : "auto";
           var accent = accents.indexOf(prefs.accent) >= 0 ? prefs.accent : "cupertino";
           var root = document.documentElement;
           if (theme !== "auto") root.setAttribute("data-theme", theme);
           root.setAttribute("data-accent", accent);
           var dark = theme === "dark" || (theme === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-          var bg = dark ? (accent === "google" ? "#111318" : "#0B0B0C") : (accent === "google" ? "#F8F9FA" : "#F5F5F7");
+          var bg = dark ? "#0B0B0C" : "#F5F5F7";
           var meta = document.getElementById("theme-color");
           if (meta) meta.setAttribute("content", bg);
         } catch (e) {}
