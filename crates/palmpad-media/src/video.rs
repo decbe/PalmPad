@@ -521,16 +521,21 @@ mod tests {
         assert!(!backend.status().enabled);
         backend.set_enabled(true);
         let rx = backend.frames();
+        // The producer can advance past seq 0 before a loaded CI thread polls
+        // the watch channel, so wait for the next keyframe (seq 30) instead of
+        // requiring the very first observed frame to be it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut first = None;
-        for _ in 0..100 {
+        while std::time::Instant::now() < deadline {
             if let Some(frame) = rx.borrow().clone() {
-                first = Some(frame);
-                break;
+                if frame.keyframe {
+                    first = Some(frame);
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let first = first.expect("a synthetic frame");
-        assert!(first.keyframe);
+        let first = first.expect("a synthetic keyframe");
         assert!(first.data.starts_with(&[0, 0, 0, 1, 0x67]));
         backend.set_enabled(false);
         assert!(!backend.status().enabled);
