@@ -1,8 +1,11 @@
 //! End-to-end M2 session: a resumable chunked file upload verified with BLAKE3
 //! and scope enforcement over the encrypted control lane.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
@@ -76,11 +79,15 @@ struct TestServer {
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("palmpad-m2-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "palmpad-m2-{tag}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

@@ -5,7 +5,10 @@
 //! Cargo provides the binary path; this file checks the server half.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
@@ -52,12 +55,15 @@ impl InputBackend for NoopInput {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("palmpad-m4-{name}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "palmpad-m4-{name}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

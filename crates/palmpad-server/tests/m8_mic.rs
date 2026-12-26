@@ -3,9 +3,11 @@
 //! receive/decode into the virtual source, and cleanup on stop/replace/revoke.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use futures_util::{SinkExt, StreamExt};
 use palmpad_core::{
@@ -171,12 +173,13 @@ impl Drop for TestServer {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "palmpad-mic-session-{tag}-{}-{nanos}",
+        "palmpad-mic-session-{tag}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
