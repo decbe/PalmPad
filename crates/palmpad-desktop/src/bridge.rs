@@ -45,6 +45,8 @@ pub enum UiEvent {
     RotatePairingFromTray,
     /// Tray menu asked to restart the shell process.
     RestartApp,
+    /// Tray menu asked to exit the shell (distinct from closing the console).
+    QuitFromTray,
 }
 
 pub struct PairingBridge {

@@ -352,6 +352,10 @@ impl DesktopApp {
                     }
                 }
             }
+            UiEvent::QuitFromTray => {
+                save_console_now(cx);
+                cx.quit();
+            }
             UiEvent::DevicesChanged => {
                 if let Some(view) = shell_view(cx) {
                     view.update(cx, |shell, cx| shell.refresh_devices(cx));

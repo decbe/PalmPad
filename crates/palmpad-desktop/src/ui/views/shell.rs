@@ -778,6 +778,13 @@ impl ShellView {
         desktop
             .tray_video_enabled
             .store(video_enabled, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        crate::tray::refresh(
+            online,
+            controlling,
+            video_enabled,
+            desktop.hud_enabled.load(Ordering::SeqCst),
+        );
 
         let pairing_ticking = self.pending_pairing.is_some();
         let changed = pairing_expired
@@ -973,14 +980,14 @@ impl Render for ShellView {
         // un-hittable there).
         #[cfg(target_os = "windows")]
         {
-            return div()
+            div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .bg(p.bg)
                 .text_color(p.ink)
                 .child(self.render_titlebar(&p))
-                .child(div().flex_1().min_h_0().child(shell));
+                .child(div().flex_1().min_h_0().child(shell))
         }
         #[cfg(not(target_os = "windows"))]
         {
