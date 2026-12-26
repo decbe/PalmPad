@@ -913,6 +913,10 @@ fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
             // re-apply the logical minimum once the scale factor is known.
             #[cfg(target_os = "linux")]
             window_ctl::apply_min_size(window, CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT);
+            // The custom title bar extends the client area over the window, so
+            // add resize hit-testing along the other three edges ourselves.
+            #[cfg(target_os = "windows")]
+            window_ctl::install_resize_borders(window);
             window.on_window_should_close(cx, |window, cx| {
                 save_console_from_window(window, cx);
                 let tray_ready = cx
@@ -1009,11 +1013,17 @@ fn open_main_window(
         // from this; GPUI otherwise falls back to the primary monitor and
         // drops a saved rectangle from a secondary one.
         display_id,
+        // On Windows the main window draws its own title bar: a
+        // DirectComposition window has no redirection surface, so Windows 10
+        // never hit-tests the native non-client frame and the caption cannot
+        // be moved, resized, or clicked. With a transparent native title bar
+        // the whole window is client area, so GPUI's own drag/controls work.
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("PalmPad".into()),
-            appears_transparent: false,
+            appears_transparent: cfg!(target_os = "windows"),
             traffic_light_position: None,
         }),
+        app_owns_titlebar_drag: cfg!(target_os = "windows"),
         window_min_size: Some(gpui::size(
             gpui::px(CONSOLE_MIN_WIDTH),
             gpui::px(CONSOLE_MIN_HEIGHT),

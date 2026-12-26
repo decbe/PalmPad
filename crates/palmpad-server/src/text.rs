@@ -157,7 +157,10 @@ impl TextSink for BackendTextSink {
         };
         match result {
             Ok(()) => TextOutcome::Inserted,
-            Err(e) => TextOutcome::Failed(e),
+            Err(e) => {
+                tracing::warn!(device = %device.id, error = %e, "text insertion failed");
+                TextOutcome::Failed(e)
+            }
         }
     }
 

@@ -396,11 +396,16 @@ Output: `target/windows/PalmPad_<version>_win64.zip`, laid out as:
 - `PalmPad/palmpad.exe` — the GPUI shell + in-process server
 - `PalmPad/web/` — the built PWA
 - `PalmPad/PalmPad.cmd` — launcher that points `PALMPAD_WEB_DIR` at `web/`
+- `PalmPad/PalmPad-Admin.cmd` — optional UAC launcher for controlling elevated
+  apps (Windows UIPI blocks input injection from a normal process into an
+  administrator window)
 - `PalmPad/*.dll` — VC++ runtime DLLs copied from the build host when present
 
-The zip is self-contained and needs no installer or UAC elevation. The script
-checks that the zip contains the exe, launcher, PWA index and built assets, and
-prints its SHA-256.
+The release executable uses the Windows GUI subsystem, so launching it does not
+open a persistent console window; logs still go to `%LOCALAPPDATA%\PalmPad\logs`.
+The zip is self-contained and needs no installer or UAC elevation unless the
+target app itself runs elevated. The script checks that the zip contains the
+exe, launcher, PWA index and built assets, and prints its SHA-256.
 
 The Linux cross-compile variant remains available for release automation on
 Linux:

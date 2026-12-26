@@ -962,14 +962,57 @@ impl Render for ShellView {
                 .child(self.render_sidebar(&p, cx))
                 .child(page_column)
         };
-        shell
+        let shell = shell
             .children(revoke_overlay)
             .children(audit_overlays)
-            .children(self.sas_overlay(&p, cx))
+            .children(self.sas_overlay(&p, cx));
+
+        // Windows draws its own title bar so the window keeps native
+        // move/resize/caption controls while the main window uses
+        // DirectComposition (which leaves the native non-client frame
+        // un-hittable there).
+        #[cfg(target_os = "windows")]
+        {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(p.bg)
+                .text_color(p.ink)
+                .child(self.render_titlebar(&p))
+                .child(div().flex_1().min_h_0().child(shell));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            shell
+        }
     }
 }
 
 impl ShellView {
+    #[cfg(target_os = "windows")]
+    fn render_titlebar(&self, p: &Palette) -> impl gpui::IntoElement {
+        use gpui_kit::component::TitleBar;
+
+        TitleBar::new()
+            .bg(p.bg)
+            .border_color(p.line)
+            .text_color(p.ink)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(brand_mark(p, 18.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("PalmPad"),
+                    ),
+            )
+    }
+
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         // Three quiet semantic groups instead of a flat wall of rows.
         let groups: [(&'static str, &[Tab]); 3] = [
