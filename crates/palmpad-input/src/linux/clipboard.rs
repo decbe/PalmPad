@@ -112,8 +112,13 @@ fn run(binary: &str, args: &[&str], stdin: Option<&str>) -> InputResult<Vec<u8>>
             .stdin
             .take()
             .ok_or_else(|| InputError::Clipboard("stdin unavailable".into()))?;
-        pipe.write_all(text.as_bytes())
-            .map_err(|e| InputError::Clipboard(format!("{binary}: {e}")))?;
+        if let Err(error) = pipe.write_all(text.as_bytes()) {
+            // The helper may close stdin while exiting (or after forking the
+            // selection daemon); that is not a write failure if it exits well.
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(InputError::Clipboard(format!("{binary}: {error}")));
+            }
+        }
         drop(pipe);
     }
 
