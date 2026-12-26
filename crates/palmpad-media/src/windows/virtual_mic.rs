@@ -700,6 +700,10 @@ impl VirtualMic for SteamVirtualMic {
         "steam-streaming-microphone (WASAPI)"
     }
 
+    fn supported(&self) -> bool {
+        true
+    }
+
     fn node_state(&self) -> VirtualMicNodeState {
         let state = self.pump.node_state.load(Ordering::Acquire);
         match state {
