@@ -224,11 +224,35 @@ pub fn segmented<T: 'static>(
     cx: &mut gpui::Context<T>,
     on_pick: fn(&mut T, &'static str, &mut gpui::Context<T>),
 ) -> gpui::AnyElement {
+    segmented_with_fill(id, options, p, cx, on_pick, false)
+}
+
+/// Like [`segmented`], but stretches across the full container width with
+/// every option sharing the width equally.
+pub fn segmented_fill<T: 'static>(
+    id: &'static str,
+    options: &[(&'static str, &'static str, bool)],
+    p: &Palette,
+    cx: &mut gpui::Context<T>,
+    on_pick: fn(&mut T, &'static str, &mut gpui::Context<T>),
+) -> gpui::AnyElement {
+    segmented_with_fill(id, options, p, cx, on_pick, true)
+}
+
+fn segmented_with_fill<T: 'static>(
+    id: &'static str,
+    options: &[(&'static str, &'static str, bool)],
+    p: &Palette,
+    cx: &mut gpui::Context<T>,
+    on_pick: fn(&mut T, &'static str, &mut gpui::Context<T>),
+    fill: bool,
+) -> gpui::AnyElement {
     let mut group = div()
         .flex()
         .flex_row()
         .items_center()
-        .flex_wrap()
+        .when(!fill, |group| group.flex_wrap())
+        .when(fill, |group| group.w_full())
         .gap(px(2.))
         .p(px(3.))
         .rounded(px(RADIUS_MD))
@@ -244,6 +268,7 @@ pub fn segmented<T: 'static>(
                 .py(px(6.))
                 .rounded(px(RADIUS_SM))
                 .text_size(px(TEXT_BODY))
+                .when(fill, |option| option.flex_1().flex().justify_center())
                 .when(*active, |option| {
                     option
                         .bg(p.surface)
