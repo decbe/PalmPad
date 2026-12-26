@@ -85,7 +85,8 @@ pub fn web_dir(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
 /// keeps `web/` directly next to the exe. Both the deb and the AppImage put
 /// the executable in `usr/bin` and the PWA in `usr/lib/PalmPad/web`, which is
 /// `/usr/lib/PalmPad` for a deb and `<AppDir>/usr/lib/PalmPad` inside an
-/// AppImage.
+/// AppImage. A macOS `.app` puts the executable in `Contents/MacOS` and the
+/// PWA in `Contents/Resources/web`.
 pub fn installed_resource_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(resource_dir_for(exe.parent()?))
@@ -94,6 +95,8 @@ pub fn installed_resource_dir() -> Option<PathBuf> {
 fn resource_dir_for(exe_dir: &Path) -> PathBuf {
     if has_index(&exe_dir.join("web")) {
         exe_dir.to_path_buf()
+    } else if has_index(&exe_dir.join("../Resources/web")) {
+        exe_dir.join("../Resources")
     } else {
         exe_dir.join("../lib/PalmPad")
     }
@@ -715,6 +718,22 @@ mod tests {
             resolve_web_dir(None, Some(resource)),
             Some(exe_dir.join("web"))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_macos_app_bundle_resources_dir_is_found() {
+        // A macOS .app keeps the executable in Contents/MacOS and the PWA in
+        // Contents/Resources/web.
+        let root = temp_dir("macos-resources");
+        let exe_dir = root.join("PalmPad.app/Contents/MacOS");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        with_index(&root.join("PalmPad.app/Contents/Resources/web"));
+        let resource = super::resource_dir_for(&exe_dir);
+        assert_eq!(resource, exe_dir.join("../Resources"));
+        let found = resolve_web_dir(None, Some(resource)).expect("bundle web dir");
+        assert!(found.ends_with("Resources/web"), "{}", found.display());
+        assert!(found.join("index.html").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 

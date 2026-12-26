@@ -47,17 +47,23 @@ sudo apt install ./palm-pad_*.deb
 
 On Wayland, input injection needs `uinput`; the deb package configures it automatically. When running from source, see [Linux input setup](docs/linux-input.md).
 
+**Windows:** download `PalmPad_*_win64.zip` from Releases (or the package workflow artifacts), extract it, and run `PalmPad.cmd`.
+
+**macOS (Apple Silicon):** download `PalmPad_*_arm64.dmg` from Releases (or the package workflow artifacts), drag PalmPad to Applications, then right-click → Open on first launch (ad-hoc signed, not notarized).
+
 **From source:**
 
 ```bash
 git clone https://github.com/decbe/PalmPad.git
 cd PalmPad
 cargo build --release -p palmpad-desktop
-# Or build the full bundle (deb + AppImage):
-scripts/build-bundle.sh deb
+# Or build the full bundle:
+scripts/build-bundle.sh deb          # Linux .deb
+scripts/build-windows-bundle.ps1     # Windows zip (PowerShell on Windows)
+scripts/build-macos-bundle.sh        # macOS .app/.dmg (on macOS)
 ```
 
-See [packaging.md](docs/packaging.md) for Windows/macOS status and bundle verification.
+See [packaging.md](docs/packaging.md) for bundle build and verification details on all platforms.
 
 ### 2. Pair your phone
 

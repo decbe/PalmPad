@@ -19,7 +19,8 @@ use crate::ui::components::{
 use crate::ui::layout::{Layout, MAX_CONTENT, SIDEBAR_WIDTH};
 use crate::ui::motion::reveal;
 use crate::ui::theme::{
-    mono_font_family, palette, AccentTheme, Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_HINT,
+    mono_font_family, palette, AccentTheme, Palette, RADIUS_MD, RADIUS_SM, TEXT_BADGE, TEXT_BODY,
+    TEXT_HINT,
 };
 use std::sync::atomic::Ordering;
 
@@ -1083,14 +1084,14 @@ impl ShellView {
                 div()
                     .v_flex()
                     .gap_2()
-                    .px(px(16.))
+                    .px(px(12.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .px(px(4.))
+                            .px(px(12.))
                             .child(div().size(px(8.)).rounded_full().bg(if self.running {
                                 p.ok
                             } else {
@@ -1103,7 +1104,7 @@ impl ShellView {
                                     .child(ready_text),
                             ),
                     )
-                    .child(self.render_theme_picker()),
+                    .child(self.render_theme_picker(p)),
             )
             .into_any_element()
     }
@@ -1270,14 +1271,39 @@ impl ShellView {
     /// current appearance as text ("外观 · 浅色") so the entry is discoverable.
     /// It sits at the very bottom of the sidebar, so the menu opens upward
     /// (bottom-left anchored) instead of running off the bottom edge.
-    fn render_theme_picker(&self) -> gpui::AnyElement {
+    fn render_theme_picker(&self, p: &Palette) -> gpui::AnyElement {
         Popover::new("theme-menu")
             .anchor(Anchor::BottomLeft)
             .trigger(
                 gpui_kit::component::button::Button::new("theme-toggle")
                     .ghost()
-                    .icon(IconName::Palette)
-                    .label(format!("外观 · {}", self.theme_pref.label())),
+                    .w_full()
+                    .h(px(38.))
+                    .px(px(12.))
+                    .rounded(px(RADIUS_MD))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(TEXT_BODY))
+                            .text_color(p.ink_2)
+                            .child(
+                                div()
+                                    .w(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        gpui_kit::component::Icon::new(IconName::Palette)
+                                            .size(px(16.))
+                                            .text_color(p.ink_2),
+                                    ),
+                            )
+                            .child(format!("外观 · {}", self.theme_pref.label())),
+                    ),
             )
             .content(|_, _, cx| theme_menu(cx))
             .into_any_element()

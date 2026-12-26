@@ -360,6 +360,8 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
     if let Some(ca_url) = ca_url {
         let steps = div()
             .v_flex()
+            .w_full()
+            .min_w_0()
             .gap_1()
             .child(
                 div()
@@ -387,6 +389,8 @@ fn pairing_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette)
                     .mt(px(4.))
                     .flex()
                     .flex_row()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .gap_2()
                     .child(
