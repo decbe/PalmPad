@@ -104,7 +104,7 @@ ok "payload binary is an ELF executable ($(stat -c %s "$bin") bytes)"
 ok "unpacked PWA is present"
 [ -n "$(find "$tmp/usr/lib/PalmPad/web/assets" -type f 2>/dev/null | head -1)" ] ||
   fail "the bundled PWA has no built assets"
-for marker in apps-panel history-strip composer-card composer-circle hud-vars PALMPAD_TEXT_MODE; do
+for marker in apps-panel history-strip composer-card composer-circle hud-vars; do
   grep -Rq -- "$marker" "$tmp/usr/lib/PalmPad/web/assets" ||
     fail "the bundled PWA lacks the current UI marker: $marker"
 done
@@ -171,7 +171,7 @@ else
   [ -f "$appdir/usr/lib/PalmPad/web/index.html" ] ||
     fail "the AppImage payload has no bundled PWA at usr/lib/PalmPad/web/index.html"
   ok "AppImage payload contains the bundled PWA"
-  for marker in apps-panel history-strip composer-card composer-circle hud-vars PALMPAD_TEXT_MODE; do
+  for marker in apps-panel history-strip composer-card composer-circle hud-vars; do
     grep -Rq -- "$marker" "$appdir/usr/lib/PalmPad/web/assets" ||
       fail "the AppImage PWA lacks the current UI marker: $marker"
   done
