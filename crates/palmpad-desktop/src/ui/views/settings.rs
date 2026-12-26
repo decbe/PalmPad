@@ -271,10 +271,7 @@ fn asr_api_card(
     p: &Palette,
     layout: &crate::ui::layout::Layout,
 ) -> gpui::AnyElement {
-    let saved = cx
-        .global::<crate::app::DesktopApp>()
-        .shell
-        .asr_config();
+    let saved = cx.global::<crate::app::DesktopApp>().shell.asr_config();
     let status = cx
         .global::<crate::app::DesktopApp>()
         .shell
@@ -341,10 +338,18 @@ fn asr_api_card(
         .grid()
         .grid_cols(cols)
         .gap_3()
-        .child(field("接口地址", shell.asr_base_url.as_ref().unwrap(), false))
+        .child(field(
+            "接口地址",
+            shell.asr_base_url.as_ref().unwrap(),
+            false,
+        ))
         .child(field("模型", shell.asr_model.as_ref().unwrap(), false))
         .child(field("API Key", shell.asr_api_key.as_ref().unwrap(), true))
-        .child(field("语言（可选）", shell.asr_language.as_ref().unwrap(), false));
+        .child(field(
+            "语言（可选）",
+            shell.asr_language.as_ref().unwrap(),
+            false,
+        ));
 
     let clear = Button::new("asr-clear")
         .label("清空配置")
@@ -425,10 +430,7 @@ fn asr_api_card(
         .into_any_element()
 }
 
-fn read_asr_input(
-    input: &Option<gpui::Entity<InputState>>,
-    cx: &Context<ShellView>,
-) -> String {
+fn read_asr_input(input: &Option<gpui::Entity<InputState>>, cx: &Context<ShellView>) -> String {
     input
         .as_ref()
         .map(|input| input.read(cx).value().to_string())

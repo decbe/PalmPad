@@ -3312,9 +3312,7 @@ mod tests {
         // one window: neither may force a full IDR encode per message.
         assert!(!state.request_video_keyframe_at(start + Duration::from_millis(1)));
         assert!(!state.request_video_keyframe_at(start + Duration::from_millis(499)));
-        assert!(state.request_video_keyframe_at(
-            start + crate::rtc_gate::KEYFRAME_REQUEST_INTERVAL
-        ));
+        assert!(state.request_video_keyframe_at(start + crate::rtc_gate::KEYFRAME_REQUEST_INTERVAL));
         assert_eq!(video.keyframes.load(Ordering::Relaxed), 2);
     }
 }

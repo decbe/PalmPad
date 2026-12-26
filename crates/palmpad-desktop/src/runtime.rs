@@ -312,9 +312,8 @@ fn configure_mic(state: &Arc<AppState>) {
 /// PC → phone speech recognition through the OpenAI-compatible API saved in
 /// `<data>/asr.json`; an empty config leaves the lane clearly disabled.
 fn configure_asr(state: &Arc<AppState>, data_dir: &Path) {
-    let config = palmpad_server::AsrApiConfig::load(
-        &data_dir.join(palmpad_server::AsrApiConfig::FILE_NAME),
-    );
+    let config =
+        palmpad_server::AsrApiConfig::load(&data_dir.join(palmpad_server::AsrApiConfig::FILE_NAME));
     match palmpad_server::engine_for_config(&config) {
         Ok(engine) => {
             tracing::info!(model = %config.model, "ASR API ready");
