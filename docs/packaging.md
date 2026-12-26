@@ -1,19 +1,36 @@
-# Packaging the desktop shell (Linux)
+# Packaging the desktop shell
 
-The pure-Rust GPUI shell in `crates/palmpad-desktop` is packaged into a Debian
-package and an AppImage. Both contain the single shell binary (which owns the
-in-process PalmPad server and the native console window), the desktop entry
-and icons, and the built PWA (`web/dist`) that the server serves to phones.
+The pure-Rust GPUI shell in `crates/palmpad-desktop` is packaged for all three
+desktop platforms:
 
-There is no GTK or WebKitGTK dependency: the console is drawn by GPUI (wgpu)
-and the phone page is served over HTTP by the in-process server. The only
-system libraries are the X11/Wayland/xkbcommon stack, fontconfig/freetype,
+- **Linux**: Debian package and AppImage (`scripts/build-bundle.sh`).
+- **Windows**: portable x64 zip (`scripts/build-windows-bundle.ps1` on Windows,
+  or `scripts/build-windows-bundle.sh` cross-compiled from Linux).
+- **macOS**: `.app` bundle, DMG and zip (`scripts/build-macos-bundle.sh` on
+  macOS).
+
+Every package contains the single shell binary (which owns the in-process
+PalmPad server and the native console window) and the built PWA (`web/dist`)
+that the server serves to phones, plus the platform launcher/icon/metadata.
+
+The GitHub Actions workflow [`.github/workflows/package.yml`](../.github/workflows/package.yml)
+builds all of them remotely. Pushes to `develop`/`main` and `v*` tags, plus
+manual `workflow_dispatch` runs, upload one artifact per platform
+(`PalmPad-linux-x86_64`, `PalmPad-windows-x64`, `PalmPad-macos-<arch>`). A `v*`
+tag also publishes those files on a GitHub Release. The workflow is not
+code-signed or notarized: the macOS app is ad-hoc signed, and Windows uses the
+portable zip.
+
+The Linux section below covers the Debian/AppImage payload and its detailed
+verification; the [Windows and macOS](#windows-and-macos-packages) section
+covers the native bundles.
+
+There is no GTK or WebKitGTK dependency on Linux: the console is drawn by GPUI
+(wgpu) and the phone page is served over HTTP by the in-process server. The
+only system libraries are the X11/Wayland/xkbcommon stack, fontconfig/freetype,
 libopus (audio encode) and PipeWire (screen capture and system audio).
 
-Windows (MSI/NSIS) and macOS (DMG/app) bundles are not built by this workspace;
-see [Other platforms](#other-platforms).
-
-## Prerequisites
+## Linux prerequisites
 
 On a Debian/Ubuntu host:
 
@@ -87,25 +104,28 @@ build does not need the download.
 - **macOS**: video capture uses ScreenCaptureKit (macOS 12.3+) and VideoToolbox
   H.264; system audio uses a separate ScreenCaptureKit audio stream (macOS
   13+). Both require the user to grant **Screen Recording** in System Settings →
-  Privacy & Security. The bundle needs `NSScreenCaptureUsageDescription`; merge
-  `crates/palmpad-desktop/macos/Info.plist` into the app's Info.plist. Running the
-  unpackaged binary from Terminal inherits Terminal's Screen Recording grant.
+  Privacy & Security. `scripts/build-macos-bundle.sh` copies
+  `crates/palmpad-desktop/macos/Info.plist` into the app bundle; it includes
+  `NSScreenCaptureUsageDescription`, `NSLocalNetworkUsageDescription` and
+  `NSBonjourServices`. Running the unpackaged binary from Terminal inherits
+  Terminal's Screen Recording grant.
   `build.rs` compiles `media/native/macos_capture.m` with `cc` and links the
   ScreenCaptureKit/VideoToolbox/CoreMedia/CoreVideo/CoreGraphics/CoreAudio
   frameworks; OpenH264 remains the software fallback.
 - **Windows**: screen video uses DXGI Desktop Duplication (GDI BitBlt fallback)
   and Media Foundation H.264 (hardware MFT preferred, OpenH264 fallback); system
   audio uses WASAPI loopback on the default render endpoint. It needs an
-  interactive desktop session (not session 0 / a service) and no extra runtime
-  DLLs beyond the system libraries. `PALMPAD_VIDEO_DISPLAY` selects a monitor
-  index or `\\.\DISPLAYn`; `PALMPAD_VIDEO` / `PALMPAD_AUDIO` keep their
+  interactive desktop session (not session 0 / a service). The native zip ships
+  the VC++ runtime DLLs next to `palmpad.exe` so it runs without installing the
+  redistributable. `PALMPAD_VIDEO_DISPLAY` selects a monitor index or
+  `\\.\DISPLAYn`; `PALMPAD_VIDEO` / `PALMPAD_AUDIO` keep their
   `off|synthetic` overrides.
 - Both platforms can be probed without a phone using
   `cargo run -p palmpad-media --features video,audio --example capture_probe`
   (prints backend status, a few audio frames' peak level, and writes captured
   Annex-B H.264 to `palmpad_capture_probe.h264`).
 
-## Build
+## Linux build
 
 One reproducible command builds the PWA first, then both installers:
 
@@ -358,16 +378,96 @@ until the GPUI shell passes full field acceptance with a real phone. Its
 `npm run bundle` / `npm run verify` pipeline is deprecated; use
 `scripts/build-bundle.sh` and `scripts/verify-bundle.sh` from the repo root.
 
+## Windows and macOS packages
+
+### Windows
+
+Build on a Windows host with Rust (MSVC toolchain), Node 20+, and the Windows
+SDK (`fxc.exe` compiles GPUI's D3D11 shaders):
+
+```powershell
+scripts\build-windows-bundle.ps1
+# or reuse an existing web/dist:
+scripts\build-windows-bundle.ps1 -SkipWeb
+```
+
+Output: `target/windows/PalmPad_<version>_win64.zip`, laid out as:
+
+- `PalmPad/palmpad.exe` — the GPUI shell + in-process server
+- `PalmPad/web/` — the built PWA
+- `PalmPad/PalmPad.cmd` — launcher that points `PALMPAD_WEB_DIR` at `web/`
+- `PalmPad/*.dll` — VC++ runtime DLLs copied from the build host when present
+
+The zip is self-contained and needs no installer or UAC elevation. The script
+checks that the zip contains the exe, launcher, PWA index and built assets, and
+prints its SHA-256.
+
+The Linux cross-compile variant remains available for release automation on
+Linux:
+
+```bash
+scripts/build-windows-bundle.sh [--skip-web]
+```
+
+It requires `rustup target add x86_64-pc-windows-gnu`, mingw-w64 + llvm-windres,
+a `GPUI_SHADERS_DIR` directory with the `.cso` shaders from a Windows build,
+and an Opus static library at `OPUS_LIB_DIR`. The GitHub Actions workflow uses
+the native Windows script instead.
+
+### macOS
+
+Build on macOS (Apple Silicon or Intel; the binary matches the host
+architecture) with Xcode Command Line Tools, Rust, Node 20+, and Opus:
+
+```bash
+brew install opus
+scripts/build-macos-bundle.sh
+# or reuse an existing web/dist:
+scripts/build-macos-bundle.sh --skip-web
+```
+
+Outputs under `target/macos/`:
+
+| Artifact | Path |
+|---|---|
+| App bundle | `target/macos/PalmPad.app` |
+| Disk image | `target/macos/PalmPad_<version>_<arch>.dmg` |
+| Zipped app | `target/macos/PalmPad_<version>_<arch>.zip` |
+
+The bundle keeps the binary in `Contents/MacOS/palmpad-desktop`, the PWA in
+`Contents/Resources/web`, the icon in `Contents/Resources/AppIcon.icns`, and
+`crates/palmpad-desktop/macos/Info.plist` (including
+`NSScreenCaptureUsageDescription`, `NSLocalNetworkUsageDescription` and
+`NSBonjourServices`) in `Contents/Info.plist`. The build script updates the
+version keys, verifies the plist and payload, ad-hoc signs the bundle, checks
+the signature, and verifies the DMG. The app is not notarized; on first launch
+use right-click → Open (or System Settings → Privacy & Security → Open Anyway).
+
+## Remote builds (GitHub Actions)
+
+`.github/workflows/package.yml` runs on pushes to `develop`/`main`, on `v*`
+tags, and on manual `workflow_dispatch`:
+
+| Job | Runner | Artifact |
+|---|---|---|
+| Linux | `ubuntu-latest` | `PalmPad-linux-x86_64` (`.deb`, `.AppImage`, checksums) |
+| Windows | `windows-latest` | `PalmPad-windows-x64` (`PalmPad_*_win64.zip`, checksum) |
+| macOS | `macos-latest` | `PalmPad-macos-ARM64` (`.dmg`, `.zip`, checksum) |
+
+Each platform job builds the PWA and the release binary itself. Pushing a `v*`
+tag also publishes all artifacts on the GitHub Release for that tag.
+
 ## Other platforms
 
-The GPUI shell uses GPUI's cross-platform windowing API, but the HUD X11
-surgery, the ksni tray and the Linux packaging are Linux-specific. Platform
-input backends stay in `palmpad-input`. A Windows/macOS console bundle is not
-configured here.
+The GPUI shell uses GPUI's cross-platform windowing API. Platform input
+backends stay in `palmpad-input`; Windows and macOS bundles are built by the
+scripts and workflow above. The HUD's X11 window surgery and the ksni tray
+remain Linux-specific and degrade gracefully elsewhere.
 
 ## Not done
 
-- Desktop code signing and notarization (no certificates).
+- Desktop code signing/notarization certificates (macOS is ad-hoc signed only;
+  Windows is a portable zip rather than a signed MSI/NSIS installer).
 - An updater (needs a signed update feed and keys).
 - iOS distribution: no build here (needs macOS + Xcode).
 - Play Store publishing: a signed Android release now exists at

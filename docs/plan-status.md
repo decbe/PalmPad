@@ -7,11 +7,13 @@ built and exercised is marked as missing or blocked.
 ## Scope decision (2026-12-10)
 
 This round is narrowed to the Linux + phone/PWA + HTML path. iOS shell, desktop
-tray, real ASR engines, signing/updater, Windows/macOS installers and
-Android/iOS release distribution remain blocked because the required resources
-are not available (macOS + Xcode, the tray secret, ASR models or cloud keys,
-signing certificates/update feed). They are documented below but out of scope
-until those resources exist; no deployment is performed from this workspace.
+tray, real ASR engines, code signing/notarization, the updater and Android/iOS
+release distribution remain blocked because the required resources are not
+available (macOS + Xcode, the tray secret, ASR models or cloud keys, signing
+certificates/update feed). Windows and macOS console packages are now built by
+the packaging workflow and scripts in [packaging.md](packaging.md), but remain
+ad-hoc/unsigned. They are documented below but out of scope until those
+resources exist; no deployment is performed from this workspace.
 
 ## Phone client consolidation (2026-12-10, protocol v2)
 

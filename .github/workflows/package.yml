@@ -1,0 +1,130 @@
+name: package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop, main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libx11-dev \
+            libxcb1-dev \
+            fakeroot
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+      - name: Build Linux packages
+        run: scripts/build-bundle.sh
+      - name: Verify Linux packages
+        run: scripts/verify-bundle.sh
+      - name: Write checksums
+        run: |
+          cd target
+          sha256sum debian/palm-pad_*.deb appimage/PalmPad_*.AppImage > checksums-linux.txt
+          cat checksums-linux.txt
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: PalmPad-linux-x86_64
+          path: |
+            target/debian/palm-pad_*.deb
+            target/appimage/PalmPad_*.AppImage
+            target/checksums-linux.txt
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows package
+        shell: pwsh
+        run: ./scripts/build-windows-bundle.ps1
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem target/windows/PalmPad_*.zip | Select-Object -First 1
+          if (-not $zip) { throw "no Windows zip produced" }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip.FullName).Hash.ToLower()
+          "$hash  $($zip.Name)" | Set-Content target/windows/checksums-windows.txt -Encoding ascii
+          Get-Content target/windows/checksums-windows.txt
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: PalmPad-windows-x64
+          path: |
+            target/windows/PalmPad_*.zip
+            target/windows/checksums-windows.txt
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install macOS build dependencies
+        run: brew install opus
+      - name: Build macOS package
+        run: bash scripts/build-macos-bundle.sh
+      - name: Write checksums
+        run: |
+          cd target/macos
+          shasum -a 256 PalmPad_*.dmg PalmPad_*.zip > checksums-macos.txt
+          cat checksums-macos.txt
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: PalmPad-macos-${{ runner.arch }}
+          path: |
+            target/macos/PalmPad_*.dmg
+            target/macos/PalmPad_*.zip
+            target/macos/checksums-macos.txt
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

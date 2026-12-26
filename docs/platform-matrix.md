@@ -65,7 +65,10 @@ supported.
   service/session-0 capture is not supported. Implemented in
   `palmpad-media/src/windows/`; cross-compiles for
   `x86_64-pc-windows-gnu` and still needs a live Windows desktop run.
-- Packaging: MSI or NSIS; WebView2 is required for the Tauri shell.
+- Packaging: portable x64 zip (`scripts/build-windows-bundle.ps1`, or
+  `scripts/build-windows-bundle.sh` cross-compiled from Linux); the GitHub
+  Actions package workflow uploads it as an artifact. MSI/NSIS installers and
+  code signing are not configured.
 - Tray: the shell uses Tauri's cross-platform tray API (notification area);
   closing/minimising hides the window while the server keeps running. This
   path is compile-checked only until a Windows host runs it.
@@ -89,7 +92,9 @@ supported.
   `palmpad-media/src/macos/` plus `native/macos_capture.m`; the Rust side
   type-checks, while the Objective-C bridge still needs a real macOS build.
 - Mic requires `NSMicrophoneUsageDescription`.
-- Packaging: signed and notarized DMG; TestFlight/Ad Hoc for the phone app.
+- Packaging: ad-hoc signed `.app`/`.dmg` (`scripts/build-macos-bundle.sh`, or
+  the GitHub Actions package workflow); not notarized. TestFlight/Ad Hoc is
+  for the phone app.
 - Tray: a menu-bar item using the same Tauri tray API; close/minimise hides
   the window and keeps the server resident. Compile-checked only for now.
 - Status: `palmpad-input/src/macos.rs` implements CGEvent keys/pointer/wheel,

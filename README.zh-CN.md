@@ -46,17 +46,23 @@ sudo apt install ./palm-pad_*.deb
 
 Wayland 下的输入注入需要 `uinput`，deb 包会自动配置。从源码运行时参见 [Linux 输入设置](docs/linux-input.md)。
 
+**Windows：** 从 Releases（或 package workflow 的 Artifacts）下载 `PalmPad_*_win64.zip`，解压后运行 `PalmPad.cmd`。
+
+**macOS（Apple Silicon）：** 从 Releases（或 package workflow 的 Artifacts）下载 `PalmPad_*_arm64.dmg`，打开后把 PalmPad 拖入“应用程序”；首次启动请右键 → 打开（仅 ad-hoc 签名，未公证）。
+
 **从源码构建：**
 
 ```bash
 git clone https://github.com/decbe/PalmPad.git
 cd PalmPad
 cargo build --release -p palmpad-desktop
-# 或构建完整安装包（deb + AppImage）：
-scripts/build-bundle.sh deb
+# 或构建完整安装包：
+scripts/build-bundle.sh deb          # Linux .deb
+scripts/build-windows-bundle.ps1     # Windows zip（在 Windows PowerShell 运行）
+scripts/build-macos-bundle.sh        # macOS .app/.dmg（在 macOS 运行）
 ```
 
-Windows/macOS 状态与安装包校验见 [packaging.md](docs/packaging.md)。
+各平台安装包的构建与校验见 [packaging.md](docs/packaging.md)。
 
 ### 2. 配对手机
 
