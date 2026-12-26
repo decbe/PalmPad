@@ -149,31 +149,33 @@ mod tests {
         assert_eq!(config_json(true, None)["detail"], Value::Null);
     }
 
+    fn transfer_root(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("palmpad-attachments-{tag}"))
+    }
+
     #[test]
     fn accepts_paths_inside_the_transfer_root() {
-        let root = Path::new("/home/me/Downloads/PalmPad");
-        assert!(validate(
-            &[
-                "/home/me/Downloads/PalmPad/a.png".into(),
-                "/home/me/Downloads/PalmPad/b (1).jpg".into(),
-            ],
-            root
-        )
-        .is_ok());
+        let root = transfer_root("accept");
+        let paths = vec![
+            root.join("a.png").to_string_lossy().into_owned(),
+            root.join("b (1).jpg").to_string_lossy().into_owned(),
+        ];
+        assert!(validate(&paths, &root).is_ok());
     }
 
     #[test]
     fn rejects_paths_outside_or_relative_to_the_root() {
-        let root = Path::new("/home/me/Downloads/PalmPad");
-        for path in [
-            "/etc/passwd",
-            "/home/me/Downloads/PalmPad/../secret.txt",
-            "Downloads/PalmPad/a.png",
-            "/home/me/Downloads/PalmPad",
-            "/home/me/Downloads/PalmPadX/a.png",
-        ] {
+        let root = transfer_root("reject");
+        let outside = transfer_root("outside").join("passwd");
+        let traversal = root.join("..").join("secret.txt");
+        let relative = std::path::PathBuf::from("Downloads/PalmPad/a.png");
+        let sibling = root
+            .with_file_name("palmpad-attachments-other")
+            .join("a.png");
+        for path in [outside, traversal, relative, root.clone(), sibling] {
+            let path = path.to_string_lossy().into_owned();
             assert!(
-                validate(&[path.to_owned()], root).is_err(),
+                validate(std::slice::from_ref(&path), &root).is_err(),
                 "{path} must be refused"
             );
         }
@@ -181,18 +183,23 @@ mod tests {
 
     #[test]
     fn rejects_more_than_the_limit_and_multiline_paths() {
-        let root = Path::new("/tmp/palmpad");
+        let root = transfer_root("limits");
         let paths: Vec<String> = (0..=MAX_FILES)
-            .map(|index| format!("/tmp/palmpad/{index}.bin"))
+            .map(|index| {
+                root.join(format!("{index}.bin"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
-        assert!(validate(&paths, root).is_err());
-        assert!(validate(&["/tmp/palmpad/a\nb".into()], root).is_err());
-        assert!(validate(&["".into()], root).is_err());
-        assert!(validate(
-            &[format!("/tmp/palmpad/{}", "x".repeat(MAX_PATH_CHARS))],
-            root
-        )
-        .is_err());
+        assert!(validate(&paths, &root).is_err());
+        let multiline = format!("{}\nnext", root.join("a").to_string_lossy());
+        assert!(validate(&[multiline], &root).is_err());
+        assert!(validate(&["".into()], &root).is_err());
+        let too_long = root
+            .join("x".repeat(MAX_PATH_CHARS))
+            .to_string_lossy()
+            .into_owned();
+        assert!(validate(&[too_long], &root).is_err());
     }
 
     #[test]

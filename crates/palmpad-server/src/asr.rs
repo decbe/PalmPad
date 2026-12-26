@@ -338,7 +338,8 @@ impl ApiAsr {
             Err(ureq::Error::Transport(transport)) => {
                 let reason = transport.to_string();
                 let lowered = reason.to_lowercase();
-                let timed_out = lowered.contains("timed out")
+                let timed_out = transport_timed_out(&transport)
+                    || lowered.contains("timed out")
                     || lowered.contains("timeout")
                     || lowered.contains("would block");
                 let message = if timed_out {
@@ -404,6 +405,24 @@ impl AsrEngine for ApiAsr {
             flag.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Transport errors wrap the underlying `std::io::Error`; on Windows the
+/// timeout wording differs, so inspect the source chain for the typed kind.
+fn transport_timed_out(transport: &ureq::Transport) -> bool {
+    let mut source = std::error::Error::source(transport);
+    while let Some(error) = source {
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                return true;
+            }
+        }
+        source = error.source();
+    }
+    false
 }
 
 fn status_error(status: u16) -> AsrError {

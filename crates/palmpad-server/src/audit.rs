@@ -415,8 +415,12 @@ mod tests {
 
     #[test]
     fn unwritable_path_is_reported_at_configuration() {
-        let result = AuditLog::to_file("/proc/definitely-not-writable/audit.jsonl");
+        let dir = temp_dir("unwritable");
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"x").unwrap();
+        let result = AuditLog::to_file(blocker.join("audit.jsonl"));
         assert!(result.is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

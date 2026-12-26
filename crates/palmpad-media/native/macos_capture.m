@@ -163,8 +163,8 @@ static uint8_t *pm_vt_to_annexb(CMSampleBufferRef sample, int is_key, size_t *ou
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     if (!fmt || !block) return NULL;
-    size_t total_len = 0;
-    if (CMBlockBufferGetDataLength(block, &total_len) != kCMBlockBufferNoErr || total_len == 0) {
+    size_t total_len = CMBlockBufferGetDataLength(block);
+    if (total_len == 0) {
         return NULL;
     }
     uint8_t *avcc = (uint8_t *)malloc(total_len);
