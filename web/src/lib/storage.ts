@@ -74,15 +74,8 @@ export function forget(): void {
 }
 
 export type ThemeMode = "auto" | "dark" | "light";
-export type AccentId = "cupertino" | "google" | "graphite" | "iris" | "sage" | "teal";
-export const ACCENT_IDS: AccentId[] = [
-  "cupertino",
-  "google",
-  "graphite",
-  "iris",
-  "sage",
-  "teal",
-];
+export type AccentId = "cupertino" | "graphite" | "sage";
+export const ACCENT_IDS: AccentId[] = ["cupertino", "graphite", "sage"];
 
 export interface LocalPrefs {
   theme: ThemeMode;

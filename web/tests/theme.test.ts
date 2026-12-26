@@ -32,14 +32,7 @@ describe("appearance prefs", () => {
     expect(DEFAULT_PREFS.accent).toBe("cupertino");
     expect(DEFAULT_PREFS.followPcAccent).toBe(true);
     expect(DEFAULT_PREFS.detailedTelemetry).toBe(false);
-    expect(ACCENT_IDS).toEqual([
-      "cupertino",
-      "google",
-      "graphite",
-      "iris",
-      "sage",
-      "teal",
-    ]);
+    expect(ACCENT_IDS).toEqual(["cupertino", "graphite", "sage"]);
     expect(loadPrefs().accent).toBe("cupertino");
   });
 
@@ -47,7 +40,7 @@ describe("appearance prefs", () => {
     const next: LocalPrefs = {
       ...DEFAULT_PREFS,
       theme: "dark",
-      accent: "iris",
+      accent: "sage",
       followPcAccent: false,
       detailedTelemetry: true,
       historyFont: "l",

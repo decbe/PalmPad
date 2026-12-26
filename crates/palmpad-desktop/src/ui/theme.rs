@@ -31,53 +31,38 @@ pub const RADIUS_LG: f32 = 14.;
 pub const RADIUS_XL: f32 = 18.;
 pub const RADIUS_FULL: f32 = 999.;
 
-/// The six restrained, WCAG-AA-verified accent palettes.
+/// The three restrained, WCAG-AA-verified accent palettes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AccentTheme {
     /// Apple blue — the default (macOS Sequoia / iOS).
     #[default]
     Cupertino,
-    /// Google bright blue — Material You / Workspace.
-    Google,
     /// Graphite monochrome — Linear / Vercel.
     Graphite,
-    /// Indigo-violet — carries the brand SVG's purple-blue gene.
-    Iris,
     /// Sage green — Pixel / Notion, easy on the eyes for long sessions.
     Sage,
-    /// Mist teal — calm utility, clean and low-aggression.
-    Teal,
 }
 
 impl AccentTheme {
-    pub const ALL: [AccentTheme; 6] = [
+    pub const ALL: [AccentTheme; 3] = [
         AccentTheme::Cupertino,
-        AccentTheme::Google,
         AccentTheme::Graphite,
-        AccentTheme::Iris,
         AccentTheme::Sage,
-        AccentTheme::Teal,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             AccentTheme::Cupertino => "cupertino",
-            AccentTheme::Google => "google",
             AccentTheme::Graphite => "graphite",
-            AccentTheme::Iris => "iris",
             AccentTheme::Sage => "sage",
-            AccentTheme::Teal => "teal",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "cupertino" => Some(AccentTheme::Cupertino),
-            "google" => Some(AccentTheme::Google),
             "graphite" => Some(AccentTheme::Graphite),
-            "iris" => Some(AccentTheme::Iris),
             "sage" => Some(AccentTheme::Sage),
-            "teal" => Some(AccentTheme::Teal),
             _ => None,
         }
     }
@@ -85,22 +70,16 @@ impl AccentTheme {
     pub fn label(self) -> &'static str {
         match self {
             AccentTheme::Cupertino => "苹果蓝",
-            AccentTheme::Google => "晴空蓝",
             AccentTheme::Graphite => "石墨黑",
-            AccentTheme::Iris => "靛紫",
             AccentTheme::Sage => "鼠尾草",
-            AccentTheme::Teal => "海雾青",
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
             AccentTheme::Cupertino => "Apple 蓝 · 清澈专业",
-            AccentTheme::Google => "Material 晴蓝 · 温和明亮",
             AccentTheme::Graphite => "极致单色 · 克制",
-            AccentTheme::Iris => "紫蓝渐变基因 · 研发感",
             AccentTheme::Sage => "柔和自然 · 护眼",
-            AccentTheme::Teal => "冷静工具感 · 通透",
         }
     }
 
@@ -109,16 +88,10 @@ impl AccentTheme {
         match (self, dark) {
             (AccentTheme::Cupertino, false) => 0x0066CC,
             (AccentTheme::Cupertino, true) => 0x409CFF,
-            (AccentTheme::Google, false) => 0x1A73E8,
-            (AccentTheme::Google, true) => 0x8AB4F8,
             (AccentTheme::Graphite, false) => 0x18181B,
             (AccentTheme::Graphite, true) => 0xF4F4F5,
-            (AccentTheme::Iris, false) => 0x4F46E5,
-            (AccentTheme::Iris, true) => 0x818CF8,
             (AccentTheme::Sage, false) => 0x2D6A5A,
             (AccentTheme::Sage, true) => 0x6FBFA6,
-            (AccentTheme::Teal, false) => 0x0E7490,
-            (AccentTheme::Teal, true) => 0x4CC9E0,
         }
     }
 }
@@ -168,25 +141,11 @@ fn color(hex: u32, alpha: f32) -> Hsla {
 
 pub fn palette(mode: ThemeMode, accent: AccentTheme) -> Palette {
     let dark = matches!(mode, ThemeMode::Dark);
-    let google = accent == AccentTheme::Google;
-    // Neutral surface ladder: Apple greys everywhere, Google's cooler blue-grey
-    // for the Google palette.
+    // Neutral surface ladder: Apple greys for every accent.
     let (bg, surface, fill, surface_3, ink, ink_2, muted, line_a, line2_a, pad, pad_dot) = if dark {
-        if google {
-            (
-                0x111318, 0x1B1F26, 0x252A33, 0x323844, 0xE8EAED, 0xBDC1C6, 0x9AA0A6, 0.10, 0.18,
-                0x131720, 0x2A3240,
-            )
-        } else {
-            (
-                0x0B0B0C, 0x1C1C1E, 0x2C2C2E, 0x3A3A3C, 0xF5F5F7, 0xC7C7CC, 0x8E8E93, 0.10, 0.20,
-                0x121418, 0x2A2F3A,
-            )
-        }
-    } else if google {
         (
-            0xF8F9FA, 0xFFFFFF, 0xF1F3F4, 0xE8EAED, 0x202124, 0x3C4043, 0x5F6368, 0.12, 0.22,
-            0xEEF1F5, 0xCCD3DD,
+            0x0B0B0C, 0x1C1C1E, 0x2C2C2E, 0x3A3A3C, 0xF5F5F7, 0xC7C7CC, 0x8E8E93, 0.10, 0.20,
+            0x121418, 0x2A2F3A,
         )
     } else {
         (
@@ -220,16 +179,10 @@ pub fn palette(mode: ThemeMode, accent: AccentTheme) -> Palette {
     let (accent_hex, hover_hex, text_hex, ink_hex, soft_rgb, soft_a) = match (accent, dark) {
         (AccentTheme::Cupertino, false) => (0x0066CC, 0x0055B3, 0x0055B3, 0xFFFFFF, 0x0066CC, 0.10),
         (AccentTheme::Cupertino, true) => (0x409CFF, 0x66B2FF, 0x66B2FF, 0x0A0A0C, 0x409CFF, 0.16),
-        (AccentTheme::Google, false) => (0x1A73E8, 0x1557B0, 0x1557B0, 0xFFFFFF, 0x1A73E8, 0.10),
-        (AccentTheme::Google, true) => (0x8AB4F8, 0xA8C7FA, 0xA8C7FA, 0x0F141C, 0x8AB4F8, 0.16),
         (AccentTheme::Graphite, false) => (0x18181B, 0x27272A, 0x18181B, 0xFFFFFF, 0x18181B, 0.08),
         (AccentTheme::Graphite, true) => (0xF4F4F5, 0xE4E4E7, 0xE4E4E7, 0x09090B, 0xF4F4F5, 0.14),
-        (AccentTheme::Iris, false) => (0x4F46E5, 0x4338CA, 0x4338CA, 0xFFFFFF, 0x4F46E5, 0.10),
-        (AccentTheme::Iris, true) => (0x818CF8, 0xA5B4FC, 0xA5B4FC, 0x0F1120, 0x818CF8, 0.16),
         (AccentTheme::Sage, false) => (0x2D6A5A, 0x235347, 0x235347, 0xFFFFFF, 0x2D6A5A, 0.10),
         (AccentTheme::Sage, true) => (0x6FBFA6, 0x8ED1BC, 0x8ED1BC, 0x0B1613, 0x6FBFA6, 0.16),
-        (AccentTheme::Teal, false) => (0x0E7490, 0x0B5B72, 0x0B5B72, 0xFFFFFF, 0x0E7490, 0.10),
-        (AccentTheme::Teal, true) => (0x4CC9E0, 0x76D7EA, 0x76D7EA, 0x07161B, 0x4CC9E0, 0.16),
     };
 
     let line_rgb = if dark { 0xFFFFFF } else { 0x3C3C43 };
@@ -413,35 +366,17 @@ mod tests {
             (AccentTheme::Cupertino, true) => (
                 0x0B0B0C, 0x409CFF, 0x66B2FF, 0x0A0A0C, 0x34C759, 0xF5B82E, 0xFF5C52,
             ),
-            (AccentTheme::Google, false) => (
-                0xF8F9FA, 0x1A73E8, 0x1557B0, 0xFFFFFF, 0x16794B, 0xA16207, 0xC81E1E,
-            ),
-            (AccentTheme::Google, true) => (
-                0x111318, 0x8AB4F8, 0xA8C7FA, 0x0F141C, 0x34C759, 0xF5B82E, 0xFF5C52,
-            ),
             (AccentTheme::Graphite, false) => (
                 0xF5F5F7, 0x18181B, 0x18181B, 0xFFFFFF, 0x16794B, 0xA16207, 0xC81E1E,
             ),
             (AccentTheme::Graphite, true) => (
                 0x0B0B0C, 0xF4F4F5, 0xE4E4E7, 0x09090B, 0x34C759, 0xF5B82E, 0xFF5C52,
             ),
-            (AccentTheme::Iris, false) => (
-                0xF5F5F7, 0x4F46E5, 0x4338CA, 0xFFFFFF, 0x16794B, 0xA16207, 0xC81E1E,
-            ),
-            (AccentTheme::Iris, true) => (
-                0x0B0B0C, 0x818CF8, 0xA5B4FC, 0x0F1120, 0x34C759, 0xF5B82E, 0xFF5C52,
-            ),
             (AccentTheme::Sage, false) => (
                 0xF5F5F7, 0x2D6A5A, 0x235347, 0xFFFFFF, 0x16794B, 0xA16207, 0xC81E1E,
             ),
             (AccentTheme::Sage, true) => (
                 0x0B0B0C, 0x6FBFA6, 0x8ED1BC, 0x0B1613, 0x34C759, 0xF5B82E, 0xFF5C52,
-            ),
-            (AccentTheme::Teal, false) => (
-                0xF5F5F7, 0x0E7490, 0x0B5B72, 0xFFFFFF, 0x16794B, 0xA16207, 0xC81E1E,
-            ),
-            (AccentTheme::Teal, true) => (
-                0x0B0B0C, 0x4CC9E0, 0x76D7EA, 0x07161B, 0x34C759, 0xF5B82E, 0xFF5C52,
             ),
         }
     }

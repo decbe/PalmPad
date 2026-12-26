@@ -441,7 +441,7 @@ export async function connectTo(
                 const record = value as Record<string, unknown>;
                 const accent =
                   typeof record.accent === "string" &&
-                  (["cupertino", "google", "graphite", "iris", "sage", "teal"] as string[]).includes(
+                  (["cupertino", "graphite", "sage"] as string[]).includes(
                     record.accent,
                   )
                     ? (record.accent as typeof app.prefs.accent)

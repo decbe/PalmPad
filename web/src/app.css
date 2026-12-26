@@ -13,11 +13,11 @@
  * PalmPad phone client — quiet minimal design system.
  *
  * Layers:
- *   1. neutral surfaces (Apple greys; Google palette shifts them cooler)
+ *   1. neutral surfaces (Apple greys)
  *   2. fixed semantic colors (ok / warn / danger — independent of accent)
  *   3. accent tokens per [data-accent] × light/dark
  *
- * All 12 accent × appearance combinations pass WCAG AA (>= 4.5:1) for
+ * All 6 accent × appearance combinations pass WCAG AA (>= 4.5:1) for
  * accent text on background and accent-ink on solid accent fills.
  */
 
@@ -80,25 +80,6 @@
 
 /* ---------- light accent variants ---------- */
 
-:root[data-accent="google"] {
-  --bg: #f8f9fa;
-  --surface: #ffffff;
-  --fill: #f1f3f4;
-  --surface-3: #e8eaed;
-  --ink: #202124;
-  --ink-2: #3c4043;
-  --muted: #5f6368;
-  --line: rgba(60, 64, 67, 0.12);
-  --line-2: rgba(60, 64, 67, 0.22);
-  --accent: #1a73e8;
-  --accent-hover: #1557b0;
-  --accent-text: #1557b0;
-  --accent-soft: rgba(26, 115, 232, 0.10);
-  --accent-ink: #ffffff;
-  --pad: #eef1f5;
-  --pad-dot: #ccd3dd;
-}
-
 :root[data-accent="graphite"] {
   --accent: #18181b;
   --accent-hover: #27272a;
@@ -107,27 +88,11 @@
   --accent-ink: #ffffff;
 }
 
-:root[data-accent="iris"] {
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-text: #4338ca;
-  --accent-soft: rgba(79, 70, 229, 0.10);
-  --accent-ink: #ffffff;
-}
-
 :root[data-accent="sage"] {
   --accent: #2d6a5a;
   --accent-hover: #235347;
   --accent-text: #235347;
   --accent-soft: rgba(45, 106, 90, 0.10);
-  --accent-ink: #ffffff;
-}
-
-:root[data-accent="teal"] {
-  --accent: #0e7490;
-  --accent-hover: #0b5b72;
-  --accent-text: #0b5b72;
-  --accent-soft: rgba(14, 116, 144, 0.10);
   --accent-ink: #ffffff;
 }
 
@@ -210,24 +175,7 @@
 /* ---------- dark accent variants ---------- */
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"])[data-accent="google"] {
-    --bg: #111318;
-    --surface: #1b1f26;
-    --fill: #252a33;
-    --surface-3: #323844;
-    --ink: #e8eaed;
-    --ink-2: #bdc1c6;
-    --muted: #9aa0a6;
-    --line: rgba(255, 255, 255, 0.10);
-    --line-2: rgba(255, 255, 255, 0.18);
-    --accent: #8ab4f8;
-    --accent-hover: #a8c7fa;
-    --accent-text: #a8c7fa;
-    --accent-soft: rgba(138, 180, 248, 0.16);
-    --accent-ink: #0f141c;
-    --pad: #131720;
-    --pad-dot: #2a3240;
-  }
+
   :root:not([data-theme="light"])[data-accent="graphite"] {
     --accent: #f4f4f5;
     --accent-hover: #e4e4e7;
@@ -235,13 +183,7 @@
     --accent-soft: rgba(244, 244, 245, 0.14);
     --accent-ink: #09090b;
   }
-  :root:not([data-theme="light"])[data-accent="iris"] {
-    --accent: #818cf8;
-    --accent-hover: #a5b4fc;
-    --accent-text: #a5b4fc;
-    --accent-soft: rgba(129, 140, 248, 0.16);
-    --accent-ink: #0f1120;
-  }
+
   :root:not([data-theme="light"])[data-accent="sage"] {
     --accent: #6fbfa6;
     --accent-hover: #8ed1bc;
@@ -249,32 +191,7 @@
     --accent-soft: rgba(111, 191, 166, 0.16);
     --accent-ink: #0b1613;
   }
-  :root:not([data-theme="light"])[data-accent="teal"] {
-    --accent: #4cc9e0;
-    --accent-hover: #76d7ea;
-    --accent-text: #76d7ea;
-    --accent-soft: rgba(76, 201, 224, 0.16);
-    --accent-ink: #07161b;
-  }
-}
 
-:root[data-theme="dark"][data-accent="google"] {
-  --bg: #111318;
-  --surface: #1b1f26;
-  --fill: #252a33;
-  --surface-3: #323844;
-  --ink: #e8eaed;
-  --ink-2: #bdc1c6;
-  --muted: #9aa0a6;
-  --line: rgba(255, 255, 255, 0.10);
-  --line-2: rgba(255, 255, 255, 0.18);
-  --accent: #8ab4f8;
-  --accent-hover: #a8c7fa;
-  --accent-text: #a8c7fa;
-  --accent-soft: rgba(138, 180, 248, 0.16);
-  --accent-ink: #0f141c;
-  --pad: #131720;
-  --pad-dot: #2a3240;
 }
 
 :root[data-theme="dark"][data-accent="graphite"] {
@@ -285,28 +202,12 @@
   --accent-ink: #09090b;
 }
 
-:root[data-theme="dark"][data-accent="iris"] {
-  --accent: #818cf8;
-  --accent-hover: #a5b4fc;
-  --accent-text: #a5b4fc;
-  --accent-soft: rgba(129, 140, 248, 0.16);
-  --accent-ink: #0f1120;
-}
-
 :root[data-theme="dark"][data-accent="sage"] {
   --accent: #6fbfa6;
   --accent-hover: #8ed1bc;
   --accent-text: #8ed1bc;
   --accent-soft: rgba(111, 191, 166, 0.16);
   --accent-ink: #0b1613;
-}
-
-:root[data-theme="dark"][data-accent="teal"] {
-  --accent: #4cc9e0;
-  --accent-hover: #76d7ea;
-  --accent-text: #76d7ea;
-  --accent-soft: rgba(76, 201, 224, 0.16);
-  --accent-ink: #07161b;
 }
 
 :root[data-theme="light"] {
@@ -2466,7 +2367,6 @@ button {
   margin-top: auto;
   padding-top: 4px;
 }
-
 
 /* WebRTC screen viewer: a bare video layer inside the pad stack, above the
    ambient history strip and below the HUD/finger feedback. The old glass
