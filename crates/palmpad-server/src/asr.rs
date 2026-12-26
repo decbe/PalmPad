@@ -181,7 +181,9 @@ impl AsrApiConfig {
             .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
             .unwrap_or("");
         if !scheme_ok || host.is_empty() || url.chars().any(char::is_whitespace) {
-            return Some("接口地址需以 https:// 或 http:// 开头，例如 https://api.openai.com/v1".into());
+            return Some(
+                "接口地址需以 https:// 或 http:// 开头，例如 https://api.openai.com/v1".into(),
+            );
         }
         None
     }
@@ -599,7 +601,9 @@ mod tests {
 
     #[test]
     fn engine_for_config_reports_disabled_and_ready() {
-        let error = engine_for_config(&AsrApiConfig::default()).err().expect("disabled");
+        let error = engine_for_config(&AsrApiConfig::default())
+            .err()
+            .expect("disabled");
         assert!(error.contains("未配置语音识别 API"), "{error}");
         let engine = engine_for_config(&valid_config("https://api.openai.com/v1")).unwrap();
         assert!(engine.status().available);
@@ -658,8 +662,12 @@ mod tests {
             "{}",
             request.head
         );
-        let prefix = String::from_utf8_lossy(&request.body[..request.body.len().min(600)]).to_string();
-        assert!(prefix.contains("name=\"model\"\r\n\r\nwhisper-1"), "{prefix}");
+        let prefix =
+            String::from_utf8_lossy(&request.body[..request.body.len().min(600)]).to_string();
+        assert!(
+            prefix.contains("name=\"model\"\r\n\r\nwhisper-1"),
+            "{prefix}"
+        );
         assert!(prefix.contains("name=\"language\"\r\n\r\nzh"), "{prefix}");
         assert!(
             prefix.contains("name=\"file\"; filename=\"audio.wav\""),
@@ -748,10 +756,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "palmpad-asr-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("palmpad-asr-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

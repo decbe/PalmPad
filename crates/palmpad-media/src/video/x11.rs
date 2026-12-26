@@ -84,12 +84,7 @@ impl X11VideoBackend {
                 let fit = fit_dimensions(cap_w, cap_h, config.max_width, config.max_height);
                 (true, None, fit.0, fit.1)
             }
-            Err(error) => (
-                false,
-                Some(error),
-                config.max_width,
-                config.max_height,
-            ),
+            Err(error) => (false, Some(error), config.max_width, config.max_height),
         };
         let (frames_tx, _rx) = watch::channel(None);
         let (cursor_tx, _cursor_rx) = watch::channel(None);
@@ -234,7 +229,8 @@ impl VideoBackend for X11VideoBackend {
 }
 
 fn probe_display() -> Result<(u32, u32), String> {
-    let (conn, screen_num) = x11rb::connect(None).map_err(|error| format!("无法连接 X11 显示：{error}"))?;
+    let (conn, screen_num) =
+        x11rb::connect(None).map_err(|error| format!("无法连接 X11 显示：{error}"))?;
     let screen = &conn.setup().roots[screen_num];
     let _ = pixel_layout(&conn, screen)?;
     let width = (screen.width_in_pixels as u32).max(2);
@@ -613,7 +609,13 @@ impl X11Grabber {
             build_bgrx_frame(self.layout, width, height, self.stride, &reply.data)?
         };
         if let Some(cursor) = self.cursor.as_ref() {
-            composite_cursor(&mut frame.data, frame.width, frame.height, frame.stride, cursor);
+            composite_cursor(
+                &mut frame.data,
+                frame.width,
+                frame.height,
+                frame.stride,
+                cursor,
+            );
         }
         if let Some(prev) = cached {
             if same_frame(prev, &frame) {
@@ -880,9 +882,9 @@ fn run_worker_inner(context: &WorkerContext) -> Result<(), String> {
             .bitrate_kbps
             .load(Ordering::Relaxed)
             .clamp(200, 12_000);
-        let bitrate_dirty = encoder.as_ref().is_some_and(|current| {
-            bitrate_changed(current.bitrate_kbps, requested_bitrate)
-        });
+        let bitrate_dirty = encoder
+            .as_ref()
+            .is_some_and(|current| bitrate_changed(current.bitrate_kbps, requested_bitrate));
         let ready = cached.is_some();
         let should_encode = ready && (dirty || force_keyframe || bitrate_dirty);
         let paced = last_encoded.is_none_or(|at| at.elapsed() >= min_interval) || force_keyframe;
