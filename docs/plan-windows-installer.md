@@ -1,7 +1,7 @@
 # PalmPad Windows 安装包（Inno Setup）实施方案
 
-> 文档版本：2026-12-27（v1.0）
-> 适用仓库：`Z:\palmpad`，分支 `develop`，基线提交 `5d2817c`（工作区应为干净）
+> 文档版本：2026-12-27（v1.1，新增 §5.8 release 体积优化：`strip = "symbols"` + `lto = "thin"`）
+> 适用仓库：`Z:\palmpad`，分支 `develop`，基线提交 `99c65b5`（或更新；工作区应为干净）
 > 读者：负责落地代码的 AI 执行者（按本文档逐条实现即可，不需要再做架构决策）
 
 ---
@@ -14,7 +14,7 @@
 
 **关键约束（红线，见第 9 节）**：
 
-- 不要修改 `crates/` 下任何 Rust 源码，不要改 `Cargo.toml` / `Cargo.lock`。
+- 不要修改 `crates/` 下任何 Rust 源码，不要改 `Cargo.lock`；根 `Cargo.toml` **只允许**在文件末尾追加 §5.8 给出的 `[profile.release]`（共三行），其余一个字都不要动。
 - 不要执行 `git push`、不要打 tag、不要动 `.github/workflows/package.yml`（第 5.7 节只作为二阶段可选补丁，本次不做）。
 - 不要动 `C:\PalmPadNew\PalmPad`（那是当前已部署运行中的程序目录，只读它做对照）。
 - 不要动 Steam 驱动本身（`scripts/steam-audio/x64/*`、`install.ps1`、`configure.ps1`）。
@@ -31,7 +31,7 @@
 - 本机（Windows 10 x64，`DESKTOP-VEDBI7T`）情况：
   - 没有 MSVC / Windows SDK / `fxc.exe`，本机的 release 是用 **MSYS2 mingw-w64（`x86_64-pc-windows-gnu`）** 编出来的（rustc 1.101.0 在 `%USERPROFILE%\.rustup`，gcc 16.2.0 与静态 `libopus.a` 在 `C:\msys64\mingw64`，cargo 源配置在 `%USERPROFILE%\.cargo\config.toml` 指向阿里云镜像）。
   - 本机没有 winget / choco；有外网但 GitHub 下载慢，`mirrors.tuna.tsinghua.edu.cn`、`mirrors.aliyun.com` 快。
-  - 已构建的 release 在 `C:\ppbuild\target\release\palmpad-desktop.exe`（107 MB，2026-12-27 01:11）。
+  - 已构建的 release 在 `C:\ppbuild\target\release\palmpad-desktop.exe`（107,372,777 字节 = 102.4 MiB，2026-12-27 01:11）。里面**不含任何调试信息**（无 PDB、无 DWARF 段）；体积大是因为全部依赖静态链接进一个 exe，且默认未 strip——尾部有 32 MiB 的 COFF 符号表（实测 `strip --strip-all` 后 70.4 MiB，gzip 后 29.8 MiB）。§5.8 用 `[profile.release]` 做体积优化。
   - GPUI 着色器（16 个 `.cso`）在 `Z:\palmpad\target\x86_64-pc-windows-gnu\release\build\gpui_renderer_d3d11\380320ddb2dbb1e6\out`——**别删**，重建 exe 需要它。
 - 运行时的约定（Rust 代码里已实现，你不需要改）：
   - exe 启动后在**自己所在目录**找 `web\index.html`（`installed_resource_dir()` → `resource_dir_for()`：`<exe目录>\web\index.html` 存在即用该目录），也可被环境变量 `PALMPAD_WEB_DIR` 覆盖。
@@ -62,13 +62,14 @@
    - `PalmPad_0.1.0_setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
    - `<安装目录>\unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
 8. 现有绿色包流程不被破坏：`scripts/build-windows-bundle.ps1` / `.sh` 保持原样能跑；新增脚本独立存在。
+9. 体积：按 §5.8 在根 `Cargo.toml` 加 `[profile.release]`（`strip = "symbols"` + `lto = "thin"`）后，stage 里的 `palmpad.exe` **小于 75 MB**（当前未优化 102.4 MiB；只加 strip 实测 70.4 MiB，thin LTO 应更小），最终 `setup.exe` 约 **20–32 MB**。不能为了小体积改 `opt-level` / `panic` / 删功能。
 
 ### 2.2 非目标（本次不做）
 
 - 不做代码签名（无证书；setup.exe 首次运行会触发 SmartScreen「未知发布者」，文档说明即可）。
 - 不做自动更新器、不做 MSI、不做 NSIS、不做 32 位、不做多用户机器级安装（`HKLM` / Program Files）。
 - 不改 CI workflow（`.github/workflows/package.yml`，第 5.7 节只留作二阶段参考）。
-- 不改 Rust 侧任何行为（exe 内嵌图标等也不做，图标只用于安装器/快捷方式/卸载项显示）。
+- 不改 Rust 侧任何行为（exe 内嵌图标等也不做，图标只用于安装器/快捷方式/卸载项显示）；唯一的构建配置改动是 §5.8 的 `[profile.release]` 体积优化。
 - 不打包、不发布 GitHub Release、不 push。
 
 ---
@@ -87,6 +88,7 @@
 | Steam 驱动 | 仅当 stage 里有 `steam-audio\x64\SteamStreamingMicrophone.inf` 时由 `#ifexist` 打开 `HaveSteamDriver` 宏；任务 `steamdriver` 默认不勾；`[Run]` 调 `install-elevated.ps1`（自身 `Start-Process -Verb RunAs -Wait` 弹 UAC）；卸载**不自动卸驱动**，开始菜单放独立入口 `uninstall.ps1`（它也自提权，并提示 Steam 客户端可能会重装驱动） | Valve 驱动 ECL-2.0、2017 年内核驱动、Win11 内存完整性风险 → 必须显式选择；卸载误删会影响 Steam 自己的音频 |
 | 构建链解耦 | 新增 `scripts/build-windows-bundle-mingw.ps1`：在 Windows 上用 mingw 工具链 `cargo build --release -p palmpad-desktop` → 组装 stage（`<CARGO_TARGET_DIR>\windows\PalmPad`）→ 打 zip；新增 `scripts/build-windows-installer.ps1`：读取 stage → 调 `ISCC.exe` 编译 `installer\palmpad.iss` → 产出 `PalmPad_<ver>_setup.exe` + SHA256 | 现有 `build-windows-bundle.ps1` 是 MSVC 宿主的（不设 `GPUI_SHADERS_DIR`/`OPUS_*`、拷 VC++ DLL 而不是 mingw DLL），本机不能直接用；拆开后安装器脚本对工具链无感（stage 也来自现存 `.sh`/`.ps1` 时同样可用） |
 | 输出物 | `target\windows\PalmPad_<ver>_win64.zip`（绿色包，保留）与 `target\windows\PalmPad_<ver>_setup.exe`（安装包，新增），均在 `.gitignore` 的 `/target` 覆盖范围内；若用 `CARGO_TARGET_DIR=C:\ppbuild\target` 则在 `C:\ppbuild\target\windows\` | 不污染 git |
+| 体积优化 | 根 `Cargo.toml` 末尾追加 `[profile.release]`：`strip = "symbols"`（去掉 32 MiB COFF 符号表，本机实测 102.4 → 70.4 MiB）+ `lto = "thin"`（跨 crate 内联，通常再小 10–20%，构建变慢）；`build-windows-bundle-mingw.ps1` 另对 stage 里的 exe 再跑一次 `strip.exe` 兜底 | 影响下载体积（setup 20–32 MB）与安装后磁盘占用；不动 `opt-level`（怕拖慢音视频热路径）、不动 `panic = "abort"`（怕影响错误处理/回溯）；两项已在本机工具链用最小工程验证可编译可运行 |
 
 ---
 
@@ -101,6 +103,7 @@
 | 5 | `scripts/build-windows-installer.ps1` | 新增 | 调 ISCC 生成 setup.exe 的脚本（§5.5） |
 | 6 | `docs/packaging.md` | 修改 | 在 Windows 小节补一段「安装包」说明（§5.6） |
 | 7 | `docs/handoff-windows-virtual-mic.md`（可选） | 修改 | 在第 7 节末尾加两行指向本安装包方案，可不做 |
+| 8 | `Cargo.toml`（仓库根） | 修改 | 末尾追加 `[profile.release]` 体积优化（§5.8）；只加这三行，别的不动 |
 
 `installer/` 是新目录，直接创建即可。`.gitignore` 不需要改（`/target` 已忽略所有产物；若把产物放到 `C:\ppbuild` 更不在仓库内）。
 
@@ -425,6 +428,21 @@ Say "staging $stage"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item $exe (Join-Path $stage 'palmpad.exe')
+
+# strip symbols from the staged copy (32 MB less on disk; the Cargo release profile should
+# already do this via strip = "symbols" - this is a safety net for stale/older binaries)
+$stagedExe = Join-Path $stage 'palmpad.exe'
+$stripExe = Join-Path $MingwBin 'strip.exe'
+if (Test-Path $stripExe) {
+  $before = (Get-Item $stagedExe).Length
+  & $stripExe --strip-all $stagedExe
+  if ($LASTEXITCODE -ne 0) { Fail 'strip failed' }
+  $after = (Get-Item $stagedExe).Length
+  Say ("palmpad.exe {0:N1} MB -> {1:N1} MB after strip" -f ($before / 1MB), ($after / 1MB))
+  if ($after -gt 80MB) { Say 'WARNING: palmpad.exe is still large; rebuild with the [profile.release] strip = "symbols" from Cargo.toml' }
+} else {
+  Say 'WARNING: strip.exe not found; palmpad.exe keeps its COFF symbol table (~30 MB extra)'
+}
 Copy-Item -Recurse (Join-Path $web 'dist') (Join-Path $stage 'web')
 Copy-Item (Join-Path $root 'crates\palmpad-desktop\assets\icons\icon.ico') (Join-Path $stage 'icon.ico')
 
@@ -594,7 +612,10 @@ app uninstaller (a separate Start Menu entry "卸载 Steam 虚拟麦克风驱动
 `steam-audio\uninstall.ps1`). Silent install:
 `PalmPad_<version>_setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
 The setup executable is not code-signed, so SmartScreen shows "unknown
-publisher" on first run.
+publisher" on first run. Release builds use the workspace root `Cargo.toml`
+`[profile.release]` (`strip = "symbols"`, `lto = "thin"`): the executable
+drops from ~100 MB (unstripped) to ~70 MB or less on disk, and the
+LZMA2-compressed setup is ~20–32 MB.
 
 Full implementation plan: `docs/plan-windows-installer.md`.
 ````
@@ -616,6 +637,24 @@ Full implementation plan: `docs/plan-windows-installer.md`.
 
 并把 `Upload Windows package` 的 `path:` 增加两行：`target/windows/PalmPad_*_setup.exe`、`target/windows/PalmPad_*.exe.sha256`（若加了校验文件）。注意 CI 的 stage 由 `build-windows-bundle.ps1` 产出（`target/windows/PalmPad`），默认不含 `steam-audio`，要含驱动则需在 job 里设 `PALMPAD_BUNDLE_STEAM_AUDIO=1`。**本次不要改这个文件。**
 
+### 5.8 根 `Cargo.toml`：追加 `[profile.release]` 体积优化（修改）
+
+打开仓库根目录 `Z:\palmpad\Cargo.toml`，在**文件最末尾**追加下面三行（该文件当前没有任何 `[profile]` 段）。除了这三行，**不要改任何其他内容**，不要动 `Cargo.lock`：
+
+```toml
+[profile.release]
+strip = "symbols"
+lto = "thin"
+```
+
+说明（了解即可，不用改）：
+
+- `strip = "symbols"`：去掉 exe 尾部的 COFF 符号表。本机实测当前 exe 102.4 MiB → 70.4 MiB，功能不变；代价是崩溃回溯（backtrace）里没有函数名。已用最小工程验证 `x86_64-pc-windows-gnu` 下生效（1.82 MB vs 2.90 MB）。
+- `lto = "thin"`：跨 crate 做 thin LTO，通常能再小 10–20% 并略快；代价是 release 构建变慢（本机 2 核，改 profile 后首次全量重编预计 20–35 分钟，**耐心等，不要中断**）。已用最小工程验证可编译、可运行；若真遇到链接失败（极罕见），按 §8 最后一行处理。
+- **不要**顺手加 `panic = "abort"`、`opt-level = "s"`/`"z"`、`codegen-units = 1`：分别影响错误处理、音视频热路径性能、并行度/内存。
+- 改完 `Cargo.toml` 后第一次 `cargo build --release` 会全量重编所有依赖（旧指纹失效），这是预期行为。
+- 这三行对现有 `scripts/build-windows-bundle.ps1`（MSVC 宿主）/ `build-windows-bundle.sh`（Linux 交叉）发布的 release 同样生效，属于收益，不需要回退。
+
 ---
 
 ## 6. 本机（`DESKTOP-VEDBI7T`）分步执行手册
@@ -627,7 +666,7 @@ Full implementation plan: `docs/plan-windows-installer.md`.
 ```powershell
 Set-Location Z:\palmpad
 git -c core.filemode=false status --short     # 预期：无输出（干净）
-git log -1 --oneline                          # 预期：5d2817c fix(windows): 修复 Steam 虚拟麦克风静音与节点停止挂起 [skip ci]
+git log -3 --oneline                          # 预期：能看到 99c65b5 docs: add Inno Setup Windows installer implementation plan（或更新提交）
 ```
 
 若 `status` 有输出（例如 `web/src/app.css` 被改），**不要提交它**，先问用户。
@@ -640,6 +679,7 @@ git log -1 --oneline                          # 预期：5d2817c fix(windows): �
 4. 新建 `scripts\build-windows-bundle-mingw.ps1`（§5.4）。
 5. 新建 `scripts\build-windows-installer.ps1`（§5.5）。
 6. 修改 `docs\packaging.md`（§5.6）。
+7. 修改仓库根 `Cargo.toml`：末尾追加 §5.8 的 `[profile.release]`（共三行）。
 
 写完后校验语法：
 
@@ -688,8 +728,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Z:\palmpad\scripts\build-win
 
 期望：
 - exit 0；末尾打印 `SHA256 ...  PalmPad_0.1.0_win64.zip`；
+- 打印 `palmpad.exe 102.4 MB -> 70.4 MB after strip`（若 §5.8 的 profile 已生效，第一项可能已是 60–70 MB 左右，正常），且 `C:\ppbuild\target\windows\PalmPad\palmpad.exe` 小于 75 MB；
 - `C:\ppbuild\target\windows\PalmPad\` 下有 `palmpad.exe`、`web\index.html`、`libstdc++-6.dll`、`libgcc_s_seh-1.dll`、`libwinpthread-1.dll`、`icon.ico`、`PalmPad.cmd`、`PalmPad-Admin.cmd`、`steam-audio\`、`Install-Steam-Microphone.cmd`。
-- 若 `-SkipBuild` 因 `C:\ppbuild\target\release\palmpad-desktop.exe` 不存在而失败：去掉 `-SkipBuild` 重新跑（首次约 15 分钟，增量 1–2 分钟）；如果报 `GPUI shaders not found`，确认 `Z:\palmpad\target\x86_64-pc-windows-gnu\release\build\gpui_renderer_d3d11\380320ddb2dbb1e6\out\quad_ps.cso` 存在，否则停下来问用户。
+- **因为改了 `[profile.release]`，第一次必须去掉 `-SkipBuild` 全量重编**（预计 20–35 分钟；旧 `C:\ppbuild\target\release\palmpad-desktop.exe` 是未优化的 102.4 MiB，不要拿它凑合）。若 `-SkipBuild` 因 `C:\ppbuild\target\release\palmpad-desktop.exe` 不存在而失败：去掉 `-SkipBuild` 重新跑；如果报 `GPUI shaders not found`，确认 `Z:\palmpad\target\x86_64-pc-windows-gnu\release\build\gpui_renderer_d3d11\380320ddb2dbb1e6\out\quad_ps.cso` 存在，否则停下来问用户。
 - 想在打包前刷新前端：去掉 `-SkipWeb`（会跑 `npm run build`，需要 `web\node_modules`，已存在）。**注意**：`web\src\app.css` 等前端文件若有未提交改动会被打进新 dist，这是预期行为，但要在汇报里说明。
 
 ### 步骤 5：编译安装包
@@ -701,7 +742,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Z:\palmpad\scripts\build-win
 
 期望：
 - exit 0；打印 `FullName : C:\ppbuild\target\windows\PalmPad_0.1.0_setup.exe` 与 `SHA256 ...`；
-- 文件大小约 30–50 MB（LZMA2 压缩 107 MB exe）。
+- 文件大小约 20–32 MB（LZMA2 压缩 strip 后的 60–70 MB exe；102.4 MiB 未优化 exe 的 gzip 实测 29.8 MiB）。
 
 ### 步骤 6：自动化冒烟（静默安装 → 校验 → 卸载）
 
@@ -756,7 +797,7 @@ Test-Path (Join-Path $env:LOCALAPPDATA 'PalmPad')        # 预期 True（静默�
 Set-Location Z:\palmpad
 git -c core.filemode=false -c core.autocrlf=false -c user.name=decbe -c user.email=294060408@qq.com add `
   installer/palmpad.iss scripts/build-windows-bundle-mingw.ps1 scripts/build-windows-installer.ps1 `
-  scripts/steam-audio/install-elevated.ps1 scripts/steam-audio/uninstall.ps1 docs/packaging.md
+  scripts/steam-audio/install-elevated.ps1 scripts/steam-audio/uninstall.ps1 docs/packaging.md Cargo.toml
 git -c core.filemode=false -c core.autocrlf=false -c user.name=decbe -c user.email=294060408@qq.com commit -m "build(windows): 新增 Inno Setup 安装包（按用户安装、带卸载入口、可选 Steam 虚拟麦克风驱动） [skip ci]"
 ```
 
@@ -768,7 +809,7 @@ git -c core.filemode=false -c core.autocrlf=false -c user.name=decbe -c user.ema
 
 | # | 检查项 | 命令 / 方法 | 期望 |
 |---|---|---|---|
-| 1 | 安装包已生成 | `Test-Path C:\ppbuild\target\windows\PalmPad_0.1.0_setup.exe` | True，30–50 MB |
+| 1 | 安装包已生成 | `Test-Path C:\ppbuild\target\windows\PalmPad_0.1.0_setup.exe` | True，20–32 MB |
 | 2 | 绿色包未被破坏 | 脚本跑了 zip 校验段；`C:\ppbuild\target\windows\PalmPad_0.1.0_win64.zip` 存在 | True |
 | 3 | setup.exe 版本信息 | `(Get-Item $setup).VersionInfo | Select FileVersion,ProductName` | ProductName=PalmPad，FileVersion=0.1.0 |
 | 4 | 静默安装成功 | §6 步骤 6.1 | ExitCode 0 |
@@ -785,6 +826,8 @@ git -c core.filemode=false -c core.autocrlf=false -c user.name=decbe -c user.ema
 | 15 | 脚本语法 | §6 步骤 2 的 ParseFile 检查 | 全部 OK；`.iss` 前三字节 EF BB BF |
 | 16 | git 状态 | `git -c core.filemode=false status --short` | 只有预期文件；commit 后干净 |
 | 17 | Rust 源码未改 | `git -c core.filemode=false diff 5d2817c -- crates/` | 空 |
+| 18 | exe 已去符号表 | `(Get-Item 'C:\ppbuild\target\windows\PalmPad\palmpad.exe').Length` | < 75 MB（未优化 102.4 MiB；只 strip 实测 70.4 MiB） |
+| 19 | Cargo.toml 只加了 profile | `git -c core.filemode=false diff -- Cargo.toml` | 只多出 `[profile.release]`、`strip = "symbols"`、`lto = "thin"` 三行 |
 
 ---
 
@@ -800,7 +843,8 @@ git -c core.filemode=false -c core.autocrlf=false -c user.name=decbe -c user.ema
 | 安装时覆盖 `palmpad.exe` 失败：文件被占用 | 托盘里的旧 palmpad 没退出 | `.iss` 已经在 `ssInstall` 里 `taskkill /IM palmpad.exe /F /T`；若还失败，确认任务管理器里没有别的同名进程，或用 `PalmPad-Admin.cmd` 以管理员启动过（不同会话）的实例先手工退出 |
 | 装完点快捷方式没窗口/没反应 | 之前有旧实例在运行（单实例会唤醒已有窗口）；或 12000 端口被 `C:\PalmPadNew\PalmPad\palmpad.exe` 占着 | 先看托盘/`Get-Process palmpad`；测试时应先退出 `C:\PalmPadNew\PalmPad` 的实例（问过用户再动） |
 | 卸载后「设置→应用」里还有 PalmPad | 卸载器用了旧版/注册表项是 HKLM（管理员安装）残留 | 正常 `lowest` 模式只会写 `HKCU\...\Uninstall\{GUID}_is1`；查 `HKCU`、`HKLM`、`HKLM\WOW6432Node` 三处同名键，只清 `HKCU` 的那个（别乱删别的软件） |
-| 安装包特别大 | 正常：exe 107 MB，LZMA2 后约 30–50 MB | 不需要处理 |
+| 装完目录 ~100 MB / 安装包很大 | `[profile.release]` 没生效，或用了改配置前编的旧 exe（`C:\ppbuild\target\release\palmpad-desktop.exe` 仍是 102.4 MiB 就说明没重编） | 确认根 `Cargo.toml` 末尾有 §5.8 的三行；去掉 `-SkipBuild` 全量重编；脚本应打印 `102.4 MB -> 70.4 MB after strip`；正常 strip 后 exe ≤ 70.4 MiB、setup 20–32 MB |
+| 加了 `lto = "thin"` 后全量编译失败（链接错误 / 内存不足） | 极罕见 | 只删掉 `lto = "thin"` 这一行（保留 `strip = "symbols"`）重跑；其余步骤不变 |
 | 双击 setup 出现蓝色 SmartScreen「Windows 已保护你的电脑」 | 未签名 | 点「更多信息 → 仍要运行」；在文档/发布说明里写清 |
 | `npm run build` 失败 | node 不在 PATH | 本机 node 在沙箱 PATH 中（`Get-Command node` 能看到）；或直接 `-SkipWeb` 用现成 `web\dist` |
 | `cargo build` 报 `GPUI shaders not found` | 默认着色器目录不存在/被清 | 找 `quad_ps.cso` 所在目录，`$env:GPUI_SHADERS_DIR` 指过去，别删那个目录 |
@@ -812,7 +856,7 @@ git -c core.filemode=false -c core.autocrlf=false -c user.name=decbe -c user.ema
 
 ## 9. 红线（不要做的事）
 
-1. 不修改 `crates/**`、`Cargo.toml`、`Cargo.lock`、`web/**` 的源码（除非用户明确要求重新构建前端；构建产物 `web/dist` 本来就不进 git）。
+1. 不修改 `crates/**`、`Cargo.lock`、`web/**` 的源码（除非用户明确要求重新构建前端；构建产物 `web/dist` 本来就不进 git）；根 `Cargo.toml` **只允许**按 §5.8 在末尾追加 `[profile.release]` 三行，不得改版本号或其他内容。
 2. 不修改 `scripts/steam-audio/x64/*`、`install.ps1`、`configure.ps1`（驱动安装逻辑已验收过，不要动）。
 3. 不改 `scripts/build-windows-bundle.ps1` / `.sh`（保留给 MSVC 宿主 / Linux 交叉 / CI 用）。
 4. 不改 `.github/workflows/package.yml`、不打 tag、不 `git push`、不建 Release、不发布任何东西。
