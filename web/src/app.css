@@ -3308,10 +3308,12 @@ button {
 
 /* ---------- video viewer polish ---------- */
 
+/* The video area is a square-edged screen surface; only the magnifier loupe
+   keeps rounded corners. */
 .video-frame {
-  border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.46), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
 }
 .video-skeleton {
   position: absolute;
