@@ -335,7 +335,7 @@ PALMPAD_BUNDLE_STEAM_AUDIO=1 ./scripts/build-windows-bundle.sh --skip-web
 
 2. 清理临时探针与调试日志，跑全套检查（`cargo fmt/clippy/test --workspace`、`cargo clippy --target x86_64-pc-windows-gnu -p palmpad-media --features audio,video`、`cd web && npm run check && npm test`）。
 
-3. **先向用户汇报测试结果并等待许可**，再决定是否恢复 `.github/workflows/package.yml` 的 `PALMPAD_BUNDLE_STEAM_AUDIO=1`、是否重新打包 / 发布 GitHub Release。
+3. **2026-12-27 已更新**：端到端验收通过后，已恢复 `.github/workflows/package.yml` 的 `PALMPAD_BUNDLE_STEAM_AUDIO=1`（commit `63906e2`），远程 Windows 包（run `52074478397`）已包含 Steam 驱动与 `Install-Steam-Microphone.cmd`。是否更新 GitHub Release 由用户决定。
 
 4. 客户端语音键修复和 `supported()` 修复已经提交并验收，不需要重做；但注意 `82535e0` 的 CI 捆绑改动已被撤回，不要误以为远程包已带驱动。
 
