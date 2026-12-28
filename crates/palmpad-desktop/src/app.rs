@@ -25,6 +25,7 @@ gpui::actions!(
     [
         OpenTabOverview,
         OpenTabDevices,
+        OpenTabAudio,
         OpenTabSettings,
         OpenTabApps,
         OpenTabShortcuts,
@@ -53,7 +54,7 @@ fn switch_tab(cx: &mut App, tab: Tab) {
     });
 }
 
-/// Bind Ctrl/⌘ + 1..6 to the six console pages.
+/// Bind Ctrl/⌘ + 1..7 to the seven console pages.
 fn bind_tab_shortcuts(cx: &mut App) {
     macro_rules! bind_tab {
         ($ctrl:literal, $cmd:literal, $action:ident, $tab:expr) => {{
@@ -66,10 +67,11 @@ fn bind_tab_shortcuts(cx: &mut App) {
     }
     bind_tab!("ctrl-1", "cmd-1", OpenTabOverview, Tab::Overview);
     bind_tab!("ctrl-2", "cmd-2", OpenTabDevices, Tab::Devices);
-    bind_tab!("ctrl-3", "cmd-3", OpenTabSettings, Tab::Settings);
-    bind_tab!("ctrl-4", "cmd-4", OpenTabApps, Tab::Apps);
-    bind_tab!("ctrl-5", "cmd-5", OpenTabShortcuts, Tab::Shortcuts);
-    bind_tab!("ctrl-6", "cmd-6", OpenTabAudit, Tab::Audit);
+    bind_tab!("ctrl-3", "cmd-3", OpenTabAudio, Tab::Audio);
+    bind_tab!("ctrl-4", "cmd-4", OpenTabSettings, Tab::Settings);
+    bind_tab!("ctrl-5", "cmd-5", OpenTabApps, Tab::Apps);
+    bind_tab!("ctrl-6", "cmd-6", OpenTabShortcuts, Tab::Shortcuts);
+    bind_tab!("ctrl-7", "cmd-7", OpenTabAudit, Tab::Audit);
 }
 
 /// Everything the UI needs, registered as a GPUI global.
@@ -89,6 +91,7 @@ pub struct DesktopApp {
     /// The tray exists and close means hide (the old shell's contract).
     pub tray_ready: Arc<AtomicBool>,
     pub main_window: Option<gpui::AnyWindowHandle>,
+    pub main_window_visible: bool,
     pub shell_view: Option<Entity<ShellView>>,
     pub theme_pref: ThemePref,
     pub accent_theme: AccentTheme,
@@ -215,6 +218,10 @@ impl DesktopApp {
             .unwrap_or(false)
     }
 
+    pub fn audio_engine(&self) -> &Arc<palmpad_audio::AudioEngine> {
+        self.shell.app_state.audio_engine()
+    }
+
     fn write_theme_settings(&mut self) {
         let mut settings = self.shell.settings();
         settings.extra.insert(
@@ -290,7 +297,9 @@ impl DesktopApp {
                         #[cfg(not(target_os = "linux"))]
                         let _ = rect;
                     }
-                    window_ctl::show_and_focus(handle, cx);
+                    if window_ctl::show_and_focus(handle, cx) {
+                        cx.global_mut::<DesktopApp>().main_window_visible = true;
+                    }
                     tracing::info!("main window restored from background");
                 } else if !bind.is_empty() {
                     // The window was destroyed (WM or an older build path):
@@ -597,6 +606,7 @@ pub fn run() -> anyhow::Result<()> {
             hud_retry_after: None,
             tray_ready: tray_ready.clone(),
             main_window: None,
+            main_window_visible: false,
             shell_view: None,
             theme_pref,
             accent_theme,
@@ -628,7 +638,9 @@ pub fn run() -> anyhow::Result<()> {
                     .map(|d| d.tray_ready.load(Ordering::SeqCst))
                     .unwrap_or(false);
                 if start_minimized && tray_ready {
-                    window_ctl::hide(main_handle, cx);
+                    if window_ctl::hide(main_handle, cx) {
+                        cx.global_mut::<DesktopApp>().main_window_visible = false;
+                    }
                 } else {
                     window_ctl::show_and_focus(main_handle, cx);
                 }
@@ -809,6 +821,67 @@ pub fn run() -> anyhow::Result<()> {
             });
         })
         .detach();
+
+        // Independent lightweight 30 fps meter refresh: only pulls the audio
+        // snapshot when the window is visible, the engine is enabled and the
+        // user is on the Overview or Audio page.
+        let audio_shell_view = shell_view;
+        let mut last_debug = std::time::Instant::now();
+        cx.spawn(async move |cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(33))
+                .await;
+            cx.update(|cx| {
+                let (engine_ready, handle) = cx
+                    .try_global::<DesktopApp>()
+                    .map(|desktop| {
+                        (
+                            desktop.main_window_visible && desktop.audio_engine().is_enabled(),
+                            desktop.main_window,
+                        )
+                    })
+                    .unwrap_or((false, None));
+                let visible = engine_ready
+                    && handle.is_some_and(|handle| {
+                        handle
+                            .update(cx, |_, window, _| window.is_visible())
+                            .unwrap_or(false)
+                    });
+                if !visible {
+                    return;
+                }
+                let Some(view) = audio_shell_view(cx) else {
+                    return;
+                };
+                let on_meter_tab = view.read(cx).tab;
+                if !matches!(on_meter_tab, Tab::Overview | Tab::Audio) {
+                    return;
+                }
+                let meter = cx
+                    .try_global::<DesktopApp>()
+                    .map(|desktop| desktop.audio_engine().meter_snapshot());
+                let Some(meter) = meter else {
+                    return;
+                };
+                let debug = if on_meter_tab == Tab::Audio
+                    && last_debug.elapsed() >= std::time::Duration::from_secs(1)
+                {
+                    last_debug = std::time::Instant::now();
+                    cx.try_global::<DesktopApp>()
+                        .map(|desktop| desktop.audio_engine().debug_snapshot())
+                } else {
+                    None
+                };
+                view.update(cx, |shell, cx| {
+                    shell.audio_meter = meter;
+                    if let Some(debug) = debug {
+                        shell.audio_debug = debug;
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     });
     Ok(())
 }
@@ -933,6 +1006,7 @@ fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
                     return true;
                 }
                 if window_ctl::hide_current(window) {
+                    cx.global_mut::<DesktopApp>().main_window_visible = false;
                     tracing::info!(
                         tray = tray_ready,
                         "console window hidden to background; relaunch PalmPad to restore it"
@@ -946,7 +1020,9 @@ fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
             });
         })
         .ok();
-    cx.global_mut::<DesktopApp>().main_window = Some(main_handle);
+    let desktop = cx.global_mut::<DesktopApp>();
+    desktop.main_window = Some(main_handle);
+    desktop.main_window_visible = true;
     reapply_console_geometry(main_handle, cx);
 }
 

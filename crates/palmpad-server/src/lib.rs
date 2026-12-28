@@ -94,7 +94,8 @@ pub fn app_with_assets(state: Arc<AppState>, web_dir: Option<PathBuf>) -> Router
         .route("/devices/{id}/revoke", post(device_revoke))
         .route("/audit", get(audit_status))
         .route("/audit/export", get(audit_export))
-        .route("/audit/rotate", post(audit_rotate));
+        .route("/audit/rotate", post(audit_rotate))
+        .route("/debug/audio", get(debug_audio));
 
     let router = match web_dir {
         Some(dir) => router
@@ -192,6 +193,17 @@ fn loopback_only(address: SocketAddr) -> Result<(), Response> {
     } else {
         Err(StatusCode::FORBIDDEN.into_response())
     }
+}
+
+/// Loopback-only audio debug snapshot (never exposes device names or paths).
+async fn debug_audio(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(response) = loopback_only(address) {
+        return response;
+    }
+    Json(state.audio_debug_snapshot()).into_response()
 }
 
 /// List paired devices. Loopback only: the phone must not enumerate peers.
@@ -455,6 +467,38 @@ mod tests {
 
     fn router_from(ip: [u8; 4], state: Arc<AppState>) -> Router {
         app(state).layer(MockConnectInfo(SocketAddr::from((ip, 4242))))
+    }
+
+    #[tokio::test]
+    async fn debug_audio_is_loopback_only() {
+        let state = test_state();
+        let response = router_from([127, 0, 0, 1], state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/debug/audio")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["sample_rate"], 48000);
+        assert_eq!(json["hop_samples"], 480);
+
+        let response = router_from([10, 0, 0, 5], state)
+            .oneshot(
+                Request::builder()
+                    .uri("/debug/audio")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

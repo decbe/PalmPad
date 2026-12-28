@@ -5,12 +5,13 @@
 use gpui::prelude::*;
 use gpui::{div, px, Anchor, Context, Render, Window};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::slider::SliderState;
+use gpui_kit::base::slider::{SliderEvent, SliderState};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
+use palmpad_audio::stage::StageKind;
 
 use crate::ui::components::{
     brand_mark, compact_nav_chip, icon_button, label_button, modal_overlay, modal_title, nav_row,
@@ -27,11 +28,12 @@ use std::sync::atomic::Ordering;
 /// How long the "已复制" feedback stays before reverting.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
 
-/// The six navigation tabs, in sidebar order.
+/// The seven navigation tabs, in sidebar order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Overview,
     Devices,
+    Audio,
     Settings,
     Apps,
     Shortcuts,
@@ -39,9 +41,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Overview,
         Tab::Devices,
+        Tab::Audio,
         Tab::Settings,
         Tab::Apps,
         Tab::Shortcuts,
@@ -52,6 +55,7 @@ impl Tab {
         match self {
             Tab::Overview => "概览与配对",
             Tab::Devices => "设备管理",
+            Tab::Audio => "音频处理",
             Tab::Settings => "触控与显示",
             Tab::Apps => "应用快捷方式",
             Tab::Shortcuts => "快捷键映射",
@@ -63,6 +67,7 @@ impl Tab {
         match self {
             Tab::Overview => "扫码配对手机，查看运行状态",
             Tab::Devices => "权限、在线状态与控制权",
+            Tab::Audio => "AI 降噪、滤镜链、路由与混音",
             Tab::Settings => "上屏方式、语音 API、触控手感与两块 HUD",
             Tab::Apps => "固定到手机快捷栏的应用",
             Tab::Shortcuts => "电脑下发给手机的快捷键按钮",
@@ -77,6 +82,7 @@ impl Tab {
         match self {
             Tab::Overview => IconName::LayoutDashboard,
             Tab::Devices => IconName::MonitorSmartphone,
+            Tab::Audio => IconName::AudioLines,
             Tab::Settings => IconName::Settings,
             Tab::Apps => IconName::LayoutGrid,
             Tab::Shortcuts => IconName::Keyboard,
@@ -239,6 +245,25 @@ pub struct ShellView {
     pub asr_api_key: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub asr_model: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub asr_language: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
+    /// 30 fps audio meter snapshot (pulled by the lightweight timer in app.rs).
+    pub audio_meter: palmpad_audio::AudioMeterSnapshot,
+    /// Debug snapshot refreshed at most once per second on the Audio page.
+    pub audio_debug: palmpad_audio::AudioDebugSnapshot,
+    /// Audio settings mirror and slider entities (Audio page).
+    pub audio_settings: palmpad_audio::AudioSettings,
+    pub audio_sliders: crate::ui::views::audio::AudioSliders,
+    /// Set when a preset replaces slider-backed params; the Audio page syncs
+    /// its sliders on the next render (render is the only place with a Window).
+    pub audio_sliders_dirty: bool,
+    /// Which chain stage rows are expanded on the Audio page.
+    pub audio_stage_open: [bool; StageKind::COUNT],
+    /// 31-band EQ bar interaction: band being dragged, pending persist,
+    /// double-click numeric editor and shared bar bounds.
+    pub audio_eq31_drag: Option<usize>,
+    pub audio_eq31_dirty: bool,
+    pub audio_eq31_edit: Option<usize>,
+    pub audio_eq31_input: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
+    pub audio_eq31_bar: crate::ui::views::audio::Eq31BarBounds,
 }
 
 /// What the apps page works on between rescans.
@@ -294,6 +319,18 @@ pub fn store_magnifier_size(
     Ok(())
 }
 
+/// Persist the audio settings and hot-reload the engine.
+pub fn store_audio_settings(
+    shell: &crate::runtime::Shell,
+    mut audio: palmpad_audio::AudioSettings,
+) -> Result<(), String> {
+    audio = audio.sanitized();
+    let mut settings = shell.settings();
+    settings.audio = audio.clone();
+    shell.store_settings(settings)?;
+    Ok(())
+}
+
 /// Persist the PC shortcut list and push it to every live phone.
 pub fn store_shortcuts(
     shell: &crate::runtime::Shell,
@@ -330,6 +367,8 @@ impl ShellView {
             palmpad_server::settings::HUD_OPACITY_MIN,
             palmpad_server::settings::HUD_OPACITY_MAX,
         );
+        let audio = settings.audio.sanitized();
+        let audio_sliders = crate::ui::views::audio::AudioSliders::new(&audio, cx);
         // Slider events drive the settings page: live labels while dragging,
         // persist + broadcast on release.
         cx.subscribe(&sensitivity, Self::on_pointer_slider).detach();
@@ -340,6 +379,9 @@ impl ShellView {
             // Opacity preview only persists on release (settings.rs owns it).
         })
         .detach();
+        for entity in audio_sliders.all() {
+            cx.subscribe(&entity, Self::on_audio_slider).detach();
+        }
         let desktop = cx.global::<crate::app::DesktopApp>();
         Self {
             tab: Tab::Overview,
@@ -403,6 +445,17 @@ impl ShellView {
             asr_api_key: None,
             asr_model: None,
             asr_language: None,
+            audio_meter: palmpad_audio::AudioMeterSnapshot::default(),
+            audio_debug: palmpad_audio::AudioDebugSnapshot::default(),
+            audio_settings: audio,
+            audio_sliders,
+            audio_sliders_dirty: false,
+            audio_stage_open: [false; StageKind::COUNT],
+            audio_eq31_drag: None,
+            audio_eq31_dirty: false,
+            audio_eq31_edit: None,
+            audio_eq31_input: None,
+            audio_eq31_bar: crate::ui::views::audio::Eq31BarBounds::default(),
         }
     }
 
@@ -438,7 +491,7 @@ impl ShellView {
     fn on_pointer_slider(
         &mut self,
         _slider: gpui::Entity<SliderState>,
-        event: &gpui_kit::base::slider::SliderEvent,
+        event: &SliderEvent,
         cx: &mut Context<Self>,
     ) {
         // Read the three current values straight from the entities.
@@ -476,6 +529,50 @@ impl ShellView {
             }
         }
         cx.notify();
+    }
+
+    /// Audio slider moved: mirror live values on Change, persist on Release.
+    fn on_audio_slider(
+        &mut self,
+        slider: gpui::Entity<SliderState>,
+        event: &SliderEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match slider.read(cx).value() {
+            gpui_kit::base::slider::SliderValue::Single(value) => value,
+            gpui_kit::base::slider::SliderValue::Range(start, _) => start,
+        };
+        let mut audio = self.audio_settings.clone();
+        if !self.audio_sliders.apply(&slider, value, &mut audio) {
+            return;
+        }
+        let sanitized = audio.clone().sanitized();
+        if sanitized != audio {
+            // Sanitizing changed the value (e.g. gate hysteresis); sync the
+            // slider entities back to the clamped value on the next render.
+            self.audio_sliders_dirty = true;
+        }
+        let audio = sanitized;
+        match event {
+            gpui_kit::base::slider::SliderEvent::Change(_) => {
+                self.audio_settings = audio;
+                cx.notify();
+            }
+            gpui_kit::base::slider::SliderEvent::Release(_) => {
+                let desktop = cx.global_mut::<crate::app::DesktopApp>();
+                match crate::ui::views::shell::store_audio_settings(&desktop.shell, audio.clone()) {
+                    Ok(()) => {
+                        self.audio_settings = audio;
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("音频设置保存失败：{error}"));
+                        self.audio_sliders_dirty = true;
+                    }
+                }
+                cx.notify();
+            }
+        }
     }
 
     pub fn saved_recently(&self) -> bool {
@@ -873,6 +970,7 @@ impl Render for ShellView {
         let content = match self.tab {
             Tab::Overview => crate::ui::views::overview::render(self, window, cx, &p, &layout),
             Tab::Devices => crate::ui::views::devices::render(self, window, cx, &p, &layout),
+            Tab::Audio => crate::ui::views::audio::render(self, window, cx, &p, &layout),
             Tab::Settings => crate::ui::views::settings::render(self, window, cx, &p, &layout),
             Tab::Apps => crate::ui::views::apps::render(self, window, cx, &p, &layout),
             Tab::Shortcuts => crate::ui::views::shortcuts::render(self, window, cx, &p, &layout),
@@ -1024,7 +1122,10 @@ impl ShellView {
         // Three quiet semantic groups instead of a flat wall of rows.
         let groups: [(&'static str, &[Tab]); 3] = [
             ("连接", &[Tab::Overview, Tab::Devices]),
-            ("体验与外设", &[Tab::Settings, Tab::Apps, Tab::Shortcuts]),
+            (
+                "体验与外设",
+                &[Tab::Audio, Tab::Settings, Tab::Apps, Tab::Shortcuts],
+            ),
             ("系统", &[Tab::Audit]),
         ];
         let mut nav = div().v_flex().gap_1().px(px(12.));

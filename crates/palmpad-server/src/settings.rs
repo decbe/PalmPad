@@ -499,6 +499,9 @@ pub struct Settings {
     pub console_window: ConsoleWindowSettings,
     /// Device-record retention.
     pub devices: DeviceSettings,
+    /// Audio processing chain (default disabled, zero side effects).
+    #[serde(default)]
+    pub audio: palmpad_audio::AudioSettings,
     /// Keys this build does not understand, kept so a rewrite is lossless.
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
@@ -523,6 +526,7 @@ impl Default for Settings {
             shortcuts: Vec::new(),
             console_window: ConsoleWindowSettings::default(),
             devices: DeviceSettings::default(),
+            audio: palmpad_audio::AudioSettings::default(),
             extra: Map::new(),
         }
     }
@@ -613,6 +617,7 @@ impl Settings {
         self.shortcuts = sanitize_shortcuts(&self.shortcuts);
         self.console_window = self.console_window.sanitized();
         self.devices = self.devices.sanitized();
+        self.audio = self.audio.sanitized();
         self
     }
 }

@@ -1168,4 +1168,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&source);
         let _ = std::fs::remove_dir_all(&target);
     }
+
+    #[test]
+    fn legacy_settings_without_audio_field_load_defaults_losslessly() {
+        let dir = temp_dir("legacy-no-audio");
+        let legacy = r#"{
+            "insert_mode": "direct",
+            "send_mode": "manual",
+            "max_records": 42,
+            "show_quick_bar": true,
+            "hud_font_size": 18
+        }"#;
+        std::fs::write(dir.join("settings.json"), legacy).unwrap();
+        let settings = Settings::load(&dir.join("settings.json"));
+        assert_eq!(settings.insert_mode, InsertMode::Direct);
+        assert_eq!(settings.send_mode, SendMode::Manual);
+        assert_eq!(settings.max_records, 42);
+        assert!(settings.show_quick_bar);
+        assert_eq!(
+            settings.extra.get("hud_font_size"),
+            Some(&serde_json::json!(18))
+        );
+        assert_eq!(settings.audio, palmpad_audio::AudioSettings::default());
+        assert!(!settings.audio.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_audio_settings_load_with_p2_defaults_and_keep_chain_order() {
+        use palmpad_audio::stage::StageKind;
+
+        let dir = temp_dir("p1-audio");
+        let p1 = r#"{
+            "audio": {
+                "enabled": true,
+                "preset": "stream",
+                "chain": ["hpf", "denoise", "agc", "limiter"],
+                "hpf": { "enabled": true, "cutoff_hz": 60.0 },
+                "denoise": { "enabled": true, "strength": 0.65, "floor_preserve": 0.08 },
+                "agc": {
+                    "enabled": true,
+                    "target_dbfs": -16.0,
+                    "max_gain_db": 18.0,
+                    "attack_ms": 20.0,
+                    "release_ms": 300.0,
+                    "silence_gate_dbfs": -50.0
+                },
+                "limiter": { "enabled": true, "ceiling_dbfs": -0.5, "release_ms": 50.0 }
+            }
+        }"#;
+        std::fs::write(dir.join("settings.json"), p1).unwrap();
+        let settings = Settings::load(&dir.join("settings.json"));
+        assert!(settings.audio.enabled);
+        assert_eq!(settings.audio.preset, palmpad_audio::AudioPreset::Stream);
+        assert_eq!(settings.audio.hpf.cutoff_hz, 60.0);
+        assert_eq!(settings.audio.denoise.strength, 0.65);
+        // P2 stages load with neutral defaults and stay off.
+        assert!(!settings.audio.polarity.enabled);
+        assert!(!settings.audio.gate.enabled);
+        assert!(!settings.audio.expander.enabled);
+        assert!(!settings.audio.eq3.enabled);
+        assert!(!settings.audio.eq31.enabled);
+        assert_eq!(
+            settings.audio.eq31.gains_db,
+            [0.0; palmpad_audio::params::EQ31_BANDS]
+        );
+        assert!(!settings.audio.comp.enabled);
+        assert!(!settings.audio.upward.enabled);
+        assert!(!settings.audio.denoise.high_quality);
+        // The saved P1 order is preserved and missing kinds are appended.
+        assert_eq!(
+            &settings.audio.chain[..4],
+            &[
+                StageKind::Hpf,
+                StageKind::Denoise,
+                StageKind::Agc,
+                StageKind::Limiter
+            ]
+        );
+        assert_eq!(settings.audio.chain.len(), StageKind::COUNT);
+        for kind in StageKind::ALL {
+            assert!(settings.audio.chain.contains(&kind), "missing {kind:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

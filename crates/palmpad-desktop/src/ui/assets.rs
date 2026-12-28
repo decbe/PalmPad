@@ -41,6 +41,10 @@ gpui_kit::assets::icon_assets!(
         Minimize,
         ChevronLeft,
         ChevronRight,
+        ChevronDown,
+        ChevronUp,
+        ArrowUp,
+        ArrowDown,
         GripVertical,
         CircleX,
         CircleCheck,
@@ -49,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         Square,
         AppWindow,
         FolderOpen,
+        AudioLines,
+        Mic,
     ]
 );
 
@@ -307,6 +313,10 @@ mod tests {
             gpui_kit::assets::IconName::Minimize,
             gpui_kit::assets::IconName::ChevronLeft,
             gpui_kit::assets::IconName::ChevronRight,
+            gpui_kit::assets::IconName::ChevronDown,
+            gpui_kit::assets::IconName::ChevronUp,
+            gpui_kit::assets::IconName::ArrowUp,
+            gpui_kit::assets::IconName::ArrowDown,
             gpui_kit::assets::IconName::GripVertical,
             gpui_kit::assets::IconName::CircleX,
             gpui_kit::assets::IconName::CircleCheck,
@@ -315,6 +325,8 @@ mod tests {
             gpui_kit::assets::IconName::Square,
             gpui_kit::assets::IconName::AppWindow,
             gpui_kit::assets::IconName::FolderOpen,
+            gpui_kit::assets::IconName::AudioLines,
+            gpui_kit::assets::IconName::Mic,
         ];
         for icon in bundled {
             let path = icon.path();

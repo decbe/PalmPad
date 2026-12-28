@@ -244,8 +244,173 @@ pub fn mono_font_family(cx: &App) -> gpui::SharedString {
     Theme::global(cx).mono_font_family.clone()
 }
 
+/// Map the PalmPad palette onto every gpui-component `ThemeColor` token.
+///
+/// Only fields assigned here follow the active appearance and accent; any
+/// token left alone keeps the stock gpui-component default (e.g. the default
+/// scrollbar thumb, slider bar, switch track or list/tab fills), which is why
+/// controls such as the scrollbar used to stay on the default palette when
+/// the theme changed.
+pub fn apply_palette(colors: &mut gpui_kit::component::theme::ThemeColor, p: &Palette, dark: bool) {
+    let transparent = gpui::transparent_black();
+    let overlay = if dark {
+        gpui::black().opacity(0.2)
+    } else {
+        gpui::black().opacity(0.05)
+    };
+    colors.background = p.bg;
+    colors.foreground = p.ink;
+    colors.popover = p.surface;
+    colors.popover_foreground = p.ink;
+    colors.secondary = p.fill;
+    colors.secondary_hover = p.surface_3;
+    colors.secondary_active = p.surface_3;
+    colors.secondary_foreground = p.ink;
+    colors.border = p.line;
+    colors.ring = p.accent;
+    colors.muted = p.fill;
+    colors.muted_foreground = p.muted;
+    colors.primary = p.accent;
+    colors.primary_hover = p.accent_hover;
+    colors.primary_active = p.accent_hover;
+    colors.primary_foreground = p.accent_ink;
+    // gpui-component buttons read their own button_* tokens, not the generic
+    // primary/secondary colors.
+    colors.button = p.fill;
+    colors.button_hover = p.surface_3;
+    colors.button_active = p.surface_3;
+    colors.button_foreground = p.ink;
+    colors.button_primary = p.accent;
+    colors.button_primary_hover = p.accent_hover;
+    colors.button_primary_active = p.accent_hover;
+    colors.button_primary_foreground = p.accent_ink;
+    colors.button_secondary = p.fill;
+    colors.button_secondary_hover = p.surface_3;
+    colors.button_secondary_active = p.surface_3;
+    colors.button_secondary_foreground = p.ink;
+    colors.button_danger = p.danger;
+    colors.button_danger_hover = p.danger.opacity(0.9);
+    colors.button_danger_active = p.danger.opacity(0.85);
+    colors.button_danger_foreground = p.on_semantic;
+    colors.button_warning = p.warn;
+    colors.button_warning_hover = p.warn.opacity(0.9);
+    colors.button_warning_active = p.warn.opacity(0.85);
+    colors.button_warning_foreground = p.on_semantic;
+    colors.button_success = p.ok;
+    colors.button_success_hover = p.ok.opacity(0.9);
+    colors.button_success_active = p.ok.opacity(0.85);
+    colors.button_success_foreground = p.on_semantic;
+    colors.button_info = p.accent;
+    colors.button_info_hover = p.accent_hover;
+    colors.button_info_active = p.accent_hover;
+    colors.button_info_foreground = p.accent_ink;
+    colors.accent = p.accent_soft;
+    colors.accent_foreground = p.accent_text;
+    colors.danger = p.danger;
+    colors.danger_hover = p.danger.opacity(0.9);
+    colors.danger_active = p.danger.opacity(0.85);
+    colors.danger_foreground = p.on_semantic;
+    colors.success = p.ok;
+    colors.success_hover = p.ok.opacity(0.9);
+    colors.success_active = p.ok.opacity(0.85);
+    colors.success_foreground = p.on_semantic;
+    colors.warning = p.warn;
+    colors.warning_hover = p.warn.opacity(0.9);
+    colors.warning_active = p.warn.opacity(0.85);
+    colors.warning_foreground = p.on_semantic;
+    colors.info = p.accent;
+    colors.info_hover = p.accent_hover;
+    colors.info_active = p.accent_hover;
+    colors.info_foreground = p.accent_ink;
+    // `input` is the Input/Select border token (the background comes from
+    // `input_background()` derived from `background`).
+    colors.input = p.line;
+    colors.caret = p.accent;
+    colors.selection = p.accent_soft;
+    colors.link = p.accent_text;
+    colors.link_hover = p.accent_hover;
+    colors.link_active = p.accent_hover;
+    // Scrollbar: transparent track, neutral thumb that follows light/dark.
+    colors.scrollbar = transparent;
+    colors.scrollbar_thumb = p.muted.opacity(0.55);
+    colors.scrollbar_thumb_hover = p.muted.opacity(0.8);
+    // Sliders, switches, progress bars.
+    colors.slider_bar = p.accent;
+    colors.slider_thumb = p.accent_ink;
+    colors.switch = p.surface_3;
+    colors.switch_thumb = p.surface;
+    colors.progress_bar = p.accent;
+    colors.skeleton = p.fill;
+    // Lists, tables, tabs and collapsible surfaces.
+    colors.list = p.surface;
+    colors.list_hover = p.fill;
+    colors.list_active = p.accent_soft;
+    colors.list_active_border = p.accent;
+    colors.list_even = p.surface;
+    colors.list_head = p.fill;
+    colors.list_highlight_foreground = p.accent_text;
+    colors.table = p.surface;
+    colors.table_hover = p.fill;
+    colors.table_active = p.accent_soft;
+    colors.table_active_border = p.accent;
+    colors.table_even = p.surface;
+    colors.table_head = p.fill;
+    colors.table_head_foreground = p.muted;
+    colors.table_foot = p.fill;
+    colors.table_foot_foreground = p.muted;
+    colors.table_row_border = p.line;
+    colors.tab = p.bg;
+    colors.tab_active = p.surface;
+    colors.tab_active_foreground = p.ink;
+    colors.tab_bar = p.bg;
+    colors.tab_bar_segmented = p.fill;
+    colors.tab_foreground = p.ink_2;
+    colors.accordion = p.bg;
+    colors.group_box = p.fill;
+    colors.group_box_foreground = p.ink;
+    colors.description_list_label = p.fill;
+    colors.description_list_label_foreground = p.ink_2;
+    colors.drag_border = p.accent.opacity(0.65);
+    colors.drop_target = p.accent_soft;
+    colors.overlay = overlay;
+    colors.window_border = p.line;
+    colors.title_bar = if dark { p.surface } else { p.bg };
+    colors.title_bar_border = p.line;
+    colors.status_bar = p.surface;
+    colors.status_bar_border = p.line;
+    colors.sidebar = if dark { p.surface } else { p.bg };
+    colors.sidebar_foreground = p.ink;
+    colors.sidebar_border = p.line;
+    colors.sidebar_accent = p.accent_soft;
+    colors.sidebar_accent_foreground = p.accent_text;
+    colors.sidebar_primary = p.accent;
+    colors.sidebar_primary_foreground = p.accent_ink;
+    // Base chart / color primitives.
+    colors.red = p.danger;
+    colors.red_light = p.danger.opacity(0.8);
+    colors.green = p.ok;
+    colors.green_light = p.ok.opacity(0.8);
+    colors.blue = p.accent;
+    colors.blue_light = p.accent.opacity(0.8);
+    colors.yellow = p.warn;
+    colors.yellow_light = p.warn.opacity(0.8);
+    colors.magenta = p.accent_hover;
+    colors.magenta_light = p.accent_hover.opacity(0.8);
+    colors.cyan = p.ok;
+    colors.cyan_light = p.ok.opacity(0.8);
+    colors.chart_1 = p.accent;
+    colors.chart_2 = p.accent_hover;
+    colors.chart_3 = p.ok;
+    colors.chart_4 = p.warn;
+    colors.chart_5 = p.danger;
+    colors.chart_bullish = p.ok;
+    colors.chart_bearish = p.danger;
+    colors.chart_grid = p.line;
+}
+
 /// Map the PalmPad palette onto the global gpui-component theme, so stock
-/// Buttons / Inputs / Switches / Dialogs all render with the active accent.
+/// Buttons / Inputs / Switches / Dialogs / scrollbars all render with the
+/// active accent and appearance.
 pub fn apply_theme(mode: ThemeMode, accent: AccentTheme, cx: &mut App) {
     let index = AccentTheme::ALL
         .iter()
@@ -256,78 +421,11 @@ pub fn apply_theme(mode: ThemeMode, accent: AccentTheme, cx: &mut App) {
     let p = palette(mode, accent);
     Theme::change(mode, None, cx);
     // Use Theme::update rather than mutating colors through global_mut: the
-    // component tokens (buttons, inputs, menus) are derived from colors and
-    // only reconcile through the update path. Without it stock primary
-    // buttons stay on the default neutral-900 fill instead of the accent.
+    // component tokens (buttons, inputs, scrollbar, ...) are derived from
+    // colors and only reconcile through the update path.
     Theme::update(cx, |theme| {
-        let colors = &mut theme.colors;
+        apply_palette(&mut theme.colors, &p, dark);
         theme.font_family = UI_FONT_FAMILY.into();
-        colors.background = p.bg;
-        colors.foreground = p.ink;
-        colors.popover = p.surface;
-        colors.popover_foreground = p.ink;
-        colors.secondary = p.fill;
-        colors.secondary_hover = p.surface_3;
-        colors.secondary_active = p.surface_3;
-        colors.secondary_foreground = p.ink;
-        colors.border = p.line;
-        colors.ring = p.accent;
-        colors.muted = p.fill;
-        colors.muted_foreground = p.muted;
-        colors.primary = p.accent;
-        colors.primary_hover = p.accent_hover;
-        colors.primary_active = p.accent_hover;
-        colors.primary_foreground = p.accent_ink;
-        // gpui-component buttons read their own button_* tokens, not the
-        // generic primary/secondary colors. Map every variant so filled
-        // actions follow the active accent and the appearance mode.
-        colors.button = p.fill;
-        colors.button_hover = p.surface_3;
-        colors.button_active = p.surface_3;
-        colors.button_foreground = p.ink;
-        colors.button_primary = p.accent;
-        colors.button_primary_hover = p.accent_hover;
-        colors.button_primary_active = p.accent_hover;
-        colors.button_primary_foreground = p.accent_ink;
-        colors.button_secondary = p.fill;
-        colors.button_secondary_hover = p.surface_3;
-        colors.button_secondary_active = p.surface_3;
-        colors.button_secondary_foreground = p.ink;
-        colors.button_danger = p.danger;
-        colors.button_danger_hover = p.danger.opacity(0.9);
-        colors.button_danger_active = p.danger.opacity(0.85);
-        colors.button_danger_foreground = p.on_semantic;
-        colors.button_warning = p.warn;
-        colors.button_warning_hover = p.warn.opacity(0.9);
-        colors.button_warning_active = p.warn.opacity(0.85);
-        colors.button_warning_foreground = p.on_semantic;
-        colors.button_success = p.ok;
-        colors.button_success_hover = p.ok.opacity(0.9);
-        colors.button_success_active = p.ok.opacity(0.85);
-        colors.button_success_foreground = p.on_semantic;
-        colors.button_info = p.accent;
-        colors.button_info_hover = p.accent_hover;
-        colors.button_info_active = p.accent_hover;
-        colors.button_info_foreground = p.accent_ink;
-        colors.accent = p.accent_soft;
-        colors.accent_foreground = p.accent_text;
-        colors.danger = p.danger;
-        colors.danger_hover = p.danger.opacity(0.9);
-        colors.danger_foreground = p.on_semantic;
-        colors.success = p.ok;
-        colors.success_foreground = p.on_semantic;
-        colors.warning = p.warn;
-        colors.warning_foreground = p.on_semantic;
-        colors.input = p.surface;
-        colors.caret = p.accent;
-        colors.selection = p.accent_soft;
-        colors.link = p.accent_text;
-        colors.title_bar = if dark { p.surface } else { p.bg };
-        colors.sidebar = if dark { p.surface } else { p.bg };
-        colors.sidebar_foreground = p.ink;
-        colors.sidebar_border = p.line;
-        colors.sidebar_accent = p.accent_soft;
-        colors.sidebar_accent_foreground = p.accent_text;
         theme.radius = px(RADIUS_MD);
         theme.radius_lg = px(RADIUS_XL);
         theme.shadow = true;
@@ -434,6 +532,38 @@ mod tests {
                 assert_eq!(first.danger, next.danger);
             }
         }
+    }
+
+    #[test]
+    fn palette_maps_component_tokens_for_both_modes() {
+        use super::apply_palette;
+        use gpui_kit::component::theme::{ThemeColor, ThemeMode};
+        let mut light = ThemeColor::default();
+        let mut dark = ThemeColor::default();
+        let pl = palette(ThemeMode::Light, AccentTheme::Cupertino);
+        let pd = palette(ThemeMode::Dark, AccentTheme::Cupertino);
+        apply_palette(&mut light, &pl, false);
+        apply_palette(&mut dark, &pd, true);
+        assert_eq!(light.scrollbar_thumb, pl.muted.opacity(0.55));
+        assert_eq!(dark.scrollbar_thumb, pd.muted.opacity(0.55));
+        assert_ne!(light.scrollbar_thumb, dark.scrollbar_thumb);
+        assert_eq!(light.slider_bar, pl.accent);
+        assert_eq!(dark.slider_bar, pd.accent);
+        assert_eq!(light.input, pl.line);
+        assert_eq!(dark.input, pd.line);
+        assert_ne!(light.input, dark.input);
+        assert_eq!(light.switch, pl.surface_3);
+        assert_eq!(dark.switch, pd.surface_3);
+        assert_eq!(light.switch_thumb, pl.surface);
+        assert_eq!(light.tab_active, pl.surface);
+        assert_eq!(dark.tab_active, pd.surface);
+        assert_eq!(light.list_hover, pl.fill);
+        assert_eq!(light.progress_bar, pl.accent);
+        assert_eq!(dark.drop_target, pd.accent_soft);
+        assert_eq!(light.title_bar, pl.bg);
+        assert_eq!(dark.title_bar, pd.surface);
+        assert_eq!(light.sidebar, pl.bg);
+        assert_eq!(dark.sidebar, pd.surface);
     }
 
     #[test]
