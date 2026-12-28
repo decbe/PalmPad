@@ -15,6 +15,7 @@ import { WsMicController } from "../wsMic";
 import { HISTORY_FONT_PX, type HistoryItem } from "../history";
 import { type UploadItem } from "../upload";
 import { DictationController, type AsrHostStatus, type DictationState } from "../asr";
+import { DEFAULT_AUDIO_FX, type AudioFxState } from "../audioFx";
 import { DEFAULT_ATTACHMENT_LIMITS, type AttachmentLimits } from "../attachments";
 import { DEFAULT_MAGNIFIER_SIZE, type MagnifierSize, type VideoCursor } from "../videoView";
 import { DEFAULT_POINTER, PointerMotion, type PointerConfig } from "../pointer";
@@ -181,6 +182,7 @@ export class AppState {
   apps = $state<AppShortcut[]>([]);
   appBusy = $state("");
   audioStatus = $state<AudioStatus>("off");
+  audioFx = $state<AudioFxState>({ ...DEFAULT_AUDIO_FX });
   audioTransport = $state<AudioTransport | null>(null);
   asrHost = $state<AsrHostStatus | null>(null);
   dictationState = $state<DictationState>("idle");

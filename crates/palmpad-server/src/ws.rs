@@ -1030,7 +1030,17 @@ async fn handle_frame(
                         "gestures": settings.pointer.gestures,
                     }),
                 }));
+                replies.push(ControlMessage::Config(Config {
+                    key: "audio_fx".into(),
+                    value: state.audio_fx_config_json(),
+                }));
                 return Ok(replies);
+            }
+            if config.key == "audio_fx" {
+                return Ok(vec![ControlMessage::Config(Config {
+                    key: "audio_fx".into(),
+                    value: state.audio_fx_config_json(),
+                })]);
             }
             if config.key == "rtc" {
                 return Ok(vec![ControlMessage::Config(Config {
@@ -2041,5 +2051,46 @@ mod tests {
             control_denied_response(&state, &state.devices.find_by_id(&id).unwrap(), generation);
         assert!(messages.is_empty());
         assert_eq!(state.control_state().device_id(), Some(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn telemetry_and_audio_fx_config_requests_include_audio_fx() {
+        let state = state();
+        let phone = Device::new("phone", vec![5u8; 32]);
+        let id = phone.id.clone();
+        state.devices.insert(phone);
+        let (_pushed, generation) = state.register_session(&id, &[5u8; 32]);
+        let device = state.devices.find_by_id(&id).unwrap();
+        let frame = encode_control(&ControlMessage::Config(Config {
+            key: "telemetry".into(),
+            value: serde_json::Value::Null,
+        }))
+        .unwrap();
+        let replies = handle_frame(&frame, &state, &device, generation, None)
+            .await
+            .unwrap();
+        assert!(
+            replies.iter().any(|m| matches!(
+                m,
+                ControlMessage::Config(c)
+                    if c.key == "audio_fx" && c.value == state.audio_fx_config_json()
+            )),
+            "telemetry reply missing audio_fx: {replies:?}"
+        );
+
+        let frame = encode_control(&ControlMessage::Config(Config {
+            key: "audio_fx".into(),
+            value: serde_json::Value::Null,
+        }))
+        .unwrap();
+        let replies = handle_frame(&frame, &state, &device, generation, None)
+            .await
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0], ControlMessage::Config(c) if c.key == "audio_fx"),
+            "unexpected reply: {:?}",
+            replies[0]
+        );
     }
 }

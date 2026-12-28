@@ -1,0 +1,25 @@
+[package]
+name = "palmpad-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
+realfft.workspace = true
+nnnoiseless.workspace = true
+deep-filter-rt = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+
+[features]
+default = []
+# Optional DeepFilterNet3 high-quality denoise engine (P2). Off by default:
+# default builds stay pure Rust with no heavy inference dependencies.
+# Note: `deep-filter-rt 0.2.1` declares rust-version 1.96, so the `dfn`
+# feature requires Rust >= 1.96 even though the default build keeps the
+# workspace MSRV (1.89).
+dfn = ["dep:deep-filter-rt", "dep:ndarray"]

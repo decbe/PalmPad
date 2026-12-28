@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::StyledExt as _;
 
-use super::shell::ShellView;
+use super::shell::{ShellView, Tab};
 use crate::ui::assets::qr_canvas;
 use crate::ui::components::{
     card, card_title, help_disclosure, help_disclosure_custom, icon_text, pill, segmented_fill,
@@ -651,7 +651,8 @@ fn overview_side(
                         )),
                 ),
         )
-        .child(screen_share_card(p, cx));
+        .child(screen_share_card(p, cx))
+        .child(audio_card(shell, cx, p));
 
     if shell.paired_count == 0 {
         body = body.child(
@@ -896,4 +897,165 @@ fn step(no: &'static str, text: &'static str, p: &Palette) -> gpui::Div {
                 .text_color(p.ink_2)
                 .child(text.to_string()),
         )
+}
+
+/// Compact audio visualization card on the Overview page.
+/// Off: one quiet row with an "开启" button. On: quick pills, VU meters and
+/// 64-band pre/post spectrum bars (computed off the audio hot path).
+fn audio_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
+    let enabled = shell.audio_settings.enabled;
+    if !enabled {
+        let enable = Button::new("overview-audio-enable")
+            .label("开启")
+            .on_click(cx.listener(|shell, _, _, cx| {
+                let mut audio = shell.audio_settings.clone();
+                audio.enabled = true;
+                shell.commit_audio_settings(audio, cx);
+            }));
+        return card(p)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(TEXT_HINT))
+                    .text_color(p.muted)
+                    .child("音频处理未开启"),
+            )
+            .child(enable)
+            .into_any_element();
+    }
+
+    let meter = shell.audio_meter.clone();
+    let denoise = shell.audio_settings.denoise.enabled;
+    let toggle_denoise = Button::new("overview-audio-denoise")
+        .label(if denoise {
+            "降噪 · 开"
+        } else {
+            "降噪 · 关"
+        })
+        .on_click(cx.listener(|shell, _, _, cx| {
+            let mut audio = shell.audio_settings.clone();
+            let next = !shell.audio_settings.denoise.enabled;
+            audio.denoise.enabled = next;
+            audio.preset = palmpad_audio::AudioPreset::Custom;
+            shell.commit_audio_settings(audio, cx);
+        }));
+    let details = Button::new("overview-audio-details")
+        .label("详细设置 →")
+        .on_click(cx.listener(|shell, _, _, cx| shell.set_tab(Tab::Audio, cx)));
+
+    let vu = |label: &'static str, value: f32, p: &Palette| {
+        div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_size(px(TEXT_BADGE))
+                    .text_color(p.muted)
+                    .child(label)
+                    .child(format!("{:.0}%", (value * 100.0).clamp(0.0, 100.0))),
+            )
+            .child(
+                div().h(px(6.)).w(px(140.)).rounded_full().bg(p.fill).child(
+                    div()
+                        .h_full()
+                        .w(px((value * 140.0).clamp(0.0, 140.0)))
+                        .rounded_full()
+                        .bg(p.accent),
+                ),
+            )
+    };
+
+    let bars = div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap_px()
+        .h(px(54.))
+        .flex_1()
+        .min_w(px(160.))
+        .children(
+            meter
+                .spectrum_pre
+                .iter()
+                .zip(meter.spectrum_post.iter())
+                .map(|(&pre, &post)| {
+                    let pre_h = (pre * 52.0).round() as u32;
+                    let post_h = (post * 52.0).round() as u32;
+                    div()
+                        .relative()
+                        .flex_1()
+                        .h(px(54.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(pre_h.max(1) as f32))
+                                .mt(px((54 - pre_h.max(1)) as f32))
+                                .bg(p.muted.opacity(0.35)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(post_h.max(1) as f32))
+                                .bg(p.accent),
+                        )
+                }),
+        );
+
+    card(p)
+        .v_flex()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(toggle_denoise)
+                        .child(pill(
+                            format!("延迟 {:.1} ms", meter.latency_ms),
+                            p.fill,
+                            p.ink_2,
+                        )),
+                )
+                .child(details),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_4()
+                .items_end()
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .child(vu("输入", meter.input_rms, p))
+                        .child(vu("输出", meter.output_rms, p)),
+                )
+                .child(bars),
+        )
+        .child(
+            div()
+                .text_size(px(TEXT_BADGE))
+                .text_color(p.muted)
+                .child("浅色 = 处理前 · 强调色 = 处理后"),
+        )
+        .into_any_element()
 }

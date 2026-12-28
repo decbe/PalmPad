@@ -12,6 +12,7 @@ palmpad-input = { path = "../palmpad-input" }
 palmpad-protocol = { path = "../palmpad-protocol" }
 palmpad-media = { path = "../palmpad-media" }
 palmpad-webrtc = { path = "../palmpad-webrtc" }
+palmpad-audio = { path = "../palmpad-audio" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

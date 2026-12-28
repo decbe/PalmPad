@@ -238,3 +238,72 @@ yet.
   ICE stayed `checking` until the 8 s timeout and the PWA automatically fell
   back to legacy `/ws/media` audio (decoded AudioBufferSource frames, server
   `audio_stream`/`audio_stop` audit counters) without losing the audio intent.
+
+## Audio Studio — P1 + P2 (2026-12-28)
+
+`crates/palmpad-audio` is a pure-Rust, zero-heap-allocation audio engine inserted
+between the phone microphone and the virtual microphone, driven from
+`palmpad-server` (`feature = "audio"`). Protocol stays v6; settings migrate
+through `settings.json` with `#[serde(default)]` and a lossless
+P1→P2 migration test.
+
+### P1 — denoise MVP + desktop Audio page
+
+- `nnnoiseless` (48 kHz / 480-sample hops, `[-32768, 32767]` i16 scale) with
+  strength/floor-preserve mixing; `/debug/audio` loopback-only snapshot;
+  `audio_fx` config broadcast to the phone for the "降噪中" badge.
+- Desktop Audio page: master switch, presets (会议/直播/安静/自定义), HPF /
+  Denoise / AGC / Limiter chain, and an advanced debug card.
+
+### P2 — OBS-style filters, 31-band EQ, chain reordering, optional DFN
+
+- New self-written stages (param names/ranges/defaults aligned with OBS):
+  `gate` (open/close threshold, attack/hold/release), `comp` (ratio,
+  threshold, attack, release, output gain), `expander`, `upward`, `eq3`
+  (low/mid/high shelf/peak), `polarity` (10 ms fade-safe inversion), and
+  `eq31` (ISO 1/3-octave 20 Hz–20 kHz RBJ peaking biquads, ±24 dB, low/high
+  cut). Coefficients are computed off the realtime thread in
+  `AtomicHotParams::store` and glide in at 25%/hop, so hot parameter changes
+  are click-free.
+- Synthetic-signal unit tests cover the dynamics stages' thresholds and time
+  constants, the HPF / 3-band / 31-band frequency responses (±0.5 dB) and
+  adjacent-sample click detection on hot parameter changes; acceptance
+  includes a counting-allocator zero-allocation check for `process_hop`,
+  `FrameAdapter` and `process_phone_mic_i16`.
+- Desktop Audio page rebuilt: the processing chain shows every stage as a
+  row with a drag handle (GPUI drag-and-drop reorder), ↑/↓ buttons, a switch
+  and collapsible parameters (38 sliders); the 31-band EQ renders an
+  interactive horizontal band bar (drag a dot ±24 dB, double-click for a
+  numeric input, 平坦/人声/低音/高音 presets) with low/high cut toggles.
+- Optional `dfn` feature (`deep-filter-rt`, MIT/Apache-2.0, pure Rust tract
+  inference): a 48 kHz DeepFilterNet3 engine (30 ms latency) behind a UI
+  switch that is hidden when the feature is off. It prefers a local model
+  directory `<data_dir>/models/DeepFilterNet3/` (or directly under
+  `<data_dir>/models/`) and falls back to the embedded model; a failed or
+  over-budget hop degrades to `nnnoiseless` for the session instead of
+  bypassing the stage. Default builds stay pure Rust with no heavy deps.
+
+### Theme fix (known issue)
+
+The Settings-page controls (scrollbar, switches, sliders, inputs, progress
+bars, lists/tables/tabs) kept the stock gpui-component defaults because
+`apply_theme` only mapped a subset of `ThemeColor` tokens. `theme.rs` now
+maps every token to the PalmPad palette via `apply_palette`, so stock controls
+follow the appearance/accent, with a unit test that asserts the scrollbar,
+slider, switch, list and tab tokens differ between light and dark.
+
+### Verification (run on develop, 2026-12-28)
+
+- `cargo fmt --check`; `cargo clippy --workspace --all-targets`;
+  `cargo clippy -p palmpad-server --features audio --all-targets`;
+  `cargo clippy -p palmpad-audio --features dfn --all-targets` — clean.
+- `cargo test -p palmpad-audio`: 58 lib + 5 acceptance tests pass
+  (release acceptance re-run: zero-allocation and SNR tests pass).
+- `cargo test -p palmpad-audio --features dfn`: 61 lib tests pass
+  (incl. DeepFilterNet3 delay/finite smoke test).
+- `cargo test -p palmpad-server --features audio`: 207 lib + all m1–m9
+  integration suites pass.
+- `cargo test -p palmpad-desktop`: 61 tests pass (incl. EQ31 bar math and
+  theme token mapping).
+- `cargo check -p palmpad-audio --target x86_64-pc-windows-gnu`, also with
+  `--features dfn` — clean.

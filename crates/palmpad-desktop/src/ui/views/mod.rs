@@ -1,6 +1,7 @@
-//! The six console pages plus the HUD overlay.
+//! The console pages plus the HUD overlay.
 
 pub mod apps;
+pub mod audio;
 pub mod audit;
 pub mod devices;
 pub mod hud_overlay;

@@ -11,6 +11,7 @@ palmpad-core = { path = "../palmpad-core" }
 palmpad-discovery = { path = "../palmpad-discovery" }
 palmpad-input = { path = "../palmpad-input" }
 palmpad-media = { path = "../palmpad-media", features = ["video"] }
+palmpad-audio = { path = "../palmpad-audio" }
 
 gpui-kit.workspace = true
 gpui.workspace = true

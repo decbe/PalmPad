@@ -459,6 +459,9 @@ pub fn start_server(
     let app_state = palmpad_server::AppState::with_identity(
         host, port, identity, devices, input, hud_text, approver,
     );
+    app_state
+        .audio_engine()
+        .set_model_dir(Some(data_dir.join("models")));
     app_state.configure_settings(settings.clone());
     // A failure to open history turns the feature off instead of blocking the
     // server: text must still reach the PC.

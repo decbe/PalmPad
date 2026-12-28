@@ -354,6 +354,8 @@ pub struct AppState {
     pub input: Arc<dyn InputBackend>,
     pub text: Arc<dyn TextSink>,
     pub approver: Arc<dyn PairingApprover>,
+    /// Shared low-latency audio processing engine (default disabled).
+    audio_engine: Arc<palmpad_audio::AudioEngine>,
     /// Commit results per (device, commit id). A retry must not insert twice,
     /// and one device must never read another device's cached result.
     committed: Mutex<HashMap<(String, String), TextResult>>,
@@ -481,6 +483,9 @@ impl AppState {
             input,
             text,
             approver,
+            audio_engine: Arc::new(palmpad_audio::AudioEngine::new(
+                &palmpad_audio::AudioSettings::default(),
+            )),
             committed: Mutex::new(HashMap::new()),
             committing: Mutex::new(HashSet::new()),
             downloads: Mutex::new(None),
@@ -1204,7 +1209,39 @@ impl AppState {
         if let Some(store) = self.history() {
             store.set_limit(settings.history_limit);
         }
+        let audio_settings = settings.audio.clone();
         *self.settings.lock().unwrap() = settings;
+        let previous = self.audio_fx_config_json();
+        self.audio_engine().apply_settings(&audio_settings);
+        // Any change to the phone-visible audio summary (master switch,
+        // denoise state or latency) must reach connected phones.
+        if previous != self.audio_fx_config_json() {
+            self.broadcast_audio_fx_config();
+        }
+    }
+
+    pub fn audio_engine(&self) -> &Arc<palmpad_audio::AudioEngine> {
+        &self.audio_engine
+    }
+
+    /// Wire payload for `config {key:"audio_fx"}` (sent on connect and on change).
+    pub fn audio_fx_config_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.audio_engine.is_enabled(),
+            "denoise": self.audio_engine.is_denoise_active(),
+            "latency_ms": self.audio_engine.latency_ms(),
+        })
+    }
+
+    pub fn broadcast_audio_fx_config(&self) {
+        self.broadcast(ControlMessage::Config(palmpad_core::Config {
+            key: "audio_fx".into(),
+            value: self.audio_fx_config_json(),
+        }));
+    }
+
+    pub fn audio_debug_snapshot(&self) -> palmpad_audio::AudioDebugSnapshot {
+        self.audio_engine.debug_snapshot()
     }
 
     pub fn settings(&self) -> Settings {
