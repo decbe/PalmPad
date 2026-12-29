@@ -2875,6 +2875,11 @@ button {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
+.composer-circle.voice-key.enter {
+  border-color: transparent;
+  background: var(--fill);
+  color: var(--ink-2);
+}
 
 .asr-live {
   display: flex;

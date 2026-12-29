@@ -187,6 +187,7 @@ export class AppState {
   asrHost = $state<AsrHostStatus | null>(null);
   dictationState = $state<DictationState>("idle");
   /** After a dictation result or a sent draft, the voice key shows 回车. */
+  enterReady = $state(false);
   rtcStatus = $state<Record<string, unknown> | null>(null);
   micWanted = false;
   micState = $state<PhoneMicState>("off");
