@@ -35,12 +35,15 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_Security",
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 
 [build-dependencies]
@@ -50,7 +53,7 @@ cc = "1"
 # Opus encoding and PipeWire/PulseAudio capture. Off by default so the CLI can
 # be built without it; `audiopus` vendors the Opus sources, and capture uses
 # the session's `pw-record`/`parec`, so no development packages are required.
-audio = ["dep:audiopus"]
+audio = ["dep:audiopus", "dep:tracing"]
 # Screen capture (X11 direct/XShm or portal/PipeWire on Linux, ScreenCaptureKit
 # on macOS, DXGI on Windows) plus H.264 encoding (OpenH264 fallback; hardware
 # encoders where the platform provides them). Off by default; Linux needs

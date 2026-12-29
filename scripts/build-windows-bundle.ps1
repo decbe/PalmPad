@@ -119,6 +119,25 @@ start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Proce
 $adminLauncher = $adminLauncher -replace "`r?`n", "`r`n"
 Set-Content -Path (Join-Path $stage 'PalmPad-Admin.cmd') -Value $adminLauncher -Encoding Ascii -NoNewline
 
+# Optional: bundle Valve's Steam Streaming audio driver (ECL-2.0) for the
+# phone → PC virtual microphone, enabled by PALMPAD_BUNDLE_STEAM_AUDIO=1.
+if ($env:PALMPAD_BUNDLE_STEAM_AUDIO -eq '1') {
+    $steamSrc = Join-Path $PSScriptRoot 'steam-audio'
+    $micInf = Join-Path $steamSrc 'x64\SteamStreamingMicrophone.inf'
+    if (-not (Test-Path $micInf)) {
+        Fail "PALMPAD_BUNDLE_STEAM_AUDIO=1 but $micInf is missing"
+    }
+    $steamStage = Join-Path $stage 'steam-audio'
+    Copy-Item -LiteralPath $steamSrc -Destination $steamStage -Recurse -Force
+    $steamLauncher = @'
+@echo off
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ''%~dp0steam-audio\install.ps1''' -WorkingDirectory '%~dp0' -Verb RunAs"
+'@
+    $steamLauncher = $steamLauncher -replace "`r?`n", "`r`n"
+    Set-Content -Path (Join-Path $stage 'Install-Steam-Microphone.cmd') -Value $steamLauncher -Encoding Ascii -NoNewline
+    Say 'bundled Steam Streaming Microphone driver'
+}
+
 # --- zip -------------------------------------------------------------------
 $zip = Join-Path $outDir "PalmPad_${version}_win64.zip"
 Say "packing $zip"

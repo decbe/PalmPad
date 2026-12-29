@@ -708,6 +708,8 @@ async fn stream_mic(
         let mut packets: u64 = 0;
         let mut bytes: u64 = 0;
         let mut reason: String = "client_closed".into();
+        #[cfg(feature = "audio")]
+        let mut pcm_buf: Vec<i16> = vec![0i16; 960];
         let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (ping_interval, idle_timeout) = state.ws_heartbeat();
@@ -765,11 +767,17 @@ async fn stream_mic(
                                 if let Some(sink) = sink.as_mut() {
                                     let (pairs, _): (&[[u8; 2]], &[u8]) =
                                         frame.payload.as_chunks::<2>();
-                                    let samples: Vec<i16> = pairs
-                                        .iter()
-                                        .map(|pair| i16::from_le_bytes(*pair))
-                                        .collect();
-                                    if let Err(error) = sink.write(&samples) {
+                                    if pcm_buf.len() < pairs.len() {
+                                        pcm_buf.resize(pairs.len(), 0);
+                                    }
+                                    for (dst, pair) in pcm_buf.iter_mut().zip(pairs.iter()) {
+                                        *dst = i16::from_le_bytes(*pair);
+                                    }
+                                    let count = pairs.len();
+                                    state
+                                        .audio_engine()
+                                        .process_phone_mic_i16(&mut pcm_buf[..count]);
+                                    if let Err(error) = sink.write(&pcm_buf[..count]) {
                                         tracing::warn!(%error, "virtual mic write failed");
                                         reason = "mic_error".into();
                                         break 'stream;

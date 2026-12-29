@@ -86,6 +86,9 @@ pub struct SettingsSection {
     pub show_quick_bar: bool,
     pub resend_confirm: bool,
     pub quick_actions: usize,
+    /// Sanitized audio processing summary (no device names or paths).
+    pub audio_enabled: bool,
+    pub audio_preset: String,
     /// Keys this build kept but does not interpret (`settings.json` `extra`).
     pub unknown_keys: Vec<String>,
     /// False when the file exists but could not be parsed (defaults are used).
@@ -197,6 +200,12 @@ impl DiagnosticReport {
             show_quick_bar: settings.show_quick_bar,
             resend_confirm: settings.resend_confirm,
             quick_actions: settings.quick_actions.len(),
+            audio_enabled: settings.audio.enabled,
+            audio_preset: serde_json::to_value(settings.audio.preset)
+                .unwrap_or(serde_json::Value::Null)
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string(),
             unknown_keys,
             valid: settings_valid,
         };
@@ -308,11 +317,13 @@ impl DiagnosticReport {
         let settings = &self.settings;
         let _ = writeln!(
             out,
-            "settings   insert={} send={} max_records={} quick_actions={}{}{}",
+            "settings   insert={} send={} max_records={} quick_actions={} audio={} audio_preset={}{}{}",
             settings.insert_mode,
             settings.send_mode,
             settings.max_records,
             settings.quick_actions,
+            if settings.audio_enabled { "on" } else { "off" },
+            settings.audio_preset,
             if settings.show_quick_bar {
                 " quick_bar"
             } else {
@@ -687,6 +698,8 @@ mod tests {
         assert_eq!(report.settings.insert_mode, "direct");
         assert_eq!(report.settings.send_mode, "manual");
         assert_eq!(report.settings.max_records, 20);
+        assert!(!report.settings.audio_enabled);
+        assert_eq!(report.settings.audio_preset, "meeting");
         assert_eq!(report.settings.unknown_keys, vec!["hud_font_size"]);
         assert!(report.settings.valid);
 

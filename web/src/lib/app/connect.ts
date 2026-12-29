@@ -1,4 +1,5 @@
 import { app } from "./state.svelte.js";
+import { sanitizeAudioFx } from "../audioFx";
 import { sanitizeAsrStatus } from "../asr";
 import { sanitizeAttachmentLimits } from "../attachments";
 import { fromBase64Url, toBase64Url } from "../bytes";
@@ -409,6 +410,8 @@ export async function connectTo(
                   : null;
             } else if (key === "audio" && typeof value === "string") {
               app.audioBackend = value;
+            } else if (key === "audio_fx") {
+              app.audioFx = sanitizeAudioFx(value);
             } else if (key === "pointer") {
               app.pointerConfig = sanitizePointer(value);
               app.motion.setConfig(app.pointerConfig);

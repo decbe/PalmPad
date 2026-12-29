@@ -19,9 +19,9 @@ export const MIC_PROMPT_MESSAGE =
 export const MIC_PERMISSION_NEUTRAL_MESSAGE =
   "设备缺少所需权限，请在电脑端「设备」页检查音频、视频与麦克风权限";
 export const MIC_UNAVAILABLE_MESSAGE =
-  "电脑端虚拟麦克风不可用，请检查电脑端 PipeWire 与 pw-loopback";
+  "电脑端虚拟麦克风不可用，请检查电脑端的虚拟音频设备（Linux PipeWire / Windows Steam Streaming Microphone）";
 export const MIC_WRITE_FAILED_MESSAGE =
-  "手机麦克风写入失败，请检查电脑端 PipeWire";
+  "手机麦克风写入失败，请检查电脑端的虚拟音频设备（Linux PipeWire / Windows Steam Streaming Microphone）";
 export const MIC_STANDBY_MESSAGE = "麦克风正由其他设备使用，点按切换回本机";
 
 const MIC_PERMISSION_STORAGE_KEY = "palmpad.micPermission";

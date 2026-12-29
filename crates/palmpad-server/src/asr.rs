@@ -34,8 +34,7 @@ pub const ASR_JOB_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-request HTTP timeout, comfortably inside [`ASR_JOB_TIMEOUT`].
 pub const ASR_API_TIMEOUT: Duration = Duration::from_secs(45);
 /// Shown to the phone when the desktop has not configured an API endpoint.
-pub const ASR_UNCONFIGURED_DETAIL: &str =
-    "电脑端未配置语音识别 API，请在电脑端「触控与显示」页填写";
+pub const ASR_UNCONFIGURED_DETAIL: &str = "电脑端未配置语音识别 API，请在电脑端「音频处理」页填写";
 
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
 

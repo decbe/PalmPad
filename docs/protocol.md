@@ -422,7 +422,7 @@ send.
   `invalid_state` (chunk/stop without a matching capture), `not_ready` (stale
   control session), `engine_timeout` and `engine_error`.
 - **Host configuration.** No local runtime or model is required. The desktop
-  console (`触控与显示` → `语音识别 API`) edits API base URL, model, key and
+  console (`音频处理` → `语音识别 API`) edits API base URL, model, key and
   optional language; they persist in `<data>/asr.json` (mode 0600 on Unix).
   The key stays on the host: it is never sent to phones, broadcast in
   `config`, or written to the audit log. `base_url` accepts either the API
@@ -801,7 +801,7 @@ used for the QR URI, mDNS SRV and beacon reply.
 | `audio_unavailable` | host has no audio capture/encoder | show the reason, do not retry in a loop |
 | `mic_unavailable` | host virtual-microphone backend is unavailable (non-Linux, missing `pw-loopback`/`pw-cat`, or `audio` feature off) | show the reason; keep audio/video/ASR working; do not retry in a loop |
 | `audio_not_ready` | control session was replaced (reconnect race) | keep the intent and retry after reconnect |
-| `asr_unavailable` | host has no ASR API configured (`<data>/asr.json` missing or incomplete) | show the reason (`detail`) and point the user to the desktop `触控与显示` page; do not retry in a loop |
+| `asr_unavailable` | host has no ASR API configured (`<data>/asr.json` missing or incomplete) | show the reason (`detail`) and point the user to the desktop `音频处理` page; do not retry in a loop |
 | `too_long` | voice capture exceeded the 60 s cap (`1 920 000` bytes) | stop recording; let the user retry shorter |
 | `empty_audio` | capture was shorter than 0.2 s or silent | show "没有识别到语音"; let the user retry |
 | `invalid_state` | `asr_chunk`/`asr_stop` for an unknown or replaced capture | restart dictation |

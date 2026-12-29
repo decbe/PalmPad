@@ -297,8 +297,9 @@ fn configure_audio(state: &Arc<AppState>) {
     }
 }
 
-/// Phone → PC virtual microphone (Linux PipeWire source). The source stays
-/// alive while the desktop runs; `PALMPAD_MIC=off` disables it.
+/// Phone → PC virtual microphone (Linux PipeWire source, Windows Steam
+/// Streaming Microphone). The source stays alive while the desktop runs;
+/// `PALMPAD_MIC=off` disables it.
 fn configure_mic(state: &Arc<AppState>) {
     match std::env::var("PALMPAD_MIC").as_deref() {
         Ok("off") | Ok("0") => tracing::info!("virtual microphone disabled (PALMPAD_MIC=off)"),
@@ -458,6 +459,9 @@ pub fn start_server(
     let app_state = palmpad_server::AppState::with_identity(
         host, port, identity, devices, input, hud_text, approver,
     );
+    app_state
+        .audio_engine()
+        .set_model_dir(Some(data_dir.join("models")));
     app_state.configure_settings(settings.clone());
     // A failure to open history turns the feature off instead of blocking the
     // server: text must still reach the PC.

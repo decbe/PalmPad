@@ -418,6 +418,42 @@ Linux:
 scripts/build-windows-bundle.sh [--skip-web]
 ```
 
+#### Phone microphone (Windows virtual audio device)
+
+Windows uses Valve's WHQL-signed **Steam Streaming Microphone** render/capture
+pair as a virtual microphone: PalmPad writes the phone's 48 kHz mono s16le
+PCM into the render endpoint (upmixed to stereo 48 kHz IEEE float) and audio
+apps capture it from `Microphone (Steam Streaming Microphone)`. Select
+`Microphone (Steam Streaming Microphone)` as the input in calls, games,
+streaming or recording software and `Speakers (Steam Streaming Microphone)` as
+the app's output when following the MicYou-style loopback setup.
+
+The `scripts/steam-audio/` directory vendors the x64 driver (`*.inf`, `*.sys`,
+`*.cat`), `install.ps1`, `configure.ps1`, and `LICENSE-SteamAudio.txt`
+(Valve's Eclipse Public License 2.0; the driver binaries are Microsoft
+WHQL-signed). The GitHub Actions Windows job sets `PALMPAD_BUNDLE_STEAM_AUDIO=1` by default,
+so release zips include `PalmPad/steam-audio/` and
+`PalmPad/Install-Steam-Microphone.cmd`. Local builds opt in the same way:
+
+```powershell
+$env:PALMPAD_BUNDLE_STEAM_AUDIO = '1'
+scripts\build-windows-bundle.ps1
+```
+
+The same environment variable works with `scripts/build-windows-bundle.sh`.
+Running `Install-Steam-Microphone.cmd` (UAC elevated) installs both driver
+INF files with `pnputil /add-driver ... /install` (exit code 3010, reboot
+required, is accepted) and configures both endpoints for **2 channels,
+48 kHz, 32-bit PCM**, capture master volume **0 dB**, and exclusive mode
+**disabled** for both render and capture. PalmPad's `SteamVirtualMic` backend
+also applies this configuration idempotently on startup where the OS permits
+it; if write access is denied it logs the condition and continues, so running
+the elevated installer is recommended. This 2017 kernel driver has not been
+relicensed for separate redistribution by Valve beyond ECL-2.0 and should be
+treated as an optional, explicit install rather than a silent system driver
+installation; on modern Windows with memory integrity enabled, verify the
+driver loads before relying on it.
+
 It requires `rustup target add x86_64-pc-windows-gnu`, mingw-w64 + llvm-windres,
 a `GPUI_SHADERS_DIR` directory with the `.cso` shaders from a Windows build,
 and an Opus static library at `OPUS_LIB_DIR`. The GitHub Actions workflow uses

@@ -1,0 +1,15 @@
+# License gate for PalmPad dependencies.
+# Only permissive licenses compatible with Apache-2.0 are allowed;
+# GPL / LGPL / AGPL (copyleft) are rejected.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
