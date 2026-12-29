@@ -29,7 +29,7 @@ need a real phone.
 | Remove clipboard control plane | done | three messages, watcher, scopes and desktop checkboxes removed; `InputBackend` clipboard primitives stay for paste insertion |
 | Remove panels, joystick, letter keyboard, tab bar | done | `panels.rs`, `macro_run`, `joystick.ts`, `MAIN_ROWS`, 8-tab `App.svelte` removed |
 | Hide file transfer, keep code | done | `file_*` messages, `transfer.rs`, `share.rs`, `files` scope and `m2_download.rs` untouched; no phone entry points |
-| Protocol bump | done | `PROTOCOL_VERSION = 3` in `palmpad-core` and `web/src/lib/client.ts`; server tests assert 3 |
+| Protocol bump | done | `PROTOCOL_VERSION = 6` in `palmpad-core` and `web/src/lib/client.ts`; server tests assert 6 |
 | Single-screen layout + gesture guards | done | `web/src/App.svelte`, `web/src/app.css`, `web/index.html` viewport, `web/src/main.ts` gesture guards |
 | Telemetry HUD | done | `web/src/lib/telemetry.ts` (+6 tests), `settings.hud`, `config{key:"hud"}`, desktop selector; `pointer-events:none`, watermark default 0.22 |
 | Full-screen laptop touchpad | done | `touchpad.ts` (drag-drag, pinch, horizontal scroll, swipes), `pointer.ts` (acceleration, sub-pixel carry, inertia, 8 tests), coalesced events, palm rejection |

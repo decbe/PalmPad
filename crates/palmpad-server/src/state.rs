@@ -1213,8 +1213,8 @@ impl AppState {
         *self.settings.lock().unwrap() = settings;
         let previous = self.audio_fx_config_json();
         self.audio_engine().apply_settings(&audio_settings);
-        // Any change to the phone-visible audio summary (master switch,
-        // denoise state or latency) must reach connected phones.
+        // Any change to the phone-visible audio summary (master switch or
+        // denoise state) must reach connected phones.
         if previous != self.audio_fx_config_json() {
             self.broadcast_audio_fx_config();
         }
@@ -1229,7 +1229,6 @@ impl AppState {
         serde_json::json!({
             "enabled": self.audio_engine.is_enabled(),
             "denoise": self.audio_engine.is_denoise_active(),
-            "latency_ms": self.audio_engine.latency_ms(),
         })
     }
 

@@ -26,7 +26,9 @@ pub struct AudioDebugSnapshot {
     pub latency_ms: f32,
     pub frames_in: u64,
     pub frames_out: u64,
+    /// Not measured in this version; always 0.
     pub underruns: u64,
+    /// Not measured in this version; always 0.
     pub overruns: u64,
     pub dropped_frames: u64,
     pub non_finite_resets: u64,

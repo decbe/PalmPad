@@ -410,7 +410,7 @@ export function describeAsrErrorCode(code: string, message?: string | null): str
     case "permission":
       return "电脑未授予语音识别权限，请在电脑端「设备」页开启「语音识别」";
     case "asr_unavailable":
-      return message?.trim() || "电脑端未配置语音识别 API，请在电脑端「音频处理」页填写";
+      return message?.trim() || "电脑端未配置语音识别 API，请在电脑端「触控与显示」页填写";
     case "too_long":
       return message?.trim() || `单次录音最长 ${ASR_MAX_SECONDS} 秒，请缩短后重试`;
     case "empty_audio":

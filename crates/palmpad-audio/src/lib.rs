@@ -2,21 +2,21 @@
 //!
 //! Default features contain no system C library dependencies. The audio hot path
 //! (`process_hop`, `FrameAdapter`, `process_phone_mic_i16`) performs zero heap
-//! allocations and never blocks on a mutex.
+//! allocations and never blocks on a mutex: `dsp` is acquired with `try_lock`,
+//! and when that fails under contention the `contention` counter is incremented
+//! and the block (typically 20 ms for `process_phone_mic_i16`) is passed through
+//! unchanged without any DSP.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-pub mod clock;
 pub mod debug;
 #[cfg(feature = "dfn")]
 pub mod dfn;
 pub mod frame;
-pub mod graph;
 pub mod meter;
 pub mod params;
-pub mod plan;
 pub mod ring;
 pub mod stage;
 pub mod stages;
@@ -241,7 +241,6 @@ pub struct EngineAtomicStats {
     pub non_finite_resets: AtomicU64,
     pub last_hop_us: AtomicU64,
     pub max_hop_us: AtomicU64,
-    pub dropped_hops: AtomicU64,
 }
 
 impl EngineAtomicStats {
@@ -261,18 +260,26 @@ impl EngineAtomicStats {
     }
 }
 
-struct DspState {
+/// Telemetry snapshots are published every N hops (100 ms at 48 kHz) instead
+/// of every hop; the per-hop frame counters and the CPU-time accumulator stay
+/// per-hop so the published averages remain exact.
+const PUBLISH_EVERY: u32 = 10;
+
+/// Everything the audio thread needs except the `i16` frame adapter. Kept
+/// separate so `process_i16` can borrow the adapter and the chain at the same
+/// time without moving the adapter out of `DspState`.
+struct Chain {
     stages: [DspStage; StageKind::COUNT],
     guards: [StageGuardState; StageKind::COUNT],
     guard: HopGuard,
-    adapter: FrameAdapter,
     meter: MeterProducer,
     params: HotParams,
     last_version: u64,
     total_hop_us: u64,
+    hops_since_publish: u32,
 }
 
-impl DspState {
+impl Chain {
     fn new(params: HotParams, meter: MeterProducer) -> Self {
         let stages = std::array::from_fn(|i| DspStage::new(StageKind::ALL[i], &params));
         let mut guards = std::array::from_fn(|_| StageGuardState::default());
@@ -284,11 +291,12 @@ impl DspState {
             stages,
             guards,
             guard: HopGuard::new(),
-            adapter: FrameAdapter::new(),
             meter,
             params,
             last_version: 0,
             total_hop_us: 0,
+            // Publish on the first hop, then every PUBLISH_EVERY hops.
+            hops_since_publish: PUBLISH_EVERY,
         }
     }
 
@@ -328,8 +336,8 @@ impl DspState {
         let chain = self.params.chain;
         let start = Instant::now();
         // Sanitize non-finite input once so downstream stages (and their FFT
-        // backends) never see NaN; HopGuard still catches any stage producing
-        // non-finite output and restores the sanitized input.
+        // backends) never see NaN; HopGuard still catches the denoiser
+        // producing non-finite output and restores the sanitized input.
         for s in buf.iter_mut() {
             if !s.is_finite() {
                 *s = 0.0;
@@ -360,7 +368,16 @@ impl DspState {
         output_level.push_hop(buf);
         let us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.total_hop_us = self.total_hop_us.saturating_add(us);
-        let frames_out = stats.frames_out.fetch_add(1, Ordering::Relaxed) + 1;
+        stats.frames_out.fetch_add(1, Ordering::Relaxed);
+        // The statistical snapshot (11 atomic stat blocks plus the per-stage
+        // latency scan) is the only expensive tail work, so publish it in
+        // batches instead of every hop.
+        self.hops_since_publish = self.hops_since_publish.saturating_add(1);
+        if self.hops_since_publish < PUBLISH_EVERY {
+            return;
+        }
+        self.hops_since_publish = 0;
+        let frames_out = stats.frames_out.load(Ordering::Relaxed);
         let avg = self.total_hop_us as f32 / frames_out as f32;
         stats
             .avg_hop_us_bits
@@ -381,6 +398,32 @@ impl DspState {
         }
     }
 
+    fn compute_latency_samples(&self) -> usize {
+        self.stages
+            .iter()
+            .zip(self.guards.iter())
+            .filter(|(_, g)| g.enabled && !g.bypassed)
+            .map(|(s, _)| s.latency_samples())
+            .sum()
+    }
+}
+
+/// Audio-thread state: the DSP chain plus the `i16` frame adapter. Keeping them
+/// as separate fields lets `process_i16` borrow the adapter and the chain at the
+/// same time instead of moving the adapter out with `mem::replace`.
+struct DspState {
+    chain: Chain,
+    adapter: FrameAdapter,
+}
+
+impl DspState {
+    fn new(params: HotParams, meter: MeterProducer) -> Self {
+        Self {
+            chain: Chain::new(params, meter),
+            adapter: FrameAdapter::new(),
+        }
+    }
+
     fn process_i16(
         &mut self,
         samples: &mut [i16],
@@ -390,20 +433,10 @@ impl DspState {
         input_level: &LevelAccumulator,
         output_level: &LevelAccumulator,
     ) {
-        let mut adapter = std::mem::replace(&mut self.adapter, FrameAdapter::new());
+        let DspState { chain, adapter } = self;
         adapter.process_i16_in_place(samples, |hop| {
-            self.process_hop_locked(hop, hot, stats, stage_stats, input_level, output_level)
+            chain.process_hop_locked(hop, hot, stats, stage_stats, input_level, output_level)
         });
-        self.adapter = adapter;
-    }
-
-    fn compute_latency_samples(&self) -> usize {
-        self.stages
-            .iter()
-            .zip(self.guards.iter())
-            .filter(|(_, g)| g.enabled && !g.bypassed)
-            .map(|(s, _)| s.latency_samples())
-            .sum()
     }
 }
 
@@ -450,8 +483,8 @@ impl AudioEngine {
             let mut loaded = false;
             if s.denoise.high_quality {
                 if let Ok(engine) = crate::dfn::DfnEngine::load(None) {
-                    dsp.install_dfn(engine);
-                    dsp.sync_params(hot.load());
+                    dsp.chain.install_dfn(engine);
+                    dsp.chain.sync_params(hot.load());
                     loaded = true;
                 }
             }
@@ -460,11 +493,11 @@ impl AudioEngine {
         let denoise_active = s.enabled
             && params.chain.contains(&StageKind::Denoise)
             && params.denoise.enabled
-            && !dsp.guards[StageKind::Denoise.index()].bypassed;
-        for (g, st) in dsp.guards.iter().zip(stage_stats.iter()) {
+            && !dsp.chain.guards[StageKind::Denoise.index()].bypassed;
+        for (g, st) in dsp.chain.guards.iter().zip(stage_stats.iter()) {
             st.publish(g);
         }
-        let latency = dsp.compute_latency_samples();
+        let latency = dsp.chain.compute_latency_samples();
         Self {
             enabled: AtomicBool::new(s.enabled),
             denoise_active: AtomicBool::new(denoise_active),
@@ -514,7 +547,7 @@ impl AudioEngine {
         if let Ok(mut dsp) = self.dsp.lock() {
             #[cfg(feature = "dfn")]
             if let Some((engine, local_dir)) = prepared_dfn {
-                dsp.install_dfn(engine);
+                dsp.chain.install_dfn(engine);
                 self.dfn_loaded.store(true, Ordering::Release);
                 if let Ok(mut slot) = self.dfn_model_dir.lock() {
                     *slot = local_dir;
@@ -522,23 +555,27 @@ impl AudioEngine {
             }
             let version = self.hot.version.load(Ordering::Acquire);
             let params = self.hot.load();
-            dsp.sync_params(params);
-            dsp.last_version = version;
-            let active = s.enabled && is_denoise_active(&params, &dsp.guards);
+            dsp.chain.sync_params(params);
+            dsp.chain.last_version = version;
+            // Republish on the next hop so the UI sees the new settings
+            // immediately instead of waiting for the next 100 ms batch.
+            dsp.chain.hops_since_publish = PUBLISH_EVERY;
+            let active = s.enabled && is_denoise_active(&params, &dsp.chain.guards);
             self.denoise_active.store(active, Ordering::Release);
-            for (i, g) in dsp.guards.iter().enumerate() {
+            for (i, g) in dsp.chain.guards.iter().enumerate() {
                 let st = &self.stage_stats[i];
                 let latency = if g.enabled && !g.bypassed {
-                    dsp.stages[i].latency_samples()
+                    dsp.chain.stages[i].latency_samples()
                 } else {
                     0
                 };
                 st.latency_samples.store(latency as u64, Ordering::Release);
                 st.publish(g);
             }
-            self.stats
-                .latency_samples
-                .store(dsp.compute_latency_samples() as u64, Ordering::Release);
+            self.stats.latency_samples.store(
+                dsp.chain.compute_latency_samples() as u64,
+                Ordering::Release,
+            );
         } else {
             self.denoise_active.store(false, Ordering::Release);
         }
@@ -589,7 +626,7 @@ impl AudioEngine {
             self.contention.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        dsp.process_hop_locked(
+        dsp.chain.process_hop_locked(
             buf,
             &self.hot,
             &self.stats,
@@ -598,7 +635,7 @@ impl AudioEngine {
             &self.output_level,
         );
         self.denoise_active.store(
-            is_denoise_active(&dsp.params, &dsp.guards),
+            is_denoise_active(&dsp.chain.params, &dsp.chain.guards),
             Ordering::Release,
         );
     }
@@ -622,7 +659,7 @@ impl AudioEngine {
             &self.output_level,
         );
         self.denoise_active.store(
-            is_denoise_active(&dsp.params, &dsp.guards),
+            is_denoise_active(&dsp.chain.params, &dsp.chain.guards),
             Ordering::Release,
         );
     }
@@ -677,7 +714,7 @@ impl AudioEngine {
         let dropped_frames = self
             .dsp
             .try_lock()
-            .map(|dsp| dsp.meter.dropped())
+            .map(|dsp| dsp.chain.meter.dropped())
             .unwrap_or(0);
         AudioDebugSnapshot {
             enabled: self.is_enabled(),
@@ -702,10 +739,10 @@ impl AudioEngine {
     pub fn reset(&self) {
         let mut denoise_active = false;
         if let Ok(mut dsp) = self.dsp.lock() {
-            for s in dsp.stages.iter_mut() {
+            for s in dsp.chain.stages.iter_mut() {
                 s.reset();
             }
-            for g in dsp.guards.iter_mut() {
+            for g in dsp.chain.guards.iter_mut() {
                 g.clear_bypass();
                 g.sample_count = 0;
                 g.total_us = 0;
@@ -713,9 +750,11 @@ impl AudioEngine {
                 g.max_us = 0;
             }
             dsp.adapter.reset();
-            dsp.total_hop_us = 0;
-            denoise_active =
-                self.enabled.load(Ordering::Acquire) && is_denoise_active(&dsp.params, &dsp.guards);
+            dsp.chain.total_hop_us = 0;
+            // Publish a fresh snapshot on the next hop after a reset.
+            dsp.chain.hops_since_publish = PUBLISH_EVERY;
+            denoise_active = self.enabled.load(Ordering::Acquire)
+                && is_denoise_active(&dsp.chain.params, &dsp.chain.guards);
         }
         if let Ok(mut analyzer) = self.meter.lock() {
             analyzer.reset();

@@ -27,7 +27,7 @@
 
 | # | 原初稿问题 | 代码库实测证据 | 最终修正规范 |
 | --- | --- | --- | --- |
-| 1 | 计划将协议版本升至 **v7**（存在断连风险） | [ws.rs:98](file:///home/bbc/apps/palmpad/crates/palmpad-server/src/ws.rs#L98) 与 [client.ts:381](file:///home/bbc/apps/palmpad/web/src/lib/client.ts#L381) 对 `PROTOCOL_VERSION`（当前 `6`）做**严格相等校验**（`!=` 直接拒连）；[palmpad-core/src/lib.rs:16](file:///home/bbc/apps/palmpad/crates/palmpad-core/src/lib.rs#L16) 约定仅破坏性变更才递增版本。 | **保持 `PROTOCOL_VERSION = 6`**。P1 通过既有 `ControlMessage::Config(Config { key: "audio_fx", value })` 下发降噪状态（连接初始化于 `ws.rs:298-360` 推送，变更时 `state.broadcast_audio_fx_config()` 广播），旧客户端自动忽略未知 `key`。P5 音效板新增增量变体 `SoundpadList` / `SoundpadTrigger`，通过 `Hello.capabilities` 协商 `"soundpad"`。 |
+| 1 | 计划将协议版本升至 **v7**（存在断连风险） | [ws.rs:98](file:///home/bbc/apps/palmpad/crates/palmpad-server/src/ws.rs#L98) 与 [client.ts:381](file:///home/bbc/apps/palmpad/web/src/lib/client.ts#L381) 对 `PROTOCOL_VERSION`（当前 `6`）做**严格相等校验**（`!=` 直接拒连）；[palmpad-core/src/lib.rs:16](file:///home/bbc/apps/palmpad/crates/palmpad-core/src/lib.rs#L16) 约定仅破坏性变更才递增版本。 | **保持 `PROTOCOL_VERSION = 6`**。P1 通过既有 `ControlMessage::Config(Config { key: "audio_fx", value })` 下发降噪状态（客户端首次发送 `config{key:"telemetry"}` 时随 telemetry 回复一并下发，或客户端主动请求 `config{key:"audio_fx"}` 时回复；变更时由 `state.broadcast_audio_fx_config()` 广播），旧客户端自动忽略未知 `key`。P5 音效板新增增量变体 `SoundpadList` / `SoundpadTrigger`，通过 `Hello.capabilities` 协商 `"soundpad"`。 |
 | 2 | 误写 WebSocket 麦克风兜底路径为 Opus | [rtc.rs:978-998](file:///home/bbc/apps/palmpad/crates/palmpad-server/src/rtc.rs#L978-L998)（`handle_mic_packet`）经 `OpusDecoder::decode` 输出 `&[i16]`；[media.rs:744-775](file:///home/bbc/apps/palmpad/crates/palmpad-server/src/media.rs#L744-L775)（`stream_mic`）接收裸 `KIND_MIC_PCM16`（48 kHz mono `s16le`），且每帧 `collect::<Vec<i16>>()` 产生堆分配。 | 两条路径在 `sink.write()` 之前统一汇聚到 `&mut [i16]`（48 kHz mono）。`media.rs::stream_mic` 改为预分配复用的 `pcm_buf: Vec<i16>`，统一调用 `AudioEngine::process_phone_mic_i16(&mut buf[..n])`。 |
 | 3 | 遗漏虚拟麦克风 `active_epoch` / `MicOwner` 租约冲突 | [state.rs:1765-1900](file:///home/bbc/apps/palmpad/crates/palmpad-server/src/state.rs#L1765-L1900)、[linux/virtual_mic.rs:314](file:///home/bbc/apps/palmpad/crates/palmpad-media/src/linux/virtual_mic.rs#L314)、[windows/virtual_mic.rs:606](file:///home/bbc/apps/palmpad/crates/palmpad-media/src/windows/virtual_mic.rs#L606) 强制校验 `active_epoch`：抢占麦时写入 `Some(epoch)`，释放时置 `None` 并丢弃不匹配 epoch 的写入。 | **分阶段解耦**：**P1/P2** 保持 `MicOwner` 与 `open_writer(AudioFormat::VOICE, owner_epoch)` 完全不变，引擎作为无锁处理器插在写入前，关闭态零拷贝直通保证 `m8_mic` / `m5_rtc` / `m9_ws_fallback` 零回归；**P3** 将“手机麦抢占租约（`MicOwner`）”与“虚拟麦硬件泵写入权（`VirtualMic` epoch）”拆层，由引擎虚拟麦输出总线持有唯一持久 `AudioSink` 与专用单调 epoch，并扩展 `should_run_virtual_mic_node()` 增加 `|| self.audio_engine().needs_virtual_mic()` + `notify_mic_demand()`。 |
 | 4 | 提出在实时音频线程复用 `palmpad-media/src/resample.rs` | [resample.rs](file:///home/bbc/apps/palmpad/crates/palmpad-media/src/resample.rs) 仅支持 `i16 -> Vec<i16>`（每次调用分配堆内存），且 `step: f64` 不可变。 | 禁止在实时线程复用 `resample.rs`。在 `crates/palmpad-audio/src/clock.rs` 内自研零分配 `f32` 流式重采样器（4 点 Hermite 插值，支持 `set_ratio(f64)` 动态微调 ±0.5% 做时钟伺服）；P3 若需大倍率高保真转换（如 44.1→48 kHz）再引入 `rubato`（MIT，预分配缓冲）。 |
@@ -309,7 +309,7 @@ flowchart LR
 | 本机输入/输出设备（P3） | ✅ cpal（需 `libasound2-dev`） | ✅ cpal（WASAPI） | ✅ cpal |
 | 系统回环输入（P3） | ✅ 现有 `pw-record`/`parec` | ✅ 现有 WASAPI loopback | ⚠ 沿用现状 |
 | AEC 回声消除（P4） | ✅ | ⚠ 首日验证交叉编译 | ⚠ |
-| 全局热键（P6） | ✅ portal / X11 | ✅ RegisterHotKey | ⏳ 后续 |
+| 全局热键（P6） | ✅ portal / X11 | ✅ RegisterHotKey | ⏳ 后续（责任人：decbe；触发条件：P6 进入实施且具备 macOS 真机验收环境后再实现） |
 
 ### 4.2 主要风险与门禁
 

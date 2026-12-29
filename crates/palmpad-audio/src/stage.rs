@@ -126,6 +126,10 @@ impl StageGuardState {
         self.max_us = self.max_us.max(us);
     }
 
+    /// Mark the stage as bypassed. The bypass is persistent: it is only
+    /// cleared through [`Self::clear_bypass`], which the engine calls when the
+    /// stage is disabled or the engine is reset — changing parameters does not
+    /// restore the stage by itself.
     pub fn bypass(&mut self, reason: StageError) {
         self.bypassed = true;
         self.bypass_reason = Some(reason);
@@ -137,9 +141,9 @@ impl StageGuardState {
     }
 }
 
-/// Wraps a stage call with an input snapshot, error check, time-budget check and
-/// finite-sample check. On any anomaly the original input is restored so audio
-/// is never silenced.
+/// Wraps a stage call with a time-budget check and an error check. The AI
+/// denoiser additionally gets an input snapshot and a finite-sample scan, and
+/// its input is restored on any anomaly so audio is never silenced.
 pub struct HopGuard {
     backup: [f32; HOP_SAMPLES],
     pub budget_us: u64,
@@ -153,6 +157,10 @@ impl HopGuard {
         }
     }
 
+    /// Run `stage` under the time-budget and error checks. The 8 ms budget is
+    /// wall-clock time measured on a non-realtime thread, so a single scheduler
+    /// hiccup can exceed it and bypass an otherwise healthy stage. Bypasses are
+    /// persistent (see [`StageGuardState::bypass`]).
     pub fn run(
         &mut self,
         stage: &mut dyn Stage,
@@ -163,7 +171,12 @@ impl HopGuard {
         if !state.enabled || state.bypassed {
             return Ok(0);
         }
-        self.backup.copy_from_slice(buf);
+        // Only the AI denoiser can emit non-finite samples; the linear stages
+        // do not need a 480-sample backup or a full NaN scan every hop.
+        let restore_input = stage.kind() == StageKind::Denoise;
+        if restore_input {
+            self.backup.copy_from_slice(buf);
+        }
         let start = Instant::now();
         let result = stage.process(buf, aux);
         let us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -171,7 +184,7 @@ impl HopGuard {
 
         let err = match result {
             Ok(()) => {
-                if buf.iter().any(|s| !s.is_finite()) {
+                if restore_input && buf.iter().any(|s| !s.is_finite()) {
                     Some(StageError::NonFinite)
                 } else if us > self.budget_us {
                     Some(StageError::BudgetExceeded(us))
@@ -183,7 +196,9 @@ impl HopGuard {
         };
 
         if let Some(e) = err {
-            buf.copy_from_slice(&self.backup);
+            if restore_input {
+                buf.copy_from_slice(&self.backup);
+            }
             state.bypass(e);
             return Err(e);
         }
@@ -205,7 +220,7 @@ mod tests {
 
     impl Stage for Faulty {
         fn kind(&self) -> StageKind {
-            StageKind::Hpf
+            StageKind::Denoise
         }
         fn name(&self) -> &'static str {
             "faulty"

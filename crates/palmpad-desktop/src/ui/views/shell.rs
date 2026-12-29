@@ -67,8 +67,8 @@ impl Tab {
         match self {
             Tab::Overview => "扫码配对手机，查看运行状态",
             Tab::Devices => "权限、在线状态与控制权",
-            Tab::Audio => "AI 降噪、滤镜链、语音识别 API 与路由混音",
-            Tab::Settings => "上屏方式、触控手感与两块 HUD",
+            Tab::Audio => "AI 降噪、滤镜链、路由与混音",
+            Tab::Settings => "上屏方式、语音 API、触控手感与两块 HUD",
             Tab::Apps => "固定到手机快捷栏的应用",
             Tab::Shortcuts => "电脑下发给手机的快捷键按钮",
             Tab::Audit => "运行环境、发送历史与审计日志",
@@ -240,15 +240,11 @@ pub struct ShellView {
     pub shortcut_editor: Option<crate::ui::views::shortcuts::ShortcutEditorState>,
     /// Which ⓘ help disclosures are expanded, keyed by their static id.
     pub help_open: std::collections::HashMap<&'static str, bool>,
-    /// Audio page ASR API fields (lazily created — InputState needs a Window).
+    /// Settings page ASR API fields (lazily created — InputState needs a Window).
     pub asr_base_url: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub asr_api_key: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub asr_model: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub asr_language: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
-    /// Cached `<data>/asr.json` for the Audio page: loaded once on first render
-    /// and refreshed after save/clear; the Audio page re-renders at ~30 fps
-    /// while the meter timer runs, so render must not read disk.
-    pub asr_saved: Option<palmpad_server::AsrApiConfig>,
     /// 30 fps audio meter snapshot (pulled by the lightweight timer in app.rs).
     pub audio_meter: palmpad_audio::AudioMeterSnapshot,
     /// Debug snapshot refreshed at most once per second on the Audio page.
@@ -449,7 +445,6 @@ impl ShellView {
             asr_api_key: None,
             asr_model: None,
             asr_language: None,
-            asr_saved: None,
             audio_meter: palmpad_audio::AudioMeterSnapshot::default(),
             audio_debug: palmpad_audio::AudioDebugSnapshot::default(),
             audio_settings: audio,

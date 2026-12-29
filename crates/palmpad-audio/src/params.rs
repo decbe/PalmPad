@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::AudioPlan;
 use crate::stage::StageKind;
 use crate::stages::biquad::BiquadCoeffs;
 use crate::stages::eq31::{compute_coefficients, Eq31Runtime, EQ31_TOTAL};
@@ -401,7 +400,6 @@ pub struct AudioSettings {
     pub eq31: Eq31Params,
     pub comp: CompParams,
     pub upward: UpwardParams,
-    pub plan: AudioPlan,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -423,7 +421,6 @@ impl Default for AudioSettings {
             eq31: Eq31Params::default(),
             comp: CompParams::default(),
             upward: UpwardParams::default(),
-            plan: AudioPlan::default(),
             extra: serde_json::Map::new(),
         }
     }
@@ -448,7 +445,7 @@ impl AudioSettings {
             }
     }
 
-    /// Apply a named preset (does not change `enabled`, `chain` order or `plan`).
+    /// Apply a named preset (does not change `enabled` or `chain` order).
     /// Every P2 filter returns to its neutral, disabled default so a preset
     /// always yields the same sound as it did before P2.
     pub fn apply_preset(&mut self, preset: AudioPreset) {

@@ -4,7 +4,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use palmpad_audio::clock::HermiteResampler;
 use palmpad_audio::frame::{FrameAdapter, HOP_SAMPLES, SAMPLE_RATE};
 use palmpad_audio::params::{AudioSettings, DenoiseParams};
 use palmpad_audio::stage::{Stage, StageError, StageKind};
@@ -125,22 +124,6 @@ fn debug_snapshot_lists_every_stage_with_enabled_flags() {
 }
 
 #[test]
-fn clock_resampler_dynamic_ratio_is_zero_allocation() {
-    let mut r = HermiteResampler::new(1.0);
-    let mut out = [0.0f32; 512];
-    let mut produced = 0;
-    let input = [0.2f32; 480];
-    let guard = AllocGuard::start();
-    r.set_ratio(1.005);
-    r.process_slice(&input, &mut out, &mut produced);
-    r.set_ratio(0.995);
-    r.process_slice(&input, &mut out, &mut produced);
-    let n = allocs();
-    drop(guard);
-    assert_eq!(n, 0, "resampler performed {n} heap allocations");
-}
-
-#[test]
 fn nan_input_and_faulty_stage_bypass_without_silencing() {
     // NaN input must never propagate into the output as NaN.
     let settings = AudioSettings {
@@ -165,7 +148,7 @@ fn nan_input_and_faulty_stage_bypass_without_silencing() {
     struct Faulty;
     impl Stage for Faulty {
         fn kind(&self) -> StageKind {
-            StageKind::Hpf
+            StageKind::Denoise
         }
         fn name(&self) -> &'static str {
             "faulty"
