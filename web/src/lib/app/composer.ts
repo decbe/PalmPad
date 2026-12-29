@@ -45,11 +45,11 @@ export function toggleDictation(): void {
     app.error = "";
     app.enterReady = false;
     if (!app.client.supports("asr")) {
-      app.error = "电脑端不支持语音识别，请更新电脑端 PalmPad 后重试";
+      app.notice = "电脑端不支持语音识别，请更新电脑端 PalmPad 后重试";
       return;
     }
     if (app.asrHost && !app.asrHost.available) {
-      app.error = app.asrHost.detail ?? "电脑端未配置语音识别 API";
+      app.notice = app.asrHost.detail ?? "电脑端未配置语音识别 API";
       return;
     }
     app.composerPanel = null;
@@ -193,10 +193,10 @@ export async function resendText(text: string): Promise<void> {
         ]);
       }
     } else {
-      app.error = result.detail ?? "填入失败";
+      app.notice = result.detail ?? "填入失败";
     }
   } catch (cause) {
-    app.error = cause instanceof Error ? cause.message : String(cause);
+    app.notice = cause instanceof Error ? cause.message : String(cause);
   } finally {
     app.submitBusy = false;
   }
@@ -380,12 +380,12 @@ export async function submitDraft(force: boolean): Promise<void> {
         ]);
       }
     } else {
-      app.error = result.detail ?? "填入失败";
+      app.notice = result.detail ?? "填入失败";
     }
     // A failed commit keeps the draft id and the uploaded paths: fixing the
     // cause and sending again neither re-uploads nor double-inserts.
   } catch (cause) {
-    app.error = cause instanceof Error ? cause.message : String(cause);
+    app.notice = cause instanceof Error ? cause.message : String(cause);
   } finally {
     app.submitBusy = false;
   }
@@ -418,7 +418,9 @@ app.dictation = new DictationController({
     appendDictatedText(recognized);
   },
   onError: (message) => {
-    app.error = message;
+    // Action-level feedback (e.g. "没有识别到语音"): a toast must not occupy
+    // the sticky `app.error` slot that the apps panel and banner read.
+    app.notice = message;
   },
   onNotice: (message) => {
     app.notice = message;

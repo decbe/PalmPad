@@ -6,6 +6,7 @@ import { MIC_UNAVAILABLE_MESSAGE } from "../micSession";
 import { allowsWsVideo, allowsWsVideoRace, hasMseSupport, prefersWsMse } from "../platform";
 import { WsMicController } from "../wsMic";
 import { WsVideoController, type WsVideoStats, type WsVideoSurface } from "../wsVideo";
+import { showToast } from "./shell.js";
 
 import { MediaRace } from "../mediaRace";
 export const WS_VIDEO_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
@@ -117,7 +118,7 @@ export function maybeRetryWsMic(current: PalmpadClient, reason: unknown): void {
     app.micWanted = false;
     app.micState = "error";
     app.micDetail = "麦克风连接已断开，请重试";
-    app.error = app.micDetail;
+    showToast(app.micDetail);
     return;
   }
   if (app.wsMicRetryTimer) return;
@@ -214,7 +215,7 @@ export function createWsVideoController(
   const applyError = (message: string) => {
     if (app.videoPhase !== "playing" && app.videoPhase !== "failed") app.videoPhase = "failed";
     app.videoDetail = message;
-    app.error = message;
+    showToast(message);
   };
   let controllerRef: WsVideoController | null = null;
   const active = () => app.wsVideo !== null && app.wsVideo === controllerRef;
@@ -401,7 +402,7 @@ export async function startWsFallback(
       app.micWanted = false;
       app.micState = "error";
       app.micDetail = MIC_UNAVAILABLE_MESSAGE;
-      app.error = app.micDetail;
+      showToast(app.micDetail);
     }
     return;
   }
@@ -475,7 +476,7 @@ export async function startWsFallback(
         }
         app.micState = "error";
         app.micDetail = message;
-        app.error = message;
+        showToast(message);
       },
     });
     app.wsMic = controller;
@@ -498,7 +499,7 @@ export async function startWsFallback(
         app.micWanted = false;
         app.micState = "error";
         app.micDetail = failureMessage;
-        app.error = app.micDetail;
+        showToast(failureMessage);
       }
     }
   }

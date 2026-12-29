@@ -136,7 +136,7 @@ export async function reconcileRtc(): Promise<void> {
       app.micWanted = false;
       app.micState = "error";
       app.micDetail = MIC_UNAVAILABLE_MESSAGE;
-      app.error = app.micDetail;
+      shell.showToast(app.micDetail);
     }
     return;
   }
@@ -223,7 +223,7 @@ export async function reconcileRtc(): Promise<void> {
       app.micWanted = synced.micWanted;
       app.micState = synced.micState;
       app.micDetail = synced.micDetail;
-      if (synced.micError) app.error = synced.micError;
+      if (synced.micError) shell.showToast(synced.micError);
     } else {
       if (app.rtcActiveClient === current && app.rtcSessionKey === key) {
         app.rtcSessionKey = "";
@@ -233,7 +233,7 @@ export async function reconcileRtc(): Promise<void> {
         app.micWanted = false;
         app.micState = "error";
         app.micDetail = describeRtcMicError(code, message);
-        app.error = app.micDetail;
+        shell.showToast(app.micDetail);
       }
       if (videoWanted) {
         app.videoPhase = "failed";
@@ -273,7 +273,7 @@ export async function toggleVideo(): Promise<void> {
   }
   if (!app.client || !app.connected) return;
   if (!supportsRtc() && !wsMedia.supportsWsMedia()) {
-    app.error = "当前浏览器不支持屏幕视频通道";
+    shell.showToast("当前浏览器不支持屏幕视频通道");
     return;
   }
   app.error = "";
@@ -336,7 +336,7 @@ export function toggleMic(): void {
     app.micWanted = false;
     app.micState = "error";
     app.micDetail = MIC_INSECURE_MESSAGE;
-    app.error = app.micDetail;
+    shell.showToast(app.micDetail);
     return;
   }
   if (
@@ -346,7 +346,7 @@ export function toggleMic(): void {
     app.micWanted = false;
     app.micState = "error";
     app.micDetail = MIC_UNSUPPORTED_MESSAGE;
-    app.error = app.micDetail;
+    shell.showToast(app.micDetail);
     return;
   }
   wsMedia.clearWsMicRetry(true);
@@ -366,7 +366,7 @@ export function toggleMic(): void {
       failure instanceof RequestError ? failure.code : "",
       failure instanceof Error ? failure.message : String(failure),
     );
-    app.error = app.micDetail;
+    shell.showToast(app.micDetail);
   });
 }
 
@@ -484,7 +484,7 @@ app.audio = new AudioController({
       // Restore attempts stay silent; keep a diagnostic breadcrumb only.
       console.info("palmpad audio:", message);
     } else {
-      app.error = message;
+      shell.showToast(message);
     }
   },
 });
@@ -568,13 +568,13 @@ app.rtc = new RtcController({
       app.micState = "error";
       app.micDetail =
         reason === "mic_failed" ? MIC_WRITE_FAILED_MESSAGE : MIC_UNAVAILABLE_MESSAGE;
-      app.error = app.micDetail;
+      shell.showToast(app.micDetail);
     } else if (hadMic) {
       if (reason === "permission" || reason === "revoked") {
         app.micState = "error";
         app.micDetail =
           reason === "permission" ? MIC_PERMISSION_NEUTRAL_MESSAGE : "设备已被撤销";
-        app.error = app.micDetail;
+        shell.showToast(app.micDetail);
       } else {
         app.micState = "off";
         app.micDetail = "";
@@ -617,7 +617,7 @@ app.rtc = new RtcController({
       app.micWanted = false;
       app.micState = "error";
       app.micDetail = describeRtcMicError(code, message);
-      app.error = app.micDetail;
+      shell.showToast(app.micDetail);
     }
     app.rtcSessionKey = "";
     app.rtcActiveClient = null;

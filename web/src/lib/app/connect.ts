@@ -332,7 +332,8 @@ export async function connectTo(
           onTextResult: (result) => {
             app.previewActive = false;
             if (result.status === "failed") {
-              app.error = `上屏失败：${result.detail ?? "未知原因"}`;
+              // Action-level feedback: never occupy the sticky app.error slot.
+              app.notice = `上屏失败：${result.detail ?? "未知原因"}`;
             } else {
               shell.haptic(10);
               app.notice = result.status === "command" ? "已执行命令" : "已上屏";
@@ -340,7 +341,9 @@ export async function connectTo(
           },
           onError: (message) => {
             if (app.dictation.handleHostError(message)) return;
-            app.error = /scope:\s*asr/i.test(message)
+            // Action-level lane errors (ASR scope missing, one-shot rejections)
+            // go to the toast channel so they cannot stick and blank other UI.
+            app.notice = /scope:\s*asr/i.test(message)
               ? "电脑未授予语音识别权限，请在电脑端「设备」页开启「语音识别」"
               : message;
           },
@@ -377,11 +380,12 @@ export async function connectTo(
           },
           onAppResult: (result) => {
             app.appBusy = "";
+            // Toast-only: a failed app launch must not stick in app.error and
+            // blank out the apps panel the next time it opens.
             app.notice =
               result.status === "launched"
                 ? "已切换到电脑上的应用"
                 : `切换失败：${result.status}`;
-            if (result.status !== "launched") app.error = app.notice;
           },
           onConfig: (key, value) => {
             if (app.client !== current) return;
