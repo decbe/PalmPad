@@ -37,6 +37,16 @@ impl AudioFormat {
         frame_ms: 20,
     };
 
+    /// System-audio (sink monitor) capture: stereo keeps the music image and
+    /// pairs with a higher Opus bitrate. The macOS backend still downmixes to
+    /// mono (its FFI refuses stereo), so callers must fall back when `open`
+    /// rejects this format.
+    pub const MUSIC: Self = Self {
+        sample_rate: 48_000,
+        channels: 2,
+        frame_ms: 20,
+    };
+
     pub fn samples_per_frame(&self) -> usize {
         (self.sample_rate as usize * self.frame_ms as usize) / 1000 * self.channels as usize
     }

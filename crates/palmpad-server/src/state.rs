@@ -141,7 +141,7 @@ impl VideoIdleStop {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaTicketKind {
     /// System audio only: the ticket carries no source choice.
-    Audio { bitrate: u32 },
+    Audio { bitrate: u32, channels: u8 },
     /// Screen video fallback, with the host-clamped capture options.
     Video {
         max_fps: u32,
@@ -1090,11 +1090,18 @@ impl AppState {
         if matches!(ticket.kind, MediaTicketKind::Mic { .. }) && !self.mic_supported() {
             return None;
         }
+        // The audio ticket carries the phone-requested channel count: a
+        // stereo request captures the sink monitor in stereo, anything else
+        // falls back to the mono VOICE layout.
+        let format = match &ticket.kind {
+            MediaTicketKind::Audio { channels, .. } if *channels >= 2 => AudioFormat::MUSIC,
+            _ => AudioFormat::VOICE,
+        };
         Some(RedeemedMedia {
             device,
             handshake_hash: ticket.handshake_hash,
             kind: ticket.kind,
-            format: AudioFormat::VOICE,
+            format,
             session_generation: ticket.session_generation,
             epoch: ticket.epoch,
         })
@@ -1140,7 +1147,10 @@ impl AppState {
         self.media_lease_kind(
             device_id,
             session_generation,
-            &MediaTicketKind::Audio { bitrate: 0 },
+            &MediaTicketKind::Audio {
+                bitrate: 0,
+                channels: 0,
+            },
             audio_epoch,
         )
     }
@@ -1291,6 +1301,7 @@ impl AppState {
         device_id: &str,
         caller_generation: u64,
         bitrate: u32,
+        channels: u8,
     ) -> Option<String> {
         self.audio_factory()?;
         let device = self.devices.find_by_id(device_id)?;
@@ -1328,6 +1339,7 @@ impl AppState {
                 handshake_hash,
                 kind: MediaTicketKind::Audio {
                     bitrate: bitrate.clamp(16_000, 128_000),
+                    channels: channels.clamp(1, 2),
                 },
                 expires_at: now + MEDIA_TICKET_TTL,
                 session_generation,
@@ -2858,7 +2870,9 @@ mod tests {
         )));
         let (_rx, generation) = state.register_session(&id, &[3u8; 32]);
 
-        let audio = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let audio = state
+            .issue_audio_ticket(&id, generation, 48_000, 1)
+            .unwrap();
         let video = state
             .issue_video_ticket(&id, generation, None)
             .unwrap()
@@ -2870,11 +2884,16 @@ mod tests {
 
         // A second audio ticket must not retire the video stream, and vice
         // versa: epochs are tracked per kind.
-        let audio2 = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let audio2 = state
+            .issue_audio_ticket(&id, generation, 48_000, 1)
+            .unwrap();
         assert!(!state.media_lease_current_kind(
             &id,
             generation,
-            &MediaTicketKind::Audio { bitrate: 0 },
+            &MediaTicketKind::Audio {
+                bitrate: 0,
+                channels: 0,
+            },
             2,
         ));
         assert!(state.media_lease_current_kind(
@@ -3045,16 +3064,20 @@ mod tests {
         let (_rx, generation) = state.register_session(&id, &[3u8; 32]);
         // A stale generation cannot mint a ticket.
         assert!(state
-            .issue_audio_ticket(&id, generation.wrapping_add(1), 48_000)
+            .issue_audio_ticket(&id, generation.wrapping_add(1), 48_000, 1)
             .is_none());
 
-        let first = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let first = state
+            .issue_audio_ticket(&id, generation, 48_000, 1)
+            .unwrap();
         let redeemed = state.redeem_media_ticket(&first).unwrap();
         assert_eq!(redeemed.epoch, 2);
         assert!(state.media_lease_current(&id, generation, 2));
 
         // A newer ticket bumps the lease; the old stream is no longer valid.
-        let second = state.issue_audio_ticket(&id, generation, 48_000).unwrap();
+        let second = state
+            .issue_audio_ticket(&id, generation, 48_000, 1)
+            .unwrap();
         assert!(!state.media_lease_current(&id, generation, 2));
         assert!(state.media_lease_current(&id, generation, 3));
         let redeemed = state.redeem_media_ticket(&second).unwrap();
@@ -3063,7 +3086,9 @@ mod tests {
         // Removing the control session invalidates the lease and any new ticket.
         assert!(state.unregister_session(&id, generation));
         assert!(!state.media_lease_current(&id, generation, 3));
-        assert!(state.issue_audio_ticket(&id, generation, 48_000).is_none());
+        assert!(state
+            .issue_audio_ticket(&id, generation, 48_000, 1)
+            .is_none());
     }
 
     #[test]

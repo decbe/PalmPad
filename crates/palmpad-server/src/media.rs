@@ -58,7 +58,7 @@ pub async fn handle_media(mut socket: WebSocket, state: Arc<AppState>, ticket: O
     };
 
     match redeemed.kind.clone() {
-        MediaTicketKind::Audio { bitrate } => {
+        MediaTicketKind::Audio { bitrate, .. } => {
             let _ = rx;
             stream_audio(socket, state, redeemed, tx, bitrate).await;
         }

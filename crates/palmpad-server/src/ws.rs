@@ -676,9 +676,12 @@ async fn handle_frame(
             if !device.has_scope("audio") {
                 return Ok(denied(state, device, "audio"));
             }
-            let Some(ticket) =
-                state.issue_audio_ticket(&device.id, session_generation, start.bitrate)
-            else {
+            let Some(ticket) = state.issue_audio_ticket(
+                &device.id,
+                session_generation,
+                start.bitrate,
+                start.channels,
+            ) else {
                 let (code, message) = if state.audio_factory().is_none() {
                     (
                         "audio_unavailable",
@@ -695,15 +698,19 @@ async fn handle_frame(
                     message,
                 })]);
             };
+            // The ticket answers with the clamped bitrate and the negotiated
+            // channel count (stereo when the phone asked for stereo and the
+            // host can capture it); the phone must decode what these say.
+            let channels = start.channels.clamp(1, 2);
             state.audit(
                 "audio_start",
                 Some(device),
-                serde_json::json!({ "bitrate": start.bitrate }),
+                serde_json::json!({ "bitrate": start.bitrate, "channels": channels }),
             );
             Ok(vec![ControlMessage::AudioTicket(AudioTicket {
                 ticket,
                 sample_rate: 48_000,
-                channels: 1,
+                channels,
                 frame_ms: 20,
                 bitrate: start.bitrate,
                 expires_ms: crate::state::MEDIA_TICKET_TTL.as_millis() as u64,

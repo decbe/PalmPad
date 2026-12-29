@@ -41,6 +41,20 @@ impl OpusEncoder {
         encoder
             .set_bitrate(audiopus::Bitrate::BitsPerSecond(bitrate as i32))
             .map_err(|error| MediaError::Encode(error.to_string()))?;
+        // In-band FEC needs headroom: at low bitrates libopus spends the
+        // redundancy budget on noise instead of intelligible recovery, so it
+        // is only enabled above a threshold that keeps it useful (libopus
+        // ignores FEC entirely at complexity < 1 anyway; default complexity 5
+        // is fine). The packet-loss hint matches LAN WiFi, where burst loss
+        // is rare and a small percentage keeps overhead bounded.
+        if bitrate >= 64_000 {
+            encoder
+                .enable_inband_fec()
+                .map_err(|error| MediaError::Encode(error.to_string()))?;
+            encoder
+                .set_packet_loss_perc(10)
+                .map_err(|error| MediaError::Encode(error.to_string()))?;
+        }
         Ok(Self {
             encoder,
             format,

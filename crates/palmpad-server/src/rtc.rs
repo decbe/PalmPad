@@ -232,20 +232,31 @@ pub async fn handle_offer(
     let audio_feed: Option<AudioFeed> = None;
     #[cfg(feature = "audio")]
     if summary.has_audio {
-        match start_audio_feed(state.clone(), AudioFormat::VOICE, 48_000).await {
-            Ok(feed) => audio_feed = Some(feed),
-            Err(error) => {
-                state.audit(
-                    "rtc_denied",
-                    Some(device),
-                    serde_json::json!({
-                        "reason": "audio_capture_failed",
-                        "detail": error,
-                    }),
-                );
-                return rtc_error(request_id, "audio_unavailable", error);
+        // Music-grade capture for the sink-monitor lane: stereo at 96 kbps
+        // keeps music audible over WiFi; the mono VOICE fallback covers the
+        // macOS backend, whose FFI only captures mono. In-band FEC (enabled
+        // in `OpusEncoder::new` above 64 kbps) plus the browser's Opus PLC
+        // absorb the burst loss that made the old 48 kbps mono feed brittle.
+        audio_feed = match start_audio_feed(state.clone(), AudioFormat::MUSIC, 96_000).await {
+            Ok(feed) => Some(feed),
+            Err(stereo_error) => {
+                match start_audio_feed(state.clone(), AudioFormat::VOICE, 64_000).await {
+                    Ok(feed) => Some(feed),
+                    Err(error) => {
+                        state.audit(
+                            "rtc_denied",
+                            Some(device),
+                            serde_json::json!({
+                                "reason": "audio_capture_failed",
+                                "detail": error,
+                                "stereo_detail": stereo_error,
+                            }),
+                        );
+                        return rtc_error(request_id, "audio_unavailable", error);
+                    }
+                }
             }
-        }
+        };
     }
     let rtc_id = state.next_rtc_id();
     // A successful mic offer is an implicit client-grant for legacy clients

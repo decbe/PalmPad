@@ -402,7 +402,11 @@ export class AudioController {
           this.rtcPending = false;
         }
       }
-      const ticket = await client.requestAudio(48_000);
+      // Ask for music-grade quality: 96 kbps stereo. The ticket answers with
+      // the clamped bitrate and the negotiated channels — a mono-only host
+      // (or one without the stereo capture path) answers 1 and the stream
+      // follows the ticket below.
+      const ticket = await client.requestAudio(96_000);
       if (!this.isCurrent(epoch, client)) return;
 
       let created: AudioStreamLike | null = null;
@@ -411,6 +415,7 @@ export class AudioController {
         url: this.mediaUrl,
         ticket: ticket.ticket,
         handshakeHash: hash,
+        channels: ticket.channels,
         audioContext: context,
         ownsContext: false,
         isVisible: () => this.isVisible(),

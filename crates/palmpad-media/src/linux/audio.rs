@@ -69,12 +69,12 @@ fn command_in_path(name: &str) -> Option<PathBuf> {
 
 /// Arguments for `pw-record`, split out so the sink-monitor wiring can be
 /// tested without a live audio server.
-fn pw_record_args(target: Option<&str>, raw_flag: bool) -> Vec<String> {
+fn pw_record_args(target: Option<&str>, raw_flag: bool, channels: u8) -> Vec<String> {
     let mut args = vec![
         "--rate".into(),
         "48000".into(),
         "--channels".into(),
-        "1".into(),
+        channels.to_string(),
         "--format".into(),
         "s16".into(),
         "--latency".into(),
@@ -98,11 +98,11 @@ fn pw_record_args(target: Option<&str>, raw_flag: bool) -> Vec<String> {
     args
 }
 
-fn parec_args(target: Option<&str>) -> Vec<String> {
+fn parec_args(target: Option<&str>, channels: u8) -> Vec<String> {
     let mut args = vec![
         "--format=s16le".into(),
         "--rate=48000".into(),
-        "--channels=1".into(),
+        format!("--channels={channels}"),
         "--latency-msec=20".into(),
         "--raw".into(),
     ];
@@ -133,12 +133,12 @@ impl CommandSource {
             Backend::PwRecord => {
                 let mut command = Command::new("pw-record");
                 let raw_flag = crate::linux::pw_supports_raw_flag("pw-record");
-                command.args(pw_record_args(target.as_deref(), raw_flag));
+                command.args(pw_record_args(target.as_deref(), raw_flag, format.channels));
                 command
             }
             Backend::Parec => {
                 let mut command = Command::new("parec");
-                command.args(parec_args(target.as_deref()));
+                command.args(parec_args(target.as_deref(), format.channels));
                 command
             }
             Backend::None => {
@@ -368,29 +368,49 @@ mod tests {
 
     #[test]
     fn system_capture_asks_for_the_sink_monitor() {
-        let args = pw_record_args(None, true);
+        let args = pw_record_args(None, true, 1);
         assert!(args.iter().any(|arg| arg.contains("stream.capture.sink")));
         assert!(args.iter().any(|arg| arg == "--raw"));
         assert_eq!(args.last().map(String::as_str), Some("-"));
-        let legacy = pw_record_args(None, false);
+        let legacy = pw_record_args(None, false, 1);
         assert!(!legacy.iter().any(|arg| arg == "--raw"));
         assert_eq!(legacy.last().map(String::as_str), Some("-"));
+        retains_channels(&args, 1);
+    }
+
+    #[test]
+    fn capture_channels_follow_the_requested_format() {
+        let args = pw_record_args(None, true, 2);
+        retains_channels(&args, 2);
+        let args = parec_args(None, 2);
+        retains_channels(&args, 2);
+    }
+
+    fn retains_channels(args: &[String], channels: u8) {
+        let expected = channels.to_string();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--channels", expected.as_str()])
+                || args
+                    .iter()
+                    .any(|arg| arg.as_str() == format!("--channels={channels}"))
+        );
     }
 
     #[test]
     fn explicit_target_is_forwarded_to_both_backends() {
-        let args = pw_record_args(Some("alsa_output.example"), true);
+        let args = pw_record_args(Some("alsa_output.example"), true, 1);
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--target", "alsa_output.example"]));
 
-        let args = parec_args(Some("alsa_output.example"));
+        let args = parec_args(Some("alsa_output.example"), 1);
         assert!(args.iter().any(|arg| arg == "--device=alsa_output.example"));
     }
 
     #[test]
     fn parec_defaults_to_monitor_for_system_audio() {
-        let args = parec_args(None);
+        let args = parec_args(None, 1);
         assert!(args.iter().any(|arg| arg == "--device=@DEFAULT_MONITOR@"));
     }
 

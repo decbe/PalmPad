@@ -20,6 +20,8 @@ export interface AudioStreamOptions {
   url: string;
   ticket: string;
   handshakeHash: Uint8Array;
+  /** Negotiated channel count from the audio ticket (1 mono, 2 stereo). */
+  channels?: number;
   onState?: (state: "connecting" | "playing" | "paused" | "closed") => void;
   onError?: (message: string) => void;
   onLevel?: (rms: number) => void;
@@ -73,6 +75,8 @@ export class AudioStream {
   private paused = false;
   private level = 0;
   private closed = false;
+  /** Decoded-channel count: from the ticket; stereo buffers are interleaved down. */
+  private readonly channels: number;
   private frames = 0;
   private bytes = 0;
   private underruns = 0;
@@ -95,6 +99,7 @@ export class AudioStream {
 
   constructor(options: AudioStreamOptions) {
     this.options = options;
+    this.channels = options.channels === 2 ? 2 : 1;
     this.ownsContext = options.ownsContext !== false;
   }
 
@@ -308,7 +313,11 @@ export class AudioStream {
         error: (error) => this.options.onError?.(`Opus 解码失败：${error.message}`),
       });
       try {
-        decoder.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 1 });
+        decoder.configure({
+          codec: "opus",
+          sampleRate: 48_000,
+          numberOfChannels: this.channels,
+        });
       } catch (error) {
         try {
           decoder.close();
@@ -330,7 +339,7 @@ export class AudioStream {
     // browser that supports WebAssembly.
     try {
       const { OpusDecoder } = await import("opus-decoder");
-      const decoder = new OpusDecoder({ sampleRate: 48_000, channels: 1 });
+      const decoder = new OpusDecoder({ sampleRate: 48_000, channels: this.channels });
       await decoder.ready;
       if (this.closed) {
         decoder.free();
@@ -352,26 +361,38 @@ export class AudioStream {
       frame.close();
       return;
     }
-    const samples = new Float32Array(frame.numberOfFrames);
-    frame.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
+    const planes: Float32Array[] = [];
     const rate = frame.sampleRate;
+    const frameCount = frame.numberOfFrames;
+    for (let plane = 0; plane < frame.numberOfChannels; plane += 1) {
+      const samples = new Float32Array(frameCount);
+      frame.copyTo(samples, { planeIndex: plane, format: "f32-planar" });
+      planes.push(samples);
+    }
     frame.close();
-    this.queueSamples(samples, rate);
+    this.queueSamples(planes, rate);
   }
 
-  private queueSamples(samples: Float32Array, sampleRate: number): void {
+  private queueSamples(planes: Float32Array[], sampleRate: number): void {
     const context = this.context;
-    if (!context || samples.length === 0) return;
-    // Copy out of the decoder's buffer: the WASM view is reused by the next
-    // frame, and `copyToChannel` wants an ArrayBuffer-backed view.
-    const pcm = new Float32Array(samples.length);
-    pcm.set(samples);
-    const buffer = context.createBuffer(1, pcm.length, sampleRate);
-    buffer.copyToChannel(pcm, 0);
+    const channels = Math.min(planes.length, this.channels);
+    if (!context || planes.length === 0 || channels === 0) return;
+    const frameCount = planes[0].length;
+    // Copy out of the decoder's buffers: the WASM views are reused by the
+    // next frame, and `copyToChannel` wants ArrayBuffer-backed views.
+    const buffer = context.createBuffer(channels, frameCount, sampleRate);
+    for (let channel = 0; channel < channels; channel += 1) {
+      const source = planes[Math.min(channel, planes.length - 1)];
+      buffer.copyToChannel(new Float32Array(source), channel);
+    }
 
     let sum = 0;
-    for (const sample of pcm) sum += sample * sample;
-    this.level = Math.sqrt(sum / Math.max(pcm.length, 1));
+    let count = 0;
+    for (const plane of planes) {
+      for (const sample of plane) sum += sample * sample;
+      count += plane.length;
+    }
+    this.level = Math.sqrt(sum / Math.max(count, 1));
 
     this.pending.push(buffer);
     if (!this.startedPlaying || this.pending.length >= PREBUFFER_FRAMES) {
@@ -472,8 +493,9 @@ export class AudioStream {
     if (!this.wasmDecoder) return;
     try {
       const decoded = this.wasmDecoder.decodeFrame(frame.payload);
-      const channel = decoded.channelData[0];
-      if (channel) this.queueSamples(channel, decoded.sampleRate);
+      if (decoded.channelData.length > 0) {
+        this.queueSamples(decoded.channelData, decoded.sampleRate);
+      }
     } catch (error) {
       this.options.onError?.(
         `Opus 回退解码失败：${error instanceof Error ? error.message : String(error)}`,
