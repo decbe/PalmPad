@@ -160,7 +160,7 @@
               <strong>{micActive ? "关闭手机麦克风" : micStandby ? "点按接管手机麦克风" : "开启手机麦克风"}</strong>
               <span>
                 {#if denoising}
-                  降噪中 · 语音正从手机传向电脑
+                  语音正从手机传向电脑
                 {:else}
                   {micActive ? "语音正从手机传向电脑" : micStandby ? (app.micDetail || "麦克风正由其他设备使用") : "把手机当作电脑麦克风"}
                 {/if}
