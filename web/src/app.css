@@ -1606,11 +1606,6 @@ button {
   border-radius: 15px;
   flex: 0 0 auto;
 }
-.setup-logo .tile { fill: var(--ink); }
-.setup-logo .outline { stroke: var(--surface); }
-.setup-logo .eye { fill: var(--surface); }
-.setup-logo .bar { fill: var(--surface); opacity: 0.42; }
-.setup-logo .bar-accent { fill: var(--accent); }
 
 .setup-card h1 {
   margin: 0;
@@ -2526,12 +2521,6 @@ button {
   padding: 22px 20px 24px;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.08);
 }
-.setup-logo .tile { fill: var(--accent); }
-.setup-logo .outline { stroke: var(--surface); }
-.setup-logo .eye { fill: var(--surface); }
-.setup-logo .bar { fill: var(--surface); opacity: 0.45; }
-.setup-logo .bar-accent { fill: var(--surface); }
-
 .setup-appearance {
   position: fixed;
   top: calc(env(safe-area-inset-top, 0px) + 8px);

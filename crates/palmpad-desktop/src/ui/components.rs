@@ -3,6 +3,8 @@
 //! rows, modal overlays and topbar buttons. Base controls come straight
 //! from gpui-component.
 
+use std::sync::{Arc, LazyLock};
+
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Context, ElementId, FontWeight, IntoElement, MouseButton};
 use gpui_kit::assets::IconName;
@@ -117,72 +119,25 @@ pub fn empty_state(
         .children(action)
 }
 
-/// The unified PalmPad brand mark derived from `brand/palmpad.svg`: a rounded
-/// tile holding the screen outline, eye dot and three bars, tinted by the
-/// active accent.
-pub fn brand_mark(p: &Palette, size: f32) -> gpui::Div {
-    let scale = size / 28.;
-    div()
-        .size(px(size))
-        .rounded(px(RADIUS_SM * scale))
-        .bg(p.accent_soft)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .relative()
-                .w(px(18. * scale))
-                .h(px(17. * scale))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px(18. * scale))
-                        .h(px(12. * scale))
-                        .rounded(px(4. * scale))
-                        .border(px(2. * scale))
-                        .border_color(p.accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().size(px(3.6 * scale)).rounded_full().bg(p.accent)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left(px(3. * scale))
-                        .flex()
-                        .flex_row()
-                        .items_end()
-                        .gap(px(1.6 * scale))
-                        .child(
-                            div()
-                                .w(px(2.2 * scale))
-                                .h(px(4. * scale))
-                                .rounded_full()
-                                .bg(p.accent)
-                                .opacity(0.55),
-                        )
-                        .child(
-                            div()
-                                .w(px(2.2 * scale))
-                                .h(px(6. * scale))
-                                .rounded_full()
-                                .bg(p.accent),
-                        )
-                        .child(
-                            div()
-                                .w(px(2.2 * scale))
-                                .h(px(4. * scale))
-                                .rounded_full()
-                                .bg(p.accent)
-                                .opacity(0.55),
-                        ),
-                ),
-        )
+/// The PalmPad brand mark: the headphone-and-mic logo on its navy tile,
+/// embedded once and scaled to `size` (18 px title bar, 28 px sidebar).
+pub fn brand_mark(_p: &Palette, size: f32) -> gpui::Div {
+    static MARK: LazyLock<Arc<gpui::RenderImage>> = LazyLock::new(|| {
+        let mut image = image::load_from_memory(include_bytes!("../../assets/brand-mark-192.png"))
+            .expect("embedded brand mark decodes")
+            .to_rgba8();
+        // RenderImage frames are BGRA (gpui swaps channels when it decodes
+        // its own assets); swap R/B to match.
+        for pixel in image.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Arc::new(gpui::RenderImage::new([image::Frame::new(image)]))
+    });
+    div().size(px(size)).child(
+        gpui::img(Arc::clone(&MARK))
+            .size(px(size))
+            .object_fit(gpui::ObjectFit::Contain),
+    )
 }
 
 /// A section title inside a card.

@@ -85,14 +85,7 @@
   <section class="setup">
     <div class="setup-card">
       <div class="setup-head">
-        <svg class="setup-logo" viewBox="0 0 1024 1024" aria-hidden="true">
-          <rect class="tile" width="1024" height="1024" rx="224" />
-          <rect class="outline" x="192" y="144" width="640" height="480" rx="112" fill="none" stroke-width="64" />
-          <circle class="eye" cx="512" cy="384" r="92" />
-          <rect class="bar" x="352" y="728" width="64" height="104" rx="32" />
-          <rect class="bar-accent" x="480" y="664" width="64" height="168" rx="32" />
-          <rect class="bar" x="608" y="728" width="64" height="104" rx="32" />
-        </svg>
+        <img class="setup-logo" src="/brand-mark.png" alt="" />
         <div>
           <h1>连接电脑</h1>
           <p class="setup-sub">触控板 · 语音上屏 · 系统音频</p>
