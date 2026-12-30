@@ -1809,8 +1809,9 @@ impl AppState {
             entry.client_mic_permission = ClientMicPermission::Granted;
         }
         let mut preempted: Option<String> = None;
-        let epoch = {
+        let (epoch, previous_epoch) = {
             let mut owner = self.mic_owner.lock().unwrap();
+            let previous_epoch = self.mic_epoch.load(Ordering::Acquire);
             let same = matches!(
                 &*owner,
                 MicOwner::Device {
@@ -1821,7 +1822,7 @@ impl AppState {
                 } if id == device_id && *gen == generation && *t == transport && *s == session_id
             );
             if same {
-                self.mic_epoch.load(Ordering::Acquire)
+                (previous_epoch, previous_epoch)
             } else {
                 let epoch = self.mic_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 if let MicOwner::Device { device_id: old, .. } = &*owner {
@@ -1835,9 +1836,12 @@ impl AppState {
                     transport,
                     session_id,
                 };
-                epoch
+                (epoch, previous_epoch)
             }
         };
+        if epoch != previous_epoch {
+            self.audio_engine().end_recording_stream(previous_epoch);
+        }
         if let Some(mic) = self.virtual_mic() {
             mic.set_active_epoch(Some(epoch));
         }
@@ -1873,8 +1877,9 @@ impl AppState {
         transport: MicTransport,
         session_id: u64,
     ) -> bool {
-        let matched = {
+        let (matched, epoch) = {
             let mut owner = self.mic_owner.lock().unwrap();
+            let epoch = self.mic_epoch.load(Ordering::Acquire);
             let matches = matches!(
                 &*owner,
                 MicOwner::Device {
@@ -1888,9 +1893,10 @@ impl AppState {
                 *owner = MicOwner::Free;
                 self.mic_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            matches
+            (matches, epoch)
         };
         if matched {
+            self.audio_engine().end_recording_stream(epoch);
             if let Some(mic) = self.virtual_mic() {
                 mic.set_active_epoch(None);
             }
@@ -1902,8 +1908,9 @@ impl AppState {
 
     /// Release any lease owned by a specific control session generation.
     pub fn release_mic_for_session(&self, device_id: &str, generation: u64) -> bool {
-        let matched = {
+        let (matched, epoch) = {
             let mut owner = self.mic_owner.lock().unwrap();
+            let epoch = self.mic_epoch.load(Ordering::Acquire);
             let matches = matches!(
                 &*owner,
                 MicOwner::Device { device_id: id, generation: gen, .. }
@@ -1913,9 +1920,10 @@ impl AppState {
                 *owner = MicOwner::Free;
                 self.mic_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            matches
+            (matches, epoch)
         };
         if matched {
+            self.audio_engine().end_recording_stream(epoch);
             if let Some(mic) = self.virtual_mic() {
                 mic.set_active_epoch(None);
             }
@@ -1931,8 +1939,9 @@ impl AppState {
 
     /// Release any lease held by a device (revoked or lost `mic` scope).
     pub fn release_mic_device(&self, device_id: &str) -> bool {
-        let matched = {
+        let (matched, epoch) = {
             let mut owner = self.mic_owner.lock().unwrap();
+            let epoch = self.mic_epoch.load(Ordering::Acquire);
             let matches = matches!(
                 &*owner,
                 MicOwner::Device { device_id: id, .. } if id == device_id
@@ -1941,9 +1950,10 @@ impl AppState {
                 *owner = MicOwner::Free;
                 self.mic_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            matches
+            (matches, epoch)
         };
         if matched {
+            self.audio_engine().end_recording_stream(epoch);
             if let Some(mic) = self.virtual_mic() {
                 mic.set_active_epoch(None);
             }

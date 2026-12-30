@@ -394,6 +394,7 @@ pub fn render(
     // `asr_api_card` takes `&mut ShellView`, so build it before the immutable
     // borrows below.
     let asr = asr_api_card(shell, window, cx, p, layout);
+    let recording = shell.audio_recording.clone();
     let settings = &shell.audio_settings;
     let meter = shell.audio_meter.clone();
     let debug = &shell.audio_debug;
@@ -403,6 +404,7 @@ pub fn render(
         .v_flex()
         .gap_3()
         .child(master_card(cx, settings, &meter, p))
+        .child(recording_card(cx, &recording, p))
         .child(chain_card(shell, cx, settings, debug, p))
         .child(asr)
         .child(advanced_card(shell, cx, p))
@@ -832,13 +834,13 @@ fn master_card(
     card(p)
         .v_flex()
         .gap_3()
-        .child(card_title("音频处理总开关", p))
+        .child(card_title("手机麦克风处理", p))
         .child(card_hint(
             "默认关闭；开启后手机麦克风在写入虚拟麦前实时处理，关闭时零拷贝直通",
             p,
         ))
         .child(setting_row(
-            "启用音频处理",
+            "启用手机麦克风处理",
             "仅作用于手机麦克风 → 虚拟麦克风链路",
             toggle.into_any_element(),
             p,
@@ -893,6 +895,122 @@ fn bypass_warning(
     } else {
         div().into_any_element()
     }
+}
+
+fn recording_card(
+    cx: &mut Context<ShellView>,
+    status: &palmpad_audio::record::RecordingStatus,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let toggle = Switch::new("audio-record-switch")
+        .checked(status.armed)
+        .on_click(cx.listener(|shell, _, _, cx| {
+            let armed = !shell.audio_recording.armed;
+            let status = {
+                let desktop = cx.global::<crate::app::DesktopApp>();
+                desktop.audio_engine().set_recording_enabled(armed);
+                desktop.audio_engine().recording_status()
+            };
+            shell.audio_recording = status;
+            cx.notify();
+        }));
+
+    let state = if status.active {
+        let elapsed = if status.started_unix_ms == 0 {
+            String::new()
+        } else {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let secs = now_ms.saturating_sub(status.started_unix_ms) / 1000;
+            format!("{:.0} 秒", secs)
+        };
+        let size_mb = status.bytes_written as f64 / (1024.0 * 1024.0);
+        if status.dropped_hops == 0 {
+            format!("正在录制 · {elapsed} · {size_mb:.1} MB")
+        } else {
+            format!(
+                "正在录制 · {elapsed} · {size_mb:.1} MB · 丢 {} 个 hop",
+                status.dropped_hops
+            )
+        }
+    } else if status.armed {
+        "已待命，等待手机麦克风".to_owned()
+    } else {
+        "已关闭".to_owned()
+    };
+
+    let saved = status
+        .session_dir
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .or_else(|| {
+            status
+                .root_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+        })
+        .unwrap_or_else(|| "尚未配置录音目录".to_owned());
+    let can_open = status
+        .session_dir
+        .as_ref()
+        .map(|path| path.exists())
+        .unwrap_or(false)
+        || status
+            .root_dir
+            .as_ref()
+            .map(|path| path.exists())
+            .unwrap_or(false);
+
+    let mut card_view = card(p)
+        .v_flex()
+        .gap_3()
+        .child(card_title("链路录音", p))
+        .child(card_hint(
+            "桌面端专用，需开启“启用手机麦克风处理”：每条手机麦克风流使用一个时间目录，开关录音会在同一目录内新增分段；保存 raw、实际启用并执行的节点和最终输出，停用或旁路的节点不生成文件",
+            p,
+        ))
+        .child(setting_row(
+            "启用链路录音",
+            "打开后等待下一条手机麦克风流自动开始",
+            toggle.into_any_element(),
+            p,
+        ))
+        .child(pill(state, p.fill, p.ink_2))
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.ink_2)
+                .font_family(mono_font_family(cx))
+                .child(saved),
+        );
+    if can_open {
+        card_view = card_view.child(
+            Button::new("audio-record-open")
+                .label("打开录音目录")
+                .icon(IconName::FolderOpen)
+                .on_click(cx.listener(|shell, _, _, _cx| {
+                    if let Some(path) = shell
+                        .audio_recording
+                        .session_dir
+                        .as_ref()
+                        .filter(|path| path.exists())
+                        .or_else(|| {
+                            shell
+                                .audio_recording
+                                .root_dir
+                                .as_ref()
+                                .filter(|path| path.exists())
+                        })
+                        .cloned()
+                    {
+                        crate::app::open_local_path(&path);
+                    }
+                })),
+        );
+    }
+    card_view.into_any_element()
 }
 
 fn chain_card(

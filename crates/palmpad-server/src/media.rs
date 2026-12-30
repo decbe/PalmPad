@@ -774,9 +774,11 @@ async fn stream_mic(
                                         *dst = i16::from_le_bytes(*pair);
                                     }
                                     let count = pairs.len();
-                                    state
-                                        .audio_engine()
-                                        .process_phone_mic_i16(&mut pcm_buf[..count]);
+                                    let stream_epoch = owner_epoch.unwrap_or(0);
+                                    state.audio_engine().process_phone_mic_i16_stream(
+                                        &mut pcm_buf[..count],
+                                        stream_epoch,
+                                    );
                                     if let Err(error) = sink.write(&pcm_buf[..count]) {
                                         tracing::warn!(%error, "virtual mic write failed");
                                         reason = "mic_error".into();

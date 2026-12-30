@@ -462,6 +462,12 @@ pub fn start_server(
     app_state
         .audio_engine()
         .set_model_dir(Some(data_dir.join("models")));
+    // Pipeline recording writes one WAV per DSP node under
+    // audio-recordings/<session>/; the writer thread is async and never
+    // touches the audio path.
+    app_state
+        .audio_engine()
+        .set_record_dir(data_dir.join("audio-recordings"));
     app_state.configure_settings(settings.clone());
     // A failure to open history turns the feature off instead of blocking the
     // server: text must still reach the PC.

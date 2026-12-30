@@ -17,6 +17,7 @@ pub mod dfn;
 pub mod frame;
 pub mod meter;
 pub mod params;
+pub mod record;
 pub mod ring;
 pub mod stage;
 pub mod stages;
@@ -277,6 +278,8 @@ struct Chain {
     last_version: u64,
     total_hop_us: u64,
     hops_since_publish: u32,
+    /// Per-stage recording taps; `None` when the recorder is not wired up.
+    record: Option<record::RecordTaps>,
 }
 
 impl Chain {
@@ -297,6 +300,7 @@ impl Chain {
             total_hop_us: 0,
             // Publish on the first hop, then every PUBLISH_EVERY hops.
             hops_since_publish: PUBLISH_EVERY,
+            record: None,
         }
     }
 
@@ -318,9 +322,25 @@ impl Chain {
         self.params = params;
     }
 
+    fn node_views(
+        &self,
+        chain: &[StageKind; StageKind::COUNT],
+    ) -> [record::NodeView; StageKind::COUNT] {
+        std::array::from_fn(|position| {
+            let idx = chain[position].index();
+            let guard = &self.guards[idx];
+            record::NodeView {
+                enabled: guard.enabled,
+                bypassed: guard.bypassed,
+                latency_samples: self.stages[idx].latency_samples() as u64,
+            }
+        })
+    }
+
     fn process_hop_locked(
         &mut self,
         buf: &mut [f32; HOP_SAMPLES],
+        stream_epoch: Option<u64>,
         hot: &AtomicHotParams,
         stats: &EngineAtomicStats,
         stage_stats: &[StageAtomicStats; StageKind::COUNT],
@@ -335,6 +355,19 @@ impl Chain {
         }
         let chain = self.params.chain;
         let start = Instant::now();
+        let mut capture = false;
+        if let Some(epoch) = stream_epoch {
+            if self.record.as_ref().is_some_and(|record| record.is_armed()) {
+                let views = self.node_views(&chain);
+                if let Some(record) = self.record.as_mut() {
+                    capture = record.begin_hop(epoch, &chain, &views);
+                    if capture {
+                        // Raw is captured before sanitization and before any node.
+                        record.push(0, buf);
+                    }
+                }
+            }
+        }
         // Sanitize non-finite input once so downstream stages (and their FFT
         // backends) never see NaN; HopGuard still catches the denoiser
         // producing non-finite output and restores the sanitized input.
@@ -348,23 +381,36 @@ impl Chain {
         input_level.push_hop(&pre);
         stats.frames_in.fetch_add(1, Ordering::Relaxed);
 
-        for &kind in chain.iter() {
+        for (position, &kind) in chain.iter().enumerate() {
             let idx = kind.index();
             let state = &mut self.guards[idx];
-            if !state.enabled || state.bypassed {
-                continue;
-            }
-            if self
-                .guard
-                .run(self.stages[idx].as_stage(), state, buf, None)
-                .is_err()
+            if state.enabled
+                && !state.bypassed
+                && self
+                    .guard
+                    .run(self.stages[idx].as_stage(), state, buf, None)
+                    .is_err()
             {
                 stats.non_finite_resets.fetch_add(1, Ordering::Relaxed);
+            }
+            // Only nodes that actually executed this segment have a tap;
+            // disabled and bypassed nodes are not recorded.
+            if capture {
+                if let Some(record) = self.record.as_mut() {
+                    record.push_node(position, buf);
+                }
             }
         }
 
         // Push pre/post hops only after the chain so the two rings stay aligned.
         self.meter.push(&pre, buf);
+        if capture {
+            let views = self.node_views(&chain);
+            if let Some(record) = self.record.as_mut() {
+                record.push_output(buf);
+                record.finish_hop(&views);
+            }
+        }
         output_level.push_hop(buf);
         let us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.total_hop_us = self.total_hop_us.saturating_add(us);
@@ -427,6 +473,7 @@ impl DspState {
     fn process_i16(
         &mut self,
         samples: &mut [i16],
+        stream_epoch: Option<u64>,
         hot: &AtomicHotParams,
         stats: &EngineAtomicStats,
         stage_stats: &[StageAtomicStats; StageKind::COUNT],
@@ -435,7 +482,15 @@ impl DspState {
     ) {
         let DspState { chain, adapter } = self;
         adapter.process_i16_in_place(samples, |hop| {
-            chain.process_hop_locked(hop, hot, stats, stage_stats, input_level, output_level)
+            chain.process_hop_locked(
+                hop,
+                stream_epoch,
+                hot,
+                stats,
+                stage_stats,
+                input_level,
+                output_level,
+            )
         });
     }
 }
@@ -463,6 +518,10 @@ pub struct AudioEngine {
     contention: AtomicU64,
     dsp: Mutex<DspState>,
     meter: Mutex<SpectrumAnalyzer>,
+    /// Pipeline-recorder writer thread; `None` until `set_record_dir` wires
+    /// it up. The recorder is desktop-only and off until armed.
+    recorder: Mutex<Option<record::RecorderHandle>>,
+    record_armed: AtomicBool,
     input_level: LevelAccumulator,
     output_level: LevelAccumulator,
     stats: EngineAtomicStats,
@@ -511,6 +570,8 @@ impl AudioEngine {
             contention: AtomicU64::new(0),
             dsp: Mutex::new(dsp),
             meter: Mutex::new(analyzer),
+            recorder: Mutex::new(None),
+            record_armed: AtomicBool::new(false),
             input_level: LevelAccumulator::default(),
             output_level: LevelAccumulator::default(),
             stats: EngineAtomicStats {
@@ -603,6 +664,63 @@ impl AudioEngine {
         self.enabled.load(Ordering::Acquire)
     }
 
+    /// Wire up the pipeline recorder under `dir` (typically
+    /// `<data_dir>/audio-recordings`). Recording stays off until
+    /// `set_recording_enabled(true)`. Idempotent.
+    pub fn set_record_dir(&self, dir: std::path::PathBuf) {
+        let mut slot = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let armed = self.record_armed.load(Ordering::Acquire);
+        let (mut taps, handle) = record::recorder_pair(dir);
+        taps.set_armed(armed);
+        if let Ok(mut dsp) = self.dsp.lock() {
+            dsp.chain.record = Some(taps);
+        }
+        *slot = Some(handle);
+    }
+
+    /// Arm or disarm automatic recording. When armed, the next real mic
+    /// stream opens a session; disarming finalizes an open session.
+    pub fn set_recording_enabled(&self, armed: bool) {
+        self.record_armed.store(armed, Ordering::Release);
+        if let Ok(mut dsp) = self.dsp.lock() {
+            if let Some(record) = dsp.chain.record.as_mut() {
+                record.set_armed(armed);
+            }
+        }
+    }
+
+    pub fn recording_armed(&self) -> bool {
+        self.record_armed.load(Ordering::Acquire)
+    }
+
+    /// Snapshot for the desktop UI. Never touches the DSP lock.
+    pub fn recording_status(&self) -> record::RecordingStatus {
+        let mut status = self
+            .recorder
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(record::RecorderHandle::status))
+            .unwrap_or_default();
+        status.armed = self.recording_armed();
+        status
+    }
+
+    /// Close the recording session for a released microphone lease epoch.
+    /// Late or mismatched epochs are ignored.
+    pub fn end_recording_stream(&self, epoch: u64) {
+        if let Ok(mut dsp) = self.dsp.lock() {
+            if let Some(record) = dsp.chain.record.as_mut() {
+                record.end_stream(epoch, record::StopReason::StreamEnded);
+            }
+        }
+    }
+
     pub fn is_denoise_active(&self) -> bool {
         self.enabled.load(Ordering::Acquire) && self.denoise_active.load(Ordering::Acquire)
     }
@@ -628,6 +746,7 @@ impl AudioEngine {
         };
         dsp.chain.process_hop_locked(
             buf,
+            None,
             &self.hot,
             &self.stats,
             &self.stage_stats,
@@ -643,6 +762,17 @@ impl AudioEngine {
     /// Process an `i16` block (48 kHz mono), typically 960 samples / 20 ms.
     /// When `enabled == false`, returns immediately with zero copy and zero DSP.
     pub fn process_phone_mic_i16(&self, samples: &mut [i16]) {
+        self.process_phone_mic_i16_scoped(samples, None);
+    }
+
+    /// Process a block tagged with the microphone lease epoch. Recording
+    /// sessions start with the first hop of an armed epoch and are ended by
+    /// the matching lease release, never by a silence timer.
+    pub fn process_phone_mic_i16_stream(&self, samples: &mut [i16], stream_epoch: u64) {
+        self.process_phone_mic_i16_scoped(samples, Some(stream_epoch));
+    }
+
+    fn process_phone_mic_i16_scoped(&self, samples: &mut [i16], stream_epoch: Option<u64>) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
@@ -652,6 +782,7 @@ impl AudioEngine {
         };
         dsp.process_i16(
             samples,
+            stream_epoch,
             &self.hot,
             &self.stats,
             &self.stage_stats,
@@ -739,6 +870,9 @@ impl AudioEngine {
     pub fn reset(&self) {
         let mut denoise_active = false;
         if let Ok(mut dsp) = self.dsp.lock() {
+            if let Some(record) = dsp.chain.record.as_mut() {
+                record.end_all(record::StopReason::Reset);
+            }
             for s in dsp.chain.stages.iter_mut() {
                 s.reset();
             }
@@ -822,5 +956,348 @@ mod tests {
         assert!(engine.is_denoise_active());
         engine.reset();
         assert!(engine.is_denoise_active());
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    fn only(enabled: StageKind) -> AudioSettings {
+        let mut settings = AudioSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.polarity.enabled = enabled == StageKind::Polarity;
+        settings.hpf.enabled = enabled == StageKind::Hpf;
+        settings.gate.enabled = enabled == StageKind::Gate;
+        settings.expander.enabled = enabled == StageKind::Expander;
+        settings.denoise.enabled = enabled == StageKind::Denoise;
+        settings.eq3.enabled = enabled == StageKind::Eq3;
+        settings.eq31.enabled = enabled == StageKind::Eq31;
+        settings.comp.enabled = enabled == StageKind::Comp;
+        settings.upward.enabled = enabled == StageKind::Upward;
+        settings.agc.enabled = enabled == StageKind::Agc;
+        settings.limiter.enabled = enabled == StageKind::Limiter;
+        settings
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "palmpad-engine-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn sessions(root: &Path) -> Vec<(PathBuf, serde_json::Value)> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .filter_map(|path| {
+                let raw = std::fs::read_to_string(path.join("manifest.json")).ok()?;
+                let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+                Some((path, json))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn wait_finished(root: &Path, count: usize) -> Vec<(PathBuf, serde_json::Value)> {
+        for _ in 0..300 {
+            let found = sessions(root);
+            if found.len() >= count
+                && found.iter().take(count).all(|(_, json)| {
+                    matches!(json["status"].as_str(), Some("completed" | "incomplete"))
+                })
+            {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("recording did not finish: {:?}", sessions(root));
+    }
+
+    fn wav_samples(path: &Path) -> (u32, Vec<f32>) {
+        let raw = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert_eq!(&raw[..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([raw[20], raw[21]]), 3, "float WAV");
+        let frames = u32::from_le_bytes(raw[46..50].try_into().unwrap());
+        let data_len = u32::from_le_bytes(raw[54..58].try_into().unwrap()) as usize;
+        assert_eq!(data_len, frames as usize * 4);
+        let samples = raw[58..58 + data_len]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        (frames, samples)
+    }
+
+    #[test]
+    fn records_only_active_nodes_with_raw_and_output() {
+        let mut settings = only(StageKind::Polarity);
+        settings.chain.swap(0, 1); // hpf first, polarity second
+        let engine = AudioEngine::new(&settings);
+        let root = temp_root("order");
+        engine.set_record_dir(root.clone());
+        engine.set_recording_enabled(true);
+
+        let mut block = vec![1000i16; 960];
+        for _ in 0..2 {
+            engine.process_phone_mic_i16_stream(&mut block, 7);
+        }
+        engine.end_recording_stream(7);
+        engine.set_recording_enabled(false);
+        let found = wait_finished(&root, 1);
+        let (session, manifest) = &found[0];
+        assert_eq!(manifest["status"], "completed");
+        assert_eq!(manifest["reason"], "stream_ended");
+        assert_eq!(manifest["segments"][0]["reason"], "stream_ended");
+        assert_eq!(manifest["schema"], 2);
+        let segment = &manifest["segments"][0];
+        let taps = segment["taps"].as_array().unwrap();
+        // raw + the only active node (polarity) + output
+        assert_eq!(taps.len(), 3);
+        assert_eq!(taps[0]["frames"], 4 * 480);
+
+        let files: Vec<&str> = taps.iter().map(|t| t["file"].as_str().unwrap()).collect();
+        assert_eq!(files, ["000-raw.wav", "001-polarity.wav", "002-output.wav"]);
+        let segment_dir = session.join(segment["dir"].as_str().unwrap());
+        assert!(!segment_dir.join("001-hpf.wav").exists());
+        assert!(!segment_dir.join("002-hpf.wav").exists());
+
+        let chain = segment["chain"].as_array().unwrap();
+        assert_eq!(chain.len(), StageKind::COUNT);
+        let hpf = chain.iter().find(|n| n["stage"] == "hpf").unwrap();
+        assert_eq!(hpf["active"], false);
+        let polarity = chain.iter().find(|n| n["stage"] == "polarity").unwrap();
+        assert_eq!(polarity["active"], true);
+
+        let mut tracks = Vec::new();
+        for tap in taps {
+            let (wav_frames, samples) =
+                wav_samples(&segment_dir.join(tap["file"].as_str().unwrap()));
+            assert_eq!(wav_frames, 4 * 480);
+            tracks.push(samples);
+        }
+        assert!(tracks[0][0] > 0.03);
+        // The polarity stage fades in over its first hop, then inverts.
+        assert!((tracks[1][480] + tracks[0][480]).abs() < 1e-6);
+        assert_eq!(tracks[2], tracks[1]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_active_nodes_records_only_raw_and_output() {
+        let mut settings = only(StageKind::Polarity);
+        settings.polarity.enabled = false;
+        let engine = AudioEngine::new(&settings);
+        let root = temp_root("none-active");
+        engine.set_record_dir(root.clone());
+        engine.set_recording_enabled(true);
+        let mut block = vec![700i16; 960];
+        engine.process_phone_mic_i16_stream(&mut block, 4);
+        engine.end_recording_stream(4);
+        engine.set_recording_enabled(false);
+        let found = wait_finished(&root, 1);
+        let (session, manifest) = &found[0];
+        let segment = &manifest["segments"][0];
+        let taps = segment["taps"].as_array().unwrap();
+        let files: Vec<&str> = taps.iter().map(|t| t["file"].as_str().unwrap()).collect();
+        assert_eq!(files, ["000-raw.wav", "001-output.wav"]);
+        let segment_dir = session.join(segment["dir"].as_str().unwrap());
+        let (_, raw) = wav_samples(&segment_dir.join("000-raw.wav"));
+        let (_, out) = wav_samples(&segment_dir.join("001-output.wav"));
+        assert_eq!(raw, out);
+        assert!(segment["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["active"] == false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_pauses_chain_changes_and_stale_epochs() {
+        let settings = only(StageKind::Polarity);
+        let engine = AudioEngine::new(&settings);
+        let root = temp_root("lifecycle");
+        engine.set_record_dir(root.clone());
+        engine.set_recording_enabled(true);
+
+        let mut block = vec![1200i16; 960];
+        engine.process_phone_mic_i16_stream(&mut block, 1);
+        std::thread::sleep(Duration::from_millis(120));
+        engine.process_phone_mic_i16_stream(&mut block, 1);
+
+        // Reordering the chain mid-stream opens a second segment of the same
+        // session. Only polarity is active, so the file set stays minimal.
+        let mut reordered = only(StageKind::Polarity);
+        reordered.chain = {
+            let mut chain = StageKind::ALL.to_vec();
+            chain.swap(0, 2);
+            chain
+        };
+        engine.apply_settings(&reordered);
+        engine.process_phone_mic_i16_stream(&mut block, 1);
+
+        // Enabling gate changes the active node set: a third segment adds its
+        // WAV without touching earlier segments.
+        let mut changed = reordered.clone();
+        changed.gate.enabled = true;
+        engine.apply_settings(&changed);
+        engine.process_phone_mic_i16_stream(&mut block, 1);
+
+        // Preemption: epoch 2 replaces epoch 1; a stale epoch-1 packet cannot
+        // reopen or corrupt the epoch-2 session, and releasing epoch 1 does
+        // not close it.
+        engine.process_phone_mic_i16_stream(&mut block, 2);
+        engine.process_phone_mic_i16_stream(&mut block, 1);
+        engine.end_recording_stream(1);
+        engine.process_phone_mic_i16_stream(&mut block, 2);
+        engine.end_recording_stream(2);
+        engine.process_phone_mic_i16_stream(&mut block, 1); // stale after end
+
+        engine.set_recording_enabled(false);
+        let found = wait_finished(&root, 2);
+        assert_eq!(
+            found.len(),
+            2,
+            "each phone mic stream keeps its own session directory"
+        );
+        let (first_dir, first) = &found[0];
+        let segments = first["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(first["reason"], "replaced");
+
+        let first_taps = segments[0]["taps"].as_array().unwrap();
+        let first_files: Vec<&str> = first_taps
+            .iter()
+            .map(|tap| tap["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            first_files,
+            ["000-raw.wav", "001-polarity.wav", "002-output.wav"]
+        );
+        assert_eq!(first_taps[0]["frames"], 4 * 480);
+
+        let second_taps = segments[1]["taps"].as_array().unwrap();
+        assert_eq!(second_taps.len(), 3);
+        assert_eq!(second_taps[0]["frames"], 2 * 480);
+
+        let third_taps = segments[2]["taps"].as_array().unwrap();
+        let third_files: Vec<&str> = third_taps
+            .iter()
+            .map(|tap| tap["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            third_files,
+            [
+                "000-raw.wav",
+                "001-gate.wav",
+                "002-polarity.wav",
+                "003-output.wav"
+            ]
+        );
+        assert_eq!(segments[2]["reason"], "replaced");
+        assert_eq!(third_taps[0]["frames"], 2 * 480);
+        let third_dir = first_dir.join(segments[2]["dir"].as_str().unwrap());
+        assert!(!third_dir.join("001-hpf.wav").exists());
+        assert!(!third_dir.join("002-hpf.wav").exists());
+
+        let (_, second) = &found[1];
+        assert_eq!(second["reason"], "stream_ended");
+        let second_segments = second["segments"].as_array().unwrap();
+        assert_eq!(second_segments.len(), 1);
+        let second_taps = second_segments[0]["taps"].as_array().unwrap();
+        let second_files: Vec<&str> = second_taps
+            .iter()
+            .map(|tap| tap["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            second_files,
+            [
+                "000-raw.wav",
+                "001-gate.wav",
+                "002-polarity.wav",
+                "003-output.wav"
+            ]
+        );
+        assert_eq!(second_segments[0]["stream_epoch"], 2);
+        assert_eq!(second_segments[0]["reason"], "stream_ended");
+        assert_eq!(second_taps[0]["frames"], 4 * 480);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switches_add_segments_in_the_same_stream_directory() {
+        let settings = only(StageKind::Polarity);
+        let engine = AudioEngine::new(&settings);
+        let root = temp_root("disarm");
+        engine.set_record_dir(root.clone());
+
+        engine.set_recording_enabled(true);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            sessions(&root).is_empty(),
+            "arming alone must not create a directory without audio"
+        );
+
+        let mut block = vec![500i16; 960];
+        engine.process_phone_mic_i16_stream(&mut block, 3);
+        engine.set_recording_enabled(false);
+        for _ in 0..200 {
+            let found = sessions(&root);
+            if found.len() == 1
+                && found[0].1["status"] == "armed"
+                && found[0].1["segments"]
+                    .as_array()
+                    .is_some_and(|s| s.len() == 1)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let paused = sessions(&root);
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].1["status"], "armed");
+        assert_eq!(paused[0].1["segments"][0]["reason"], "paused");
+        let first_dir = paused[0].0.clone();
+
+        // Re-arming during the same phone mic stream adds segment-002 in the
+        // same directory; it does not create another timestamp directory.
+        engine.set_recording_enabled(true);
+        engine.process_phone_mic_i16_stream(&mut block, 3);
+        engine.end_recording_stream(3);
+        let finished = wait_finished(&root, 1);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, first_dir);
+        assert_eq!(finished[0].1["reason"], "stream_ended");
+        let segments = finished[0].1["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["reason"], "paused");
+        assert_eq!(segments[1]["reason"], "stream_ended");
+
+        // A later phone mic stream gets the next timestamp directory.
+        engine.process_phone_mic_i16_stream(&mut block, 4);
+        engine.end_recording_stream(4);
+        let finished = wait_finished(&root, 2);
+        assert_eq!(finished.len(), 2);
+        assert_ne!(finished[1].0, first_dir);
+        assert_eq!(finished[1].1["segments"].as_array().unwrap().len(), 1);
+        engine.set_recording_enabled(false);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

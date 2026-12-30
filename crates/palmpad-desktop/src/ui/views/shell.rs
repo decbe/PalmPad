@@ -251,6 +251,8 @@ pub struct ShellView {
     pub asr_saved: Option<palmpad_server::AsrApiConfig>,
     /// 30 fps audio meter snapshot (pulled by the lightweight timer in app.rs).
     pub audio_meter: palmpad_audio::AudioMeterSnapshot,
+    /// Pipeline recorder state, refreshed by the same audio timer.
+    pub audio_recording: palmpad_audio::record::RecordingStatus,
     /// Debug snapshot refreshed at most once per second on the Audio page.
     pub audio_debug: palmpad_audio::AudioDebugSnapshot,
     /// Audio settings mirror and slider entities (Audio page).
@@ -451,6 +453,7 @@ impl ShellView {
             asr_language: None,
             asr_saved: None,
             audio_meter: palmpad_audio::AudioMeterSnapshot::default(),
+            audio_recording: palmpad_audio::record::RecordingStatus::default(),
             audio_debug: palmpad_audio::AudioDebugSnapshot::default(),
             audio_settings: audio,
             audio_sliders,

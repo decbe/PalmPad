@@ -899,9 +899,10 @@ fn step(no: &'static str, text: &'static str, p: &Palette) -> gpui::Div {
         )
 }
 
-/// Compact audio visualization card on the Overview page.
-/// Off: one quiet row with an "开启" button. On: quick pills, VU meters and
-/// 64-band pre/post spectrum bars (computed off the audio hot path).
+/// Compact phone-microphone processing card on the Overview page.
+/// There is one master control here; individual nodes (including denoise)
+/// live on the Audio page. Off: one quiet row. On: VU meters and pre/post
+/// spectrum bars computed off the audio hot path.
 fn audio_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -> gpui::AnyElement {
     let enabled = shell.audio_settings.enabled;
     if !enabled {
@@ -922,25 +923,18 @@ fn audio_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
                 div()
                     .text_size(px(TEXT_HINT))
                     .text_color(p.muted)
-                    .child("音频处理未开启"),
+                    .child("手机麦克风处理未开启"),
             )
             .child(enable)
             .into_any_element();
     }
 
     let meter = shell.audio_meter.clone();
-    let denoise = shell.audio_settings.denoise.enabled;
-    let toggle_denoise = Button::new("overview-audio-denoise")
-        .label(if denoise {
-            "降噪 · 开"
-        } else {
-            "降噪 · 关"
-        })
+    let toggle_master = Button::new("overview-audio-master")
+        .label("手机麦克风处理 · 开")
         .on_click(cx.listener(|shell, _, _, cx| {
             let mut audio = shell.audio_settings.clone();
-            let next = !shell.audio_settings.denoise.enabled;
-            audio.denoise.enabled = next;
-            audio.preset = palmpad_audio::AudioPreset::Custom;
+            audio.enabled = false;
             shell.commit_audio_settings(audio, cx);
         }));
     let details = Button::new("overview-audio-details")
@@ -1027,7 +1021,7 @@ fn audio_card(shell: &mut ShellView, cx: &mut Context<ShellView>, p: &Palette) -
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(toggle_denoise)
+                        .child(toggle_master)
                         .child(pill(
                             format!("延迟 {:.1} ms", meter.latency_ms),
                             p.fill,

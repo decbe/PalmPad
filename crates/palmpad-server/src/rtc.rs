@@ -1002,9 +1002,10 @@ fn handle_mic_packet(mic_feed: &mut Option<MicFeed>, data: &[u8]) -> Result<(), 
     if decoded == 0 {
         return Ok(());
     }
+    let stream_epoch = feed.owner_epoch;
     feed.state
         .audio_engine()
-        .process_phone_mic_i16(&mut feed.pcm[..decoded]);
+        .process_phone_mic_i16_stream(&mut feed.pcm[..decoded], stream_epoch);
     if let Some(sink) = feed.sink.as_mut() {
         sink.write(&feed.pcm[..decoded])
             .map_err(|error| format!("virtual mic write failed: {error}"))?;

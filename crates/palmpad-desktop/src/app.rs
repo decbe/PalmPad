@@ -863,6 +863,10 @@ pub fn run() -> anyhow::Result<()> {
                 let Some(meter) = meter else {
                     return;
                 };
+                let recording = cx
+                    .try_global::<DesktopApp>()
+                    .map(|desktop| desktop.audio_engine().recording_status())
+                    .unwrap_or_default();
                 let debug = if on_meter_tab == Tab::Audio
                     && last_debug.elapsed() >= std::time::Duration::from_secs(1)
                 {
@@ -874,6 +878,7 @@ pub fn run() -> anyhow::Result<()> {
                 };
                 view.update(cx, |shell, cx| {
                     shell.audio_meter = meter;
+                    shell.audio_recording = recording;
                     if let Some(debug) = debug {
                         shell.audio_debug = debug;
                     }
