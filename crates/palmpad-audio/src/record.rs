@@ -224,6 +224,7 @@ struct TapLayout {
     taps: Vec<TapSpec>,
     chain: Vec<NodeMeta>,
     active_layout: Vec<StageKind>,
+    active_latencies: Vec<u64>,
     position_taps: Vec<usize>,
     output_tap: usize,
 }
@@ -243,6 +244,7 @@ fn build_tap_layout(layout: &[StageKind], nodes: &[NodeView]) -> TapLayout {
         chain_index: None,
     });
     let mut active_layout = Vec::new();
+    let mut active_latencies = Vec::new();
     let mut position_taps = vec![0usize; layout.len()];
     let mut cumulative_latency = 0u64;
     for (position, (&stage, node)) in layout.iter().zip(nodes).enumerate() {
@@ -250,6 +252,7 @@ fn build_tap_layout(layout: &[StageKind], nodes: &[NodeView]) -> TapLayout {
             continue;
         }
         active_layout.push(stage);
+        active_latencies.push(node.latency_samples);
         let tap_index = active_layout.len();
         position_taps[position] = tap_index;
         cumulative_latency = cumulative_latency.saturating_add(node.latency_samples);
@@ -277,18 +280,26 @@ fn build_tap_layout(layout: &[StageKind], nodes: &[NodeView]) -> TapLayout {
         taps,
         chain: node_metas(layout, nodes),
         active_layout,
+        active_latencies,
         position_taps,
         output_tap,
     }
 }
 
-fn active_layout_matches(layout: &[StageKind], nodes: &[NodeView], expected: &[StageKind]) -> bool {
+fn active_layout_matches(
+    layout: &[StageKind],
+    nodes: &[NodeView],
+    expected: &[StageKind],
+    expected_latencies: &[u64],
+) -> bool {
     let mut active = 0usize;
     for (&kind, node) in layout.iter().zip(nodes) {
         if !node.active() {
             continue;
         }
-        if expected.get(active) != Some(&kind) {
+        if expected.get(active) != Some(&kind)
+            || expected_latencies.get(active) != Some(&node.latency_samples)
+        {
             return false;
         }
         active += 1;
@@ -308,6 +319,7 @@ struct ActiveCapture {
     segment_index: u32,
     layout: Vec<StageKind>,
     active_layout: Vec<StageKind>,
+    active_latencies: Vec<u64>,
     position_taps: Vec<usize>,
     output_tap: usize,
     last_nodes: Vec<NodeView>,
@@ -349,6 +361,15 @@ impl RecordTaps {
         self.armed
     }
 
+    /// Close the active segment when master audio processing is turned off.
+    /// Keeps the stream session open so re-enabling within the same mic stream
+    /// appends a new segment in the same directory.
+    pub fn stop_for_disabled(&mut self) {
+        if self.active.is_some() {
+            self.stop_active(StopReason::Disabled);
+        }
+    }
+
     /// Called once per hop before processing. Starts a session directory per
     /// mic stream, and a fresh segment within it when the switch, active node
     /// set, or chain order changes.
@@ -363,7 +384,12 @@ impl RecordTaps {
             }
             if active_epoch == epoch
                 && active.layout.as_slice() == layout
-                && active_layout_matches(layout, nodes, &active.active_layout)
+                && active_layout_matches(
+                    layout,
+                    nodes,
+                    &active.active_layout,
+                    &active.active_latencies,
+                )
             {
                 return true;
             }
@@ -554,6 +580,7 @@ impl RecordTaps {
             segment_index,
             layout: layout.to_vec(),
             active_layout: tap_layout.active_layout,
+            active_latencies: tap_layout.active_latencies,
             position_taps: tap_layout.position_taps,
             output_tap: tap_layout.output_tap,
             last_nodes: nodes.to_vec(),
@@ -1395,5 +1422,70 @@ mod tests {
         let data_len = u32::from_le_bytes(header[54..58].try_into().unwrap());
         assert_eq!(data_len, fact_frames * 4);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latency_change_splits_segment_with_updated_manifest_latency() {
+        let root = std::env::temp_dir().join(format!(
+            "palmpad-latency-split-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (mut taps, handle) = recorder_pair(root.clone());
+        taps.set_armed(true);
+        let layout = [StageKind::Denoise];
+        let hop = [0.1f32; HOP_SAMPLES];
+
+        // Segment 1: nnnoiseless (480 samples).
+        let n1 = [NodeView {
+            enabled: true,
+            bypassed: false,
+            latency_samples: 480,
+        }];
+        assert!(taps.begin_hop(1, &layout, &n1));
+        taps.push(0, &hop);
+        taps.push_node(0, &hop);
+        taps.push_output(&hop);
+        taps.finish_hop(&n1);
+
+        // Segment 2: DeepFilterNet3 (1440 samples) must split the segment.
+        let n2 = [NodeView {
+            enabled: true,
+            bypassed: false,
+            latency_samples: 1440,
+        }];
+        assert!(taps.begin_hop(1, &layout, &n2));
+        taps.push(0, &hop);
+        taps.push_node(0, &hop);
+        taps.push_output(&hop);
+        taps.finish_hop(&n2);
+
+        taps.end_stream(1, StopReason::StreamEnded);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let session_dir = loop {
+            if let Some(dir) = handle.status().session_dir {
+                break dir;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer thread did not publish session_dir in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        handle.shutdown();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(session_dir.join("manifest.json")).unwrap()).unwrap();
+        let segments = manifest["segments"].as_array().expect("segments");
+        assert_eq!(
+            segments.len(),
+            2,
+            "latency change must split recording segment"
+        );
+        assert_eq!(segments[0]["reason"], "chain_changed");
+        assert_eq!(segments[0]["taps"][1]["latency_samples"], 480);
+        assert_eq!(segments[1]["taps"][1]["latency_samples"], 1440);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -10,8 +10,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::frame::HOP_SAMPLES;
 
-/// Number of hops buffered for the spectrum analyzer (10 ms each).
+/// Number of hops buffered for the pre/post spectrum analyzer (10 ms each).
 pub const METER_RING_CAPACITY: usize = 64;
+/// Number of hops buffered per active processing stage (320 ms at 10 ms/hop).
+pub const STAGE_METER_RING_CAPACITY: usize = 32;
 
 #[derive(Debug)]
 pub struct HopProducer {
@@ -25,28 +27,26 @@ pub struct HopConsumer {
     dropped: AtomicU64,
 }
 
-/// Create a matched pre/post hop producer pair and their consumer pair.
-pub fn hop_pair() -> (HopProducer, HopProducer, HopConsumer, HopConsumer) {
-    let (pre_p, pre_c) = RingBuffer::new(METER_RING_CAPACITY);
-    let (post_p, post_c) = RingBuffer::new(METER_RING_CAPACITY);
+/// Create one fixed-capacity SPSC hop channel.
+pub fn hop_channel(capacity: usize) -> (HopProducer, HopConsumer) {
+    let (producer, consumer) = RingBuffer::new(capacity);
     (
         HopProducer {
-            producer: pre_p,
-            dropped: AtomicU64::new(0),
-        },
-        HopProducer {
-            producer: post_p,
+            producer,
             dropped: AtomicU64::new(0),
         },
         HopConsumer {
-            consumer: pre_c,
-            dropped: AtomicU64::new(0),
-        },
-        HopConsumer {
-            consumer: post_c,
+            consumer,
             dropped: AtomicU64::new(0),
         },
     )
+}
+
+/// Create a matched pre/post hop producer pair and their consumer pair.
+pub fn hop_pair() -> (HopProducer, HopProducer, HopConsumer, HopConsumer) {
+    let (pre_p, pre_c) = hop_channel(METER_RING_CAPACITY);
+    let (post_p, post_c) = hop_channel(METER_RING_CAPACITY);
+    (pre_p, post_p, pre_c, post_c)
 }
 
 impl HopProducer {

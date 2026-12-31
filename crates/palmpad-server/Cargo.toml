@@ -43,6 +43,8 @@ libc = "0.2"
 audio = ["palmpad-media/audio"]
 # Screen capture + software H.264 for the WebRTC video track.
 video = ["palmpad-media/video"]
+# Optional DeepFilterNet3 high-quality denoise engine.
+dfn = ["palmpad-audio/dfn"]
 
 [dev-dependencies]
 tower.workspace = true

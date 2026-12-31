@@ -22,10 +22,15 @@ pub mod ring;
 pub mod stage;
 pub mod stages;
 
-pub use debug::{AudioDebugSnapshot, StageDebugInfo};
+pub use debug::{
+    AudioDebugSnapshot, DenoiseBackend, DenoiseDebugInfo, DfnModelSource, DfnStatus, StageDebugInfo,
+};
 use frame::{FrameAdapter, HOP_SAMPLES, SAMPLE_RATE};
 use meter::meter_pair;
-pub use meter::{AudioMeterSnapshot, LevelAccumulator, MeterProducer, SpectrumAnalyzer};
+pub use meter::{
+    AudioMeterSnapshot, LevelAccumulator, MeterProducer, SpectrumAnalyzer, SpectrumCapture,
+    StageSpectrum,
+};
 pub use params::{
     AgcParams, AtomicHotParams, AudioPreset, AudioSettings, CompParams, DenoiseParams, Eq31Params,
     Eq3Params, ExpanderParams, GateParams, HotParams, HpfParams, LimiterParams, PolarityParams,
@@ -145,11 +150,43 @@ impl DspStage {
         }
     }
 
-    /// Install a prepared DeepFilterNet3 engine (control path only).
+    /// Install a prepared DeepFilterNet3 engine (control path only) and return
+    /// the previous engine so it can be dropped outside the DSP lock.
     #[cfg(feature = "dfn")]
-    fn install_dfn(&mut self, engine: crate::dfn::DfnEngine) {
+    fn install_dfn(&mut self, engine: crate::dfn::DfnEngine) -> Option<crate::dfn::DfnEngine> {
         if let Self::Denoise(stage) = self {
-            stage.install_dfn(engine);
+            stage.install_dfn(engine)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "dfn")]
+    fn retry_dfn(&mut self) -> bool {
+        if let Self::Denoise(stage) = self {
+            stage.retry_dfn()
+        } else {
+            false
+        }
+    }
+
+    fn as_denoise(&self) -> Option<&DenoiseStage> {
+        match self {
+            Self::Denoise(stage) => Some(stage),
+            _ => None,
+        }
+    }
+
+    fn denoise_vad_prob(&self) -> Option<f32> {
+        match self {
+            Self::Denoise(stage) => stage.last_vad_prob(),
+            _ => None,
+        }
+    }
+
+    fn set_agc_vad_prob(&mut self, vad_prob: Option<f32>) {
+        if let Self::Agc(stage) = self {
+            stage.set_vad_prob(vad_prob);
         }
     }
 }
@@ -232,6 +269,195 @@ impl StageAtomicStats {
     }
 }
 
+const DFN_FB_NONE: u8 = 0;
+const DFN_FB_BUDGET: u8 = 1;
+const DFN_FB_INFER: u8 = 2;
+const DFN_FB_NON_FINITE: u8 = 3;
+const DFN_FB_LOAD: u8 = 4;
+
+/// Lock-free denoiser backend/telemetry state published from the audio thread
+/// or control path. `load_error` is only touched off the audio hot path.
+#[derive(Debug)]
+struct DenoiseAtomicStats {
+    backend: AtomicU8,
+    status: AtomicU8,
+    model_source: AtomicU8,
+    fallback_code: AtomicU8,
+    fallback_payload: AtomicU64,
+    last_lsnr_bits: AtomicU32,
+    consecutive_overruns: AtomicU32,
+    dfn_avg_us_bits: AtomicU32,
+    dfn_max_us: AtomicU64,
+    has_load_error: AtomicBool,
+    load_error: Mutex<Option<String>>,
+}
+
+impl Default for DenoiseAtomicStats {
+    fn default() -> Self {
+        Self {
+            backend: AtomicU8::new(DenoiseBackend::Nnnoiseless.as_u8()),
+            status: AtomicU8::new(if DFN_AVAILABLE {
+                DfnStatus::Disabled.as_u8()
+            } else {
+                DfnStatus::Unavailable.as_u8()
+            }),
+            model_source: AtomicU8::new(DfnModelSource::None.as_u8()),
+            fallback_code: AtomicU8::new(DFN_FB_NONE),
+            fallback_payload: AtomicU64::new(0),
+            last_lsnr_bits: AtomicU32::new(f32::NAN.to_bits()),
+            consecutive_overruns: AtomicU32::new(0),
+            dfn_avg_us_bits: AtomicU32::new(0.0f32.to_bits()),
+            dfn_max_us: AtomicU64::new(0),
+            has_load_error: AtomicBool::new(false),
+            load_error: Mutex::new(None),
+        }
+    }
+}
+
+impl DenoiseAtomicStats {
+    fn publish_from_stage(&self, stage: &DenoiseStage, requested_hq: bool, loading: bool) {
+        let backend = stage.active_backend();
+        let source = stage.dfn_source();
+        let fallback = stage.dfn_fallback_reason();
+        let has_load_error = self.has_load_error.load(Ordering::Acquire);
+        let status = if !DFN_AVAILABLE {
+            DfnStatus::Unavailable
+        } else if !requested_hq {
+            DfnStatus::Disabled
+        } else if backend == DenoiseBackend::DeepFilterNet3 {
+            DfnStatus::Active
+        } else if loading {
+            DfnStatus::Loading
+        } else if fallback.is_some() {
+            DfnStatus::Fallback
+        } else if has_load_error {
+            DfnStatus::Error
+        } else {
+            DfnStatus::Disabled
+        };
+
+        self.backend.store(backend.as_u8(), Ordering::Release);
+        self.status.store(status.as_u8(), Ordering::Release);
+        self.model_source.store(source.as_u8(), Ordering::Release);
+        match fallback {
+            Some(stages::denoise::DfnFallbackReason::BudgetExceeded(us)) => {
+                self.fallback_code.store(DFN_FB_BUDGET, Ordering::Release);
+                self.fallback_payload.store(us, Ordering::Release);
+            }
+            Some(stages::denoise::DfnFallbackReason::InferenceError) => {
+                self.fallback_code.store(DFN_FB_INFER, Ordering::Release);
+                self.fallback_payload.store(0, Ordering::Release);
+            }
+            Some(stages::denoise::DfnFallbackReason::NonFinite) => {
+                self.fallback_code
+                    .store(DFN_FB_NON_FINITE, Ordering::Release);
+                self.fallback_payload.store(0, Ordering::Release);
+            }
+            None if has_load_error && requested_hq => {
+                self.fallback_code.store(DFN_FB_LOAD, Ordering::Release);
+                self.fallback_payload.store(0, Ordering::Release);
+            }
+            None => {
+                self.fallback_code.store(DFN_FB_NONE, Ordering::Release);
+                self.fallback_payload.store(0, Ordering::Release);
+            }
+        }
+        let lsnr_bits = stage.last_lsnr_db().unwrap_or(f32::NAN).to_bits();
+        self.last_lsnr_bits.store(lsnr_bits, Ordering::Release);
+        self.consecutive_overruns
+            .store(stage.dfn_consecutive_overruns(), Ordering::Release);
+        self.dfn_avg_us_bits
+            .store(stage.dfn_avg_us().to_bits(), Ordering::Release);
+        self.dfn_max_us.store(stage.dfn_max_us(), Ordering::Release);
+    }
+
+    #[cfg(feature = "dfn")]
+    fn set_load_error(&self, error: Option<String>) {
+        self.has_load_error
+            .store(error.is_some(), Ordering::Release);
+        if let Ok(mut slot) = self.load_error.lock() {
+            *slot = error;
+        }
+    }
+
+    #[cfg(feature = "dfn")]
+    fn mark_loading(&self) {
+        if DFN_AVAILABLE {
+            self.status
+                .store(DfnStatus::Loading.as_u8(), Ordering::Release);
+            self.fallback_code.store(DFN_FB_NONE, Ordering::Release);
+            self.fallback_payload.store(0, Ordering::Release);
+        }
+    }
+
+    fn last_lsnr(&self) -> Option<f32> {
+        let value = f32::from_bits(self.last_lsnr_bits.load(Ordering::Acquire));
+        value.is_finite().then_some(value)
+    }
+
+    fn to_debug_info(&self, requested_hq: bool) -> DenoiseDebugInfo {
+        let code = self.fallback_code.load(Ordering::Acquire);
+        let payload = self.fallback_payload.load(Ordering::Acquire);
+        let fallback_reason = match code {
+            DFN_FB_BUDGET => Some(format!("连续超时（末次 {payload} us）")),
+            DFN_FB_INFER => Some("DeepFilterNet3 推理失败".to_string()),
+            DFN_FB_NON_FINITE => Some("DeepFilterNet3 输出非有限数值".to_string()),
+            DFN_FB_LOAD => self
+                .load_error
+                .lock()
+                .ok()
+                .and_then(|err| err.clone())
+                .or_else(|| Some("模型加载失败".to_string())),
+            _ => None,
+        };
+        DenoiseDebugInfo {
+            available: DFN_AVAILABLE,
+            requested_high_quality: requested_hq,
+            backend: DenoiseBackend::from_u8(self.backend.load(Ordering::Acquire)),
+            status: DfnStatus::from_u8(self.status.load(Ordering::Acquire)),
+            model_source: DfnModelSource::from_u8(self.model_source.load(Ordering::Acquire)),
+            fallback_reason,
+            last_lsnr_db: self.last_lsnr(),
+            consecutive_overruns: self.consecutive_overruns.load(Ordering::Acquire),
+            dfn_avg_us: f32::from_bits(self.dfn_avg_us_bits.load(Ordering::Acquire)),
+            dfn_max_us: self.dfn_max_us.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[cfg(feature = "dfn")]
+struct PreparedDfn {
+    generation: u64,
+    local_dir: Option<std::path::PathBuf>,
+    engine: crate::dfn::DfnEngine,
+}
+
+#[cfg(feature = "dfn")]
+struct DfnLoadError {
+    generation: u64,
+    message: String,
+}
+
+#[cfg(feature = "dfn")]
+struct DfnLoaderState {
+    generation: AtomicU64,
+    loading: AtomicBool,
+    ready: Mutex<Option<PreparedDfn>>,
+    error: Mutex<Option<DfnLoadError>>,
+}
+
+#[cfg(feature = "dfn")]
+impl Default for DfnLoaderState {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            loading: AtomicBool::new(false),
+            ready: Mutex::new(None),
+            error: Mutex::new(None),
+        }
+    }
+}
+
 /// Lock-free summary of engine stats, published by the audio thread.
 #[derive(Debug, Default)]
 pub struct EngineAtomicStats {
@@ -305,8 +531,17 @@ impl Chain {
     }
 
     #[cfg(feature = "dfn")]
-    fn install_dfn(&mut self, engine: crate::dfn::DfnEngine) {
-        self.stages[StageKind::Denoise.index()].install_dfn(engine);
+    fn install_dfn(&mut self, engine: crate::dfn::DfnEngine) -> Option<crate::dfn::DfnEngine> {
+        self.stages[StageKind::Denoise.index()].install_dfn(engine)
+    }
+
+    #[cfg(feature = "dfn")]
+    fn retry_dfn(&mut self) -> bool {
+        self.stages[StageKind::Denoise.index()].retry_dfn()
+    }
+
+    fn denoise_stage(&self) -> Option<&DenoiseStage> {
+        self.stages[StageKind::Denoise.index()].as_denoise()
     }
 
     fn sync_params(&mut self, params: HotParams) {
@@ -341,12 +576,16 @@ impl Chain {
         &mut self,
         buf: &mut [f32; HOP_SAMPLES],
         stream_epoch: Option<u64>,
+        spectrum_capture: &AtomicU8,
         hot: &AtomicHotParams,
         stats: &EngineAtomicStats,
         stage_stats: &[StageAtomicStats; StageKind::COUNT],
+        denoise_stats: &DenoiseAtomicStats,
+        dfn_loading: bool,
         input_level: &LevelAccumulator,
         output_level: &LevelAccumulator,
     ) {
+        let capture_mode = SpectrumCapture::from_u8(spectrum_capture.load(Ordering::Acquire));
         let version = hot.version.load(Ordering::Acquire);
         if version != self.last_version {
             let params = hot.load();
@@ -381,17 +620,28 @@ impl Chain {
         input_level.push_hop(&pre);
         stats.frames_in.fetch_add(1, Ordering::Relaxed);
 
+        let mut hop_vad: Option<f32> = None;
         for (position, &kind) in chain.iter().enumerate() {
             let idx = kind.index();
             let state = &mut self.guards[idx];
-            if state.enabled
-                && !state.bypassed
-                && self
+            if state.enabled && !state.bypassed {
+                if kind == StageKind::Agc {
+                    self.stages[idx].set_agc_vad_prob(hop_vad);
+                }
+                if self
                     .guard
                     .run(self.stages[idx].as_stage(), state, buf, None)
                     .is_err()
-            {
-                stats.non_finite_resets.fetch_add(1, Ordering::Relaxed);
+                {
+                    stats.non_finite_resets.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    if kind == StageKind::Denoise {
+                        hop_vad = self.stages[idx].denoise_vad_prob();
+                    }
+                    if capture_mode == SpectrumCapture::AllStages {
+                        self.meter.push_stage(kind, buf);
+                    }
+                }
             }
             // Only nodes that actually executed this segment have a tap;
             // disabled and bypassed nodes are not recorded.
@@ -403,7 +653,9 @@ impl Chain {
         }
 
         // Push pre/post hops only after the chain so the two rings stay aligned.
-        self.meter.push(&pre, buf);
+        if capture_mode != SpectrumCapture::Off {
+            self.meter.push(&pre, buf);
+        }
         if capture {
             let views = self.node_views(&chain);
             if let Some(record) = self.record.as_mut() {
@@ -442,6 +694,13 @@ impl Chain {
             s.latency_samples.store(latency as u64, Ordering::Relaxed);
             s.publish(g);
         }
+        if let Some(denoise) = self.denoise_stage() {
+            denoise_stats.publish_from_stage(
+                denoise,
+                self.params.denoise.high_quality,
+                dfn_loading,
+            );
+        }
     }
 
     fn compute_latency_samples(&self) -> usize {
@@ -474,9 +733,12 @@ impl DspState {
         &mut self,
         samples: &mut [i16],
         stream_epoch: Option<u64>,
+        spectrum_capture: &AtomicU8,
         hot: &AtomicHotParams,
         stats: &EngineAtomicStats,
         stage_stats: &[StageAtomicStats; StageKind::COUNT],
+        denoise_stats: &DenoiseAtomicStats,
+        dfn_loading: bool,
         input_level: &LevelAccumulator,
         output_level: &LevelAccumulator,
     ) {
@@ -485,9 +747,12 @@ impl DspState {
             chain.process_hop_locked(
                 hop,
                 stream_epoch,
+                spectrum_capture,
                 hot,
                 stats,
                 stage_stats,
+                denoise_stats,
+                dfn_loading,
                 input_level,
                 output_level,
             )
@@ -514,7 +779,14 @@ pub struct AudioEngine {
     /// the embedded one on the next settings apply.
     #[cfg(feature = "dfn")]
     dfn_model_dir: Mutex<Option<std::path::PathBuf>>,
+    /// Local model directory currently being loaded on the background thread.
+    #[cfg(feature = "dfn")]
+    dfn_pending_local: Mutex<Option<std::path::PathBuf>>,
+    /// Background loader state so `apply_settings` / `new` never stall on ONNX init.
+    #[cfg(feature = "dfn")]
+    dfn_loader: std::sync::Arc<DfnLoaderState>,
     hot: AtomicHotParams,
+    spectrum_capture: AtomicU8,
     contention: AtomicU64,
     dsp: Mutex<DspState>,
     meter: Mutex<SpectrumAnalyzer>,
@@ -526,6 +798,7 @@ pub struct AudioEngine {
     output_level: LevelAccumulator,
     stats: EngineAtomicStats,
     stage_stats: [StageAtomicStats; StageKind::COUNT],
+    denoise_stats: DenoiseAtomicStats,
 }
 
 impl AudioEngine {
@@ -535,20 +808,8 @@ impl AudioEngine {
         let params = hot.load();
         let (producer, analyzer) = meter_pair();
         let stage_stats = std::array::from_fn(|_| StageAtomicStats::default());
+        let denoise_stats = DenoiseAtomicStats::default();
         let dsp = DspState::new(params, producer);
-        #[cfg(feature = "dfn")]
-        let (dsp, dfn_loaded) = {
-            let mut dsp = dsp;
-            let mut loaded = false;
-            if s.denoise.high_quality {
-                if let Ok(engine) = crate::dfn::DfnEngine::load(None) {
-                    dsp.chain.install_dfn(engine);
-                    dsp.chain.sync_params(hot.load());
-                    loaded = true;
-                }
-            }
-            (dsp, loaded)
-        };
         let denoise_active = s.enabled
             && params.chain.contains(&StageKind::Denoise)
             && params.denoise.enabled
@@ -556,17 +817,25 @@ impl AudioEngine {
         for (g, st) in dsp.chain.guards.iter().zip(stage_stats.iter()) {
             st.publish(g);
         }
+        if let Some(denoise) = dsp.chain.denoise_stage() {
+            denoise_stats.publish_from_stage(denoise, s.denoise.high_quality, false);
+        }
         let latency = dsp.chain.compute_latency_samples();
-        Self {
+        let engine = Self {
             enabled: AtomicBool::new(s.enabled),
             denoise_active: AtomicBool::new(denoise_active),
             #[cfg(feature = "dfn")]
             model_dir: Mutex::new(None),
             #[cfg(feature = "dfn")]
-            dfn_loaded: AtomicBool::new(dfn_loaded),
+            dfn_loaded: AtomicBool::new(false),
             #[cfg(feature = "dfn")]
             dfn_model_dir: Mutex::new(None),
+            #[cfg(feature = "dfn")]
+            dfn_pending_local: Mutex::new(None),
+            #[cfg(feature = "dfn")]
+            dfn_loader: std::sync::Arc::new(DfnLoaderState::default()),
             hot,
+            spectrum_capture: AtomicU8::new(SpectrumCapture::PrePost as u8),
             contention: AtomicU64::new(0),
             dsp: Mutex::new(dsp),
             meter: Mutex::new(analyzer),
@@ -579,39 +848,299 @@ impl AudioEngine {
                 ..Default::default()
             },
             stage_stats,
+            denoise_stats,
+        };
+        #[cfg(feature = "dfn")]
+        if s.denoise.high_quality {
+            engine.spawn_dfn_load(None, None);
         }
+        engine
+    }
+
+    #[cfg(feature = "dfn")]
+    fn spawn_dfn_load(
+        &self,
+        models_dir: Option<std::path::PathBuf>,
+        want_local: Option<std::path::PathBuf>,
+    ) {
+        let generation = self.dfn_loader.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut pending) = self.dfn_pending_local.lock() {
+            *pending = want_local.clone();
+        }
+        let stale_ready = self.dfn_loader.ready.lock().ok().and_then(|mut s| s.take());
+        drop(stale_ready);
+        if let Ok(mut err_slot) = self.dfn_loader.error.lock() {
+            *err_slot = None;
+        }
+        self.denoise_stats.set_load_error(None);
+        self.dfn_loader.loading.store(true, Ordering::Release);
+        self.denoise_stats.mark_loading();
+
+        let loader = std::sync::Arc::clone(&self.dfn_loader);
+        let spawned = std::thread::Builder::new()
+            .name("palmpad-dfn-load".to_string())
+            .spawn(move || {
+                let result = crate::dfn::DfnEngine::load(models_dir.as_deref());
+                if loader.generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                match result {
+                    Ok(engine) => {
+                        if let Ok(mut slot) = loader.ready.lock() {
+                            *slot = Some(PreparedDfn {
+                                generation,
+                                local_dir: want_local,
+                                engine,
+                            });
+                        }
+                    }
+                    Err(message) => {
+                        if let Ok(mut slot) = loader.error.lock() {
+                            *slot = Some(DfnLoadError {
+                                generation,
+                                message,
+                            });
+                        }
+                    }
+                }
+                if loader.generation.load(Ordering::Acquire) == generation {
+                    loader.loading.store(false, Ordering::Release);
+                }
+            });
+        if let Err(error) = spawned {
+            self.dfn_loader.loading.store(false, Ordering::Release);
+            let message = format!("cannot spawn DeepFilterNet3 loader thread: {error}");
+            self.denoise_stats.set_load_error(Some(message));
+            self.denoise_stats
+                .status
+                .store(DfnStatus::Error.as_u8(), Ordering::Release);
+            self.denoise_stats
+                .fallback_code
+                .store(DFN_FB_LOAD, Ordering::Release);
+        }
+    }
+
+    #[cfg(feature = "dfn")]
+    fn cancel_dfn_load(&self) {
+        self.dfn_loader.generation.fetch_add(1, Ordering::AcqRel);
+        self.dfn_loader.loading.store(false, Ordering::Release);
+        let stale_ready = self.dfn_loader.ready.lock().ok().and_then(|mut s| s.take());
+        drop(stale_ready);
+        if let Ok(mut err_slot) = self.dfn_loader.error.lock() {
+            *err_slot = None;
+        }
+        if let Ok(mut pending) = self.dfn_pending_local.lock() {
+            *pending = None;
+        }
+        self.denoise_stats.set_load_error(None);
+    }
+
+    /// True while a background DeepFilterNet3 load is currently running.
+    pub fn is_dfn_loading(&self) -> bool {
+        #[cfg(feature = "dfn")]
+        {
+            self.dfn_loader.loading.load(Ordering::Acquire)
+        }
+        #[cfg(not(feature = "dfn"))]
+        false
+    }
+
+    /// Non-blocking poll for a completed background DeepFilterNet3 load.
+    /// Installs the prepared engine under `self.dsp` and drops any replaced
+    /// engine only after releasing the lock. Returns `true` if a new engine
+    /// was installed.
+    pub fn poll_dfn_loader(&self) -> bool {
+        #[cfg(not(feature = "dfn"))]
+        {
+            false
+        }
+        #[cfg(feature = "dfn")]
+        {
+            let ready = self
+                .dfn_loader
+                .ready
+                .try_lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(prepared) = ready {
+                let current_gen = self.dfn_loader.generation.load(Ordering::Acquire);
+                let want_hq = self.hot.denoise_hq.load(Ordering::Acquire);
+                if prepared.generation != current_gen || !want_hq {
+                    drop(prepared);
+                    return false;
+                }
+                let old_engine = if let Ok(mut dsp) = self.dsp.lock() {
+                    let old = dsp.chain.install_dfn(prepared.engine);
+                    let params = self.hot.load();
+                    dsp.chain.sync_params(params);
+                    dsp.chain.hops_since_publish = PUBLISH_EVERY;
+                    self.dfn_loaded.store(true, Ordering::Release);
+                    if let Ok(mut slot) = self.dfn_model_dir.lock() {
+                        *slot = prepared.local_dir;
+                    }
+                    self.denoise_stats.set_load_error(None);
+                    let active = self.enabled.load(Ordering::Acquire)
+                        && is_denoise_active(&params, &dsp.chain.guards);
+                    self.denoise_active.store(active, Ordering::Release);
+                    for (i, g) in dsp.chain.guards.iter().enumerate() {
+                        let st = &self.stage_stats[i];
+                        let latency = if g.enabled && !g.bypassed {
+                            dsp.chain.stages[i].latency_samples()
+                        } else {
+                            0
+                        };
+                        st.latency_samples.store(latency as u64, Ordering::Release);
+                        st.publish(g);
+                    }
+                    self.stats.latency_samples.store(
+                        dsp.chain.compute_latency_samples() as u64,
+                        Ordering::Release,
+                    );
+                    if let Some(denoise) = dsp.chain.denoise_stage() {
+                        self.denoise_stats.publish_from_stage(
+                            denoise,
+                            params.denoise.high_quality,
+                            self.dfn_loader.loading.load(Ordering::Acquire),
+                        );
+                    }
+                    old
+                } else {
+                    Some(prepared.engine)
+                };
+                // Drop the previous (or rejected) tract graph outside the DSP lock.
+                drop(old_engine);
+                return true;
+            }
+            let load_err = self
+                .dfn_loader
+                .error
+                .try_lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(err) = load_err {
+                if err.generation == self.dfn_loader.generation.load(Ordering::Acquire) {
+                    self.denoise_stats.set_load_error(Some(err.message));
+                    if let Ok(dsp) = self.dsp.try_lock() {
+                        if let Some(denoise) = dsp.chain.denoise_stage() {
+                            self.denoise_stats.publish_from_stage(
+                                denoise,
+                                self.hot.denoise_hq.load(Ordering::Acquire),
+                                false,
+                            );
+                        }
+                    } else if self.hot.denoise_hq.load(Ordering::Acquire) {
+                        self.denoise_stats
+                            .status
+                            .store(DfnStatus::Error.as_u8(), Ordering::Release);
+                        self.denoise_stats
+                            .fallback_code
+                            .store(DFN_FB_LOAD, Ordering::Release);
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    /// Clear a previous fallback state and re-arm DeepFilterNet3 (via cheap
+    /// template clone reset when loaded, or a fresh background load otherwise).
+    pub fn retry_dfn(&self) {
+        #[cfg(feature = "dfn")]
+        {
+            if !self.hot.denoise_hq.load(Ordering::Acquire) {
+                return;
+            }
+            let mut need_load = false;
+            if let Ok(mut dsp) = self.dsp.lock() {
+                if dsp.chain.retry_dfn() {
+                    let params = self.hot.load();
+                    dsp.chain.hops_since_publish = PUBLISH_EVERY;
+                    for (i, g) in dsp.chain.guards.iter().enumerate() {
+                        let st = &self.stage_stats[i];
+                        let latency = if g.enabled && !g.bypassed {
+                            dsp.chain.stages[i].latency_samples()
+                        } else {
+                            0
+                        };
+                        st.latency_samples.store(latency as u64, Ordering::Release);
+                        st.publish(g);
+                    }
+                    self.stats.latency_samples.store(
+                        dsp.chain.compute_latency_samples() as u64,
+                        Ordering::Release,
+                    );
+                    if let Some(denoise) = dsp.chain.denoise_stage() {
+                        self.denoise_stats.publish_from_stage(
+                            denoise,
+                            params.denoise.high_quality,
+                            false,
+                        );
+                    }
+                } else {
+                    need_load = true;
+                }
+            }
+            if need_load {
+                let models_dir = self.model_dir.lock().ok().and_then(|dir| dir.clone());
+                let want_local = models_dir
+                    .as_deref()
+                    .and_then(crate::dfn::resolve_model_dir);
+                self.spawn_dfn_load(models_dir, want_local);
+            }
+        }
+    }
+
+    /// Wait until any in-flight background DeepFilterNet3 load finishes and is
+    /// installed (for tests and offline tools).
+    #[cfg(feature = "dfn")]
+    pub fn wait_for_dfn_load(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if self.poll_dfn_loader() {
+                return true;
+            }
+            if !self.dfn_loader.loading.load(Ordering::Acquire) {
+                let _ = self.poll_dfn_loader();
+                return self.dfn_loaded.load(Ordering::Acquire);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
     }
 
     pub fn apply_settings(&self, settings: &AudioSettings) {
         let s = settings.clone().sanitized();
         self.hot.store(&s);
         self.enabled.store(s.enabled, Ordering::Release);
-        // Build the optional DeepFilterNet3 engine outside the DSP lock so a
-        // slow model load never stalls audio hops.
         #[cfg(feature = "dfn")]
-        let prepared_dfn = if s.denoise.high_quality {
-            let models_dir = self.model_dir.lock().ok().and_then(|dir| dir.clone());
-            let want_local = models_dir
-                .as_deref()
-                .and_then(crate::dfn::resolve_model_dir);
-            let loaded_local = self.dfn_model_dir.lock().ok().and_then(|dir| dir.clone());
-            if !self.dfn_loaded.load(Ordering::Acquire) || want_local != loaded_local {
-                crate::dfn::DfnEngine::load(models_dir.as_deref())
+        {
+            if s.denoise.high_quality {
+                let models_dir = self.model_dir.lock().ok().and_then(|dir| dir.clone());
+                let want_local = models_dir
+                    .as_deref()
+                    .and_then(crate::dfn::resolve_model_dir);
+                let loaded_local = self.dfn_model_dir.lock().ok().and_then(|dir| dir.clone());
+                let pending_local = self
+                    .dfn_pending_local
+                    .lock()
                     .ok()
-                    .map(|engine| (engine, want_local))
+                    .and_then(|dir| dir.clone());
+                let is_loaded = self.dfn_loaded.load(Ordering::Acquire);
+                let is_loading = self.dfn_loader.loading.load(Ordering::Acquire);
+                let need_load = (!is_loaded && !is_loading)
+                    || (is_loaded && want_local != loaded_local)
+                    || (is_loading && want_local != pending_local);
+                if need_load {
+                    self.spawn_dfn_load(models_dir, want_local);
+                }
             } else {
-                None
+                self.cancel_dfn_load();
             }
-        } else {
-            None
-        };
+        }
         if let Ok(mut dsp) = self.dsp.lock() {
-            #[cfg(feature = "dfn")]
-            if let Some((engine, local_dir)) = prepared_dfn {
-                dsp.chain.install_dfn(engine);
-                self.dfn_loaded.store(true, Ordering::Release);
-                if let Ok(mut slot) = self.dfn_model_dir.lock() {
-                    *slot = local_dir;
+            if !s.enabled {
+                if let Some(record) = dsp.chain.record.as_mut() {
+                    record.stop_for_disabled();
                 }
             }
             let version = self.hot.version.load(Ordering::Acquire);
@@ -632,6 +1161,13 @@ impl AudioEngine {
                 };
                 st.latency_samples.store(latency as u64, Ordering::Release);
                 st.publish(g);
+            }
+            if let Some(denoise) = dsp.chain.denoise_stage() {
+                self.denoise_stats.publish_from_stage(
+                    denoise,
+                    params.denoise.high_quality,
+                    self.is_dfn_loading(),
+                );
             }
             self.stats.latency_samples.store(
                 dsp.chain.compute_latency_samples() as u64,
@@ -662,6 +1198,28 @@ impl AudioEngine {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn spectrum_capture(&self) -> SpectrumCapture {
+        SpectrumCapture::from_u8(self.spectrum_capture.load(Ordering::Acquire))
+    }
+
+    /// Switch spectrum capture mode. Transitioning to/from `Off` drains and
+    /// zeroes the entire analyzer; switching between `PrePost` and `AllStages`
+    /// resets only the per-stage channels. Never touches `self.dsp`.
+    pub fn set_spectrum_capture(&self, mode: SpectrumCapture) {
+        let prev =
+            SpectrumCapture::from_u8(self.spectrum_capture.swap(mode as u8, Ordering::AcqRel));
+        if prev == mode {
+            return;
+        }
+        if let Ok(mut analyzer) = self.meter.lock() {
+            if mode == SpectrumCapture::Off || prev == SpectrumCapture::Off {
+                analyzer.reset();
+            } else {
+                analyzer.reset_stages();
+            }
+        }
     }
 
     /// Wire up the pipeline recorder under `dir` (typically
@@ -747,9 +1305,12 @@ impl AudioEngine {
         dsp.chain.process_hop_locked(
             buf,
             None,
+            &self.spectrum_capture,
             &self.hot,
             &self.stats,
             &self.stage_stats,
+            &self.denoise_stats,
+            self.is_dfn_loading(),
             &self.input_level,
             &self.output_level,
         );
@@ -783,9 +1344,12 @@ impl AudioEngine {
         dsp.process_i16(
             samples,
             stream_epoch,
+            &self.spectrum_capture,
             &self.hot,
             &self.stats,
             &self.stage_stats,
+            &self.denoise_stats,
+            self.is_dfn_loading(),
             &self.input_level,
             &self.output_level,
         );
@@ -798,12 +1362,60 @@ impl AudioEngine {
     /// Pull meter data; the 4800-point FFT runs here on `self.meter`, never on
     /// the audio thread and never contending for `self.dsp`.
     pub fn meter_snapshot(&self) -> AudioMeterSnapshot {
+        let _ = self.poll_dfn_loader();
         let enabled = self.is_enabled();
+        let capture_mode = self.spectrum_capture();
         let (input_rms, input_peak) = self.input_level.take();
         let (output_rms, output_peak) = self.output_level.take();
-        let (spectrum_pre, spectrum_post) = match self.meter.lock() {
-            Ok(mut analyzer) => analyzer.compute_spectrum(),
-            Err(_) => ([0.0; meter::SPECTRUM_BINS], [0.0; meter::SPECTRUM_BINS]),
+        let active_stages: Vec<StageKind> = if enabled && capture_mode == SpectrumCapture::AllStages
+        {
+            self.hot
+                .chain
+                .iter()
+                .filter_map(|slot| {
+                    let kind = StageKind::ALL
+                        .get(slot.load(Ordering::Acquire) as usize)
+                        .copied()?;
+                    let st = &self.stage_stats[kind.index()];
+                    (st.enabled.load(Ordering::Acquire) && !st.bypassed.load(Ordering::Acquire))
+                        .then_some(kind)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (spectrum_pre, spectrum_post, stage_spectra) = match capture_mode {
+            SpectrumCapture::Off => (
+                [0.0; meter::SPECTRUM_BINS],
+                [0.0; meter::SPECTRUM_BINS],
+                Vec::new(),
+            ),
+            SpectrumCapture::PrePost => match self.meter.lock() {
+                Ok(mut analyzer) => {
+                    let (pre, post) = analyzer.compute_spectrum();
+                    (pre, post, Vec::new())
+                }
+                Err(_) => (
+                    [0.0; meter::SPECTRUM_BINS],
+                    [0.0; meter::SPECTRUM_BINS],
+                    Vec::new(),
+                ),
+            },
+            SpectrumCapture::AllStages => match self.meter.lock() {
+                Ok(mut analyzer) => {
+                    if enabled {
+                        analyzer.compute_spectra(&active_stages)
+                    } else {
+                        let (pre, post) = analyzer.compute_spectrum();
+                        (pre, post, Vec::new())
+                    }
+                }
+                Err(_) => (
+                    [0.0; meter::SPECTRUM_BINS],
+                    [0.0; meter::SPECTRUM_BINS],
+                    Vec::new(),
+                ),
+            },
         };
         let latency_ms =
             self.stats.latency_samples.load(Ordering::Acquire) as f32 * 1000.0 / SAMPLE_RATE as f32;
@@ -819,10 +1431,18 @@ impl AudioEngine {
             cpu_load_pct,
             spectrum_pre: spectrum_pre.to_vec(),
             spectrum_post: spectrum_post.to_vec(),
+            stage_spectra,
+            denoise_backend: DenoiseBackend::from_u8(
+                self.denoise_stats.backend.load(Ordering::Acquire),
+            ),
+            dfn_status: DfnStatus::from_u8(self.denoise_stats.status.load(Ordering::Acquire)),
+            dfn_lsnr_db: self.denoise_stats.last_lsnr(),
         }
     }
 
     pub fn debug_snapshot(&self) -> AudioDebugSnapshot {
+        let _ = self.poll_dfn_loader();
+        let requested_hq = self.hot.denoise_hq.load(Ordering::Acquire);
         let stages = StageKind::ALL
             .iter()
             .enumerate()
@@ -864,6 +1484,7 @@ impl AudioEngine {
             avg_hop_us: self.stats.avg_hop_us(),
             max_hop_us: self.stats.max_hop_us.load(Ordering::Acquire),
             stages,
+            denoise: self.denoise_stats.to_debug_info(requested_hq),
         }
     }
 
@@ -882,11 +1503,19 @@ impl AudioEngine {
                 g.total_us = 0;
                 g.avg_us = 0.0;
                 g.max_us = 0;
+                g.consecutive_overruns = 0;
             }
             dsp.adapter.reset();
             dsp.chain.total_hop_us = 0;
             // Publish a fresh snapshot on the next hop after a reset.
             dsp.chain.hops_since_publish = PUBLISH_EVERY;
+            if let Some(denoise) = dsp.chain.denoise_stage() {
+                self.denoise_stats.publish_from_stage(
+                    denoise,
+                    self.hot.denoise_hq.load(Ordering::Acquire),
+                    self.is_dfn_loading(),
+                );
+            }
             denoise_active = self.enabled.load(Ordering::Acquire)
                 && is_denoise_active(&dsp.chain.params, &dsp.chain.guards);
         }
@@ -956,6 +1585,139 @@ mod tests {
         assert!(engine.is_denoise_active());
         engine.reset();
         assert!(engine.is_denoise_active());
+    }
+
+    #[test]
+    fn meter_snapshot_reports_active_stages_in_chain_order_and_skips_disabled() {
+        let mut settings = AudioSettings {
+            enabled: true,
+            chain: vec![StageKind::Denoise, StageKind::Hpf],
+            ..Default::default()
+        };
+        settings.hpf = HpfParams {
+            enabled: true,
+            cutoff_hz: 120.0,
+        };
+        settings.denoise = DenoiseParams {
+            enabled: true,
+            strength: 1.0,
+            floor_preserve: 0.0,
+            high_quality: false,
+            ..Default::default()
+        };
+        settings.agc.enabled = false;
+        settings.limiter.enabled = false;
+        let engine = AudioEngine::new(&settings);
+        assert_eq!(engine.spectrum_capture(), SpectrumCapture::PrePost);
+        let mut seed = 0x1234_5678u64;
+        let mut feed = |count: usize| {
+            for _ in 0..count {
+                let mut hop: [f32; HOP_SAMPLES] = std::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    0.15 * (((seed % 2000) as f32 / 1000.0) - 1.0)
+                });
+                engine.process_hop(&mut hop);
+            }
+        };
+
+        // Default PrePost computes pre/post without per-stage spectra.
+        feed(16);
+        let prepost = engine.meter_snapshot();
+        assert!(prepost.spectrum_pre.iter().any(|&v| v > 0.0));
+        assert!(prepost.spectrum_post.iter().any(|&v| v > 0.0));
+        assert!(prepost.stage_spectra.is_empty());
+
+        // AllStages tracks active stages in chain order.
+        engine.set_spectrum_capture(SpectrumCapture::AllStages);
+        feed(16);
+        let snapshot = engine.meter_snapshot();
+        let kinds: Vec<StageKind> = snapshot.stage_spectra.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, vec![StageKind::Denoise, StageKind::Hpf]);
+        assert_eq!(snapshot.stage_spectra[0].bins.len(), meter::SPECTRUM_BINS);
+        assert_ne!(snapshot.stage_spectra[0].bins, snapshot.spectrum_pre);
+
+        // Disabling Hpf drops its spectrum line immediately.
+        settings.hpf.enabled = false;
+        engine.apply_settings(&settings);
+        let snapshot_after = engine.meter_snapshot();
+        let kinds_after: Vec<StageKind> = snapshot_after
+            .stage_spectra
+            .iter()
+            .map(|s| s.kind)
+            .collect();
+        assert_eq!(kinds_after, vec![StageKind::Denoise]);
+
+        // Switching Off drops and zeroes all spectrum buffers and skips capture.
+        engine.set_spectrum_capture(SpectrumCapture::Off);
+        feed(16);
+        let off = engine.meter_snapshot();
+        assert!(off.spectrum_pre.iter().all(|&v| v == 0.0));
+        assert!(off.spectrum_post.iter().all(|&v| v == 0.0));
+        assert!(off.stage_spectra.is_empty());
+
+        // Re-enabling AllStages without feeding new hops must stay silent.
+        engine.set_spectrum_capture(SpectrumCapture::AllStages);
+        let reenabled = engine.meter_snapshot();
+        assert!(reenabled.spectrum_pre.iter().all(|&v| v == 0.0));
+        assert!(reenabled.spectrum_post.iter().all(|&v| v == 0.0));
+        assert!(reenabled
+            .stage_spectra
+            .iter()
+            .all(|s| s.bins.iter().all(|&v| v == 0.0)));
+    }
+
+    #[cfg(feature = "dfn")]
+    #[test]
+    fn dfn_async_load_installs_and_updates_debug_and_meter_snapshots() {
+        let mut settings = AudioSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.denoise.high_quality = true;
+        settings.agc.enabled = true;
+        let engine = AudioEngine::new(&settings);
+        assert!(engine.is_dfn_loading());
+        assert!(engine.wait_for_dfn_load(std::time::Duration::from_secs(15)));
+
+        let dbg = engine.debug_snapshot();
+        assert!(dbg.denoise.available);
+        assert!(dbg.denoise.requested_high_quality);
+        assert_eq!(dbg.denoise.backend, DenoiseBackend::DeepFilterNet3);
+        assert_eq!(dbg.denoise.status, DfnStatus::Active);
+        assert_eq!(dbg.denoise.model_source, DfnModelSource::Embedded);
+        assert_eq!(dbg.latency_samples, 1440);
+
+        // Feed low-level noise; mapped lsnr -> VAD should keep AGC from boosting.
+        let mut seed = 0x9999_1111u64;
+        let mut in_e = 0.0f64;
+        let mut out_e = 0.0f64;
+        for hop_idx in 0..80 {
+            let mut hop: [f32; HOP_SAMPLES] = std::array::from_fn(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                0.008 * (((seed % 2000) as f32 / 1000.0) - 1.0)
+            });
+            let orig = hop;
+            engine.process_hop(&mut hop);
+            if hop_idx >= 40 {
+                for i in 0..HOP_SAMPLES {
+                    in_e += (orig[i] as f64).powi(2);
+                    out_e += (hop[i] as f64).powi(2);
+                }
+            }
+        }
+        assert!(
+            out_e <= in_e * 1.2,
+            "AGC boosted low-lsnr ambient noise under DFN3: in_e={in_e:.6} out_e={out_e:.6}"
+        );
+
+        let meter = engine.meter_snapshot();
+        assert_eq!(meter.denoise_backend, DenoiseBackend::DeepFilterNet3);
+        assert_eq!(meter.dfn_status, DfnStatus::Active);
+        assert!(meter.dfn_lsnr_db.is_some());
     }
 }
 
@@ -1298,6 +2060,49 @@ mod recording_tests {
         assert_ne!(finished[1].0, first_dir);
         assert_eq!(finished[1].1["segments"].as_array().unwrap().len(), 1);
         engine.set_recording_enabled(false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabling_master_switch_closes_segment_with_disabled_reason() {
+        let mut settings = only(StageKind::Polarity);
+        let engine = AudioEngine::new(&settings);
+        let root = temp_root("master-off");
+        engine.set_record_dir(root.clone());
+        engine.set_recording_enabled(true);
+
+        let mut block = vec![600i16; 960];
+        engine.process_phone_mic_i16_stream(&mut block, 9);
+
+        // Disabling the master switch closes the active segment cleanly.
+        settings.enabled = false;
+        engine.apply_settings(&settings);
+        for _ in 0..200 {
+            let found = sessions(&root);
+            if found.len() == 1
+                && found[0].1["segments"]
+                    .as_array()
+                    .is_some_and(|s| s.len() == 1 && s[0]["status"] == "complete")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let paused = sessions(&root);
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].1["segments"][0]["reason"], "disabled");
+
+        // Re-enabling during the same stream opens segment-002 in the same dir.
+        settings.enabled = true;
+        engine.apply_settings(&settings);
+        engine.process_phone_mic_i16_stream(&mut block, 9);
+        engine.end_recording_stream(9);
+        engine.set_recording_enabled(false);
+        let finished = wait_finished(&root, 1);
+        let segments = finished[0].1["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["reason"], "disabled");
+        assert_eq!(segments[1]["reason"], "stream_ended");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

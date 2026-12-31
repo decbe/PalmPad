@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
 
+use crate::debug::DfnModelSource;
 use crate::frame::{HOP_SAMPLES, SAMPLE_RATE};
 
 /// Sub-directory under `<data_dir>/models/` holding `config.ini`, `enc.onnx`,
@@ -18,7 +19,10 @@ use crate::frame::{HOP_SAMPLES, SAMPLE_RATE};
 pub const MODEL_SUBDIR: &str = "DeepFilterNet3";
 
 const MODEL_FILES: [&str; 4] = ["config.ini", "enc.onnx", "erb_dec.onnx", "df_dec.onnx"];
-const ATTEN_LIM_DB: f32 = 100.0;
+const DEFAULT_ATTEN_LIM_DB: f32 = 100.0;
+const DEFAULT_PF_BETA: f32 = 0.0;
+const DENORMAL_EPS: f32 = 1e-20;
+const WARMUP_HOPS: usize = 3;
 
 /// Resolve the local model directory: `<models_dir>/DeepFilterNet3` or
 /// `<models_dir>` itself when it directly contains the four model files.
@@ -34,15 +38,49 @@ pub fn resolve_model_dir(models_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn runtime_params(atten_lim_db: f32) -> RuntimeParams {
-    RuntimeParams::default_with_ch(1).with_atten_lim(atten_lim_db)
+fn sanitize_atten_lim_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(6.0, 100.0)
+    } else {
+        DEFAULT_ATTEN_LIM_DB
+    }
+}
+
+fn sanitize_pf_beta(beta: f32) -> f32 {
+    if beta.is_finite() {
+        beta.clamp(0.0, 0.05)
+    } else {
+        DEFAULT_PF_BETA
+    }
+}
+
+fn runtime_params(atten_lim_db: f32, pf_beta: f32) -> RuntimeParams {
+    let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten_lim_db);
+    if pf_beta > 0.0 {
+        rp = rp.with_post_filter(pf_beta);
+    }
+    rp
+}
+
+#[inline]
+fn flush_denormal(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < DENORMAL_EPS {
+        0.0
+    } else {
+        value.clamp(-1.0, 1.0)
+    }
 }
 
 pub struct DfnEngine {
     tract: DfTract,
+    /// Clean initialized session cloned on `reset()` so reset never recompiles
+    /// the ONNX graphs under the DSP lock.
+    template: DfTract,
     noisy: Array2<f32>,
     enhanced: Array2<f32>,
-    df_params: DfParams,
+    source: DfnModelSource,
+    atten_lim_db: f32,
+    post_filter_beta: f32,
 }
 
 impl DfnEngine {
@@ -53,29 +91,49 @@ impl DfnEngine {
             // A malformed or incompatible local model must not disable
             // high-quality denoise: fall back to the embedded model below.
             if let Ok(params) = DfParams::new(&dir) {
-                if let Ok(engine) = Self::from_params(params) {
+                if let Ok(engine) = Self::from_params(params, DfnModelSource::Local) {
                     return Ok(engine);
                 }
             }
         }
-        Self::from_params(DfParams::default())
+        Self::from_params(DfParams::default(), DfnModelSource::Embedded)
     }
 
-    fn from_params(df_params: DfParams) -> Result<Self, String> {
-        let tract = DfTract::new(df_params.clone(), &runtime_params(ATTEN_LIM_DB))
-            .map_err(|error| format!("cannot initialise DeepFilterNet3: {error}"))?;
+    fn from_params(df_params: DfParams, source: DfnModelSource) -> Result<Self, String> {
+        let mut tract = DfTract::new(
+            df_params,
+            &runtime_params(DEFAULT_ATTEN_LIM_DB, DEFAULT_PF_BETA),
+        )
+        .map_err(|error| format!("cannot initialise DeepFilterNet3: {error}"))?;
         if tract.sr != SAMPLE_RATE as usize || tract.hop_size != HOP_SAMPLES || tract.ch != 1 {
             return Err(format!(
                 "unsupported DeepFilterNet3 model format (sr={}, hop={}, ch={})",
                 tract.sr, tract.hop_size, tract.ch
             ));
         }
+        // Snapshot the clean state before warming up, then run a few silent
+        // hops off the audio thread to prime internal caches/planners.
+        let template = tract.clone();
+        let noisy = Array2::<f32>::zeros((1, HOP_SAMPLES));
+        let mut enhanced = Array2::<f32>::zeros((1, HOP_SAMPLES));
+        for _ in 0..WARMUP_HOPS {
+            let _ = tract.process(noisy.view(), enhanced.view_mut());
+        }
+        tract = template.clone();
+        enhanced.fill(0.0);
         Ok(Self {
-            noisy: Array2::<f32>::zeros((1, HOP_SAMPLES)),
-            enhanced: Array2::<f32>::zeros((1, HOP_SAMPLES)),
             tract,
-            df_params,
+            template,
+            noisy,
+            enhanced,
+            source,
+            atten_lim_db: DEFAULT_ATTEN_LIM_DB,
+            post_filter_beta: DEFAULT_PF_BETA,
         })
+    }
+
+    pub fn source(&self) -> DfnModelSource {
+        self.source
     }
 
     /// Algorithmic latency in samples (30 ms for DeepFilterNet3).
@@ -83,21 +141,38 @@ impl DfnEngine {
         self.tract.delay()
     }
 
-    /// Process one 480-sample hop into `out`. The dry `input` is never
-    /// modified and `out` is only written on success.
+    pub fn attenuates(&self) -> bool {
+        self.tract.attenuates()
+    }
+
+    /// Update native attenuation limit and post-filter beta in place without
+    /// allocating or rebuilding the inference graph.
+    pub fn set_runtime_params(&mut self, atten_lim_db: f32, post_filter_beta: f32) {
+        let atten = sanitize_atten_lim_db(atten_lim_db);
+        let beta = sanitize_pf_beta(post_filter_beta);
+        if (atten - self.atten_lim_db).abs() > 1e-4 {
+            self.tract.set_atten_lim(atten);
+            self.atten_lim_db = atten;
+        }
+        if (beta - self.post_filter_beta).abs() > 1e-6 {
+            self.tract.set_pf_beta(beta);
+            self.post_filter_beta = beta;
+        }
+    }
+
+    /// Process one 480-sample hop into `out`, returning the model's local SNR
+    /// estimate (`lsnr`, in dB). The dry `input` is never modified and `out` is
+    /// only written on success.
     pub fn process_hop(
         &mut self,
         input: &[f32; HOP_SAMPLES],
         out: &mut [f32; HOP_SAMPLES],
-    ) -> Result<(), &'static str> {
+    ) -> Result<f32, &'static str> {
         for (i, &sample) in input.iter().enumerate() {
-            self.noisy[[0, i]] = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
+            self.noisy[[0, i]] = flush_denormal(sample);
         }
-        self.tract
+        let lsnr = self
+            .tract
             .process(self.noisy.view(), self.enhanced.view_mut())
             .map_err(|_| "DeepFilterNet3 inference failed")?;
         for (i, slot) in out.iter_mut().enumerate() {
@@ -105,18 +180,18 @@ impl DfnEngine {
             if !value.is_finite() {
                 return Err("DeepFilterNet3 produced a non-finite sample");
             }
-            *slot = value.clamp(-1.0, 1.0);
+            *slot = flush_denormal(value);
         }
-        Ok(())
+        Ok(lsnr)
     }
 
-    pub fn reset(&mut self) -> Result<(), String> {
+    /// Cheaply restore clean inference state by cloning the cached template.
+    pub fn reset(&mut self) {
         self.noisy.fill(0.0);
         self.enhanced.fill(0.0);
-        let tract = DfTract::new(self.df_params.clone(), &runtime_params(ATTEN_LIM_DB))
-            .map_err(|error| format!("cannot reset DeepFilterNet3: {error}"))?;
-        self.tract = tract;
-        Ok(())
+        self.tract = self.template.clone();
+        self.tract.set_atten_lim(self.atten_lim_db);
+        self.tract.set_pf_beta(self.post_filter_beta);
     }
 }
 
@@ -145,6 +220,15 @@ mod tests {
         }
     }
 
+    fn speech_hop(hop: usize) -> [f32; HOP_SAMPLES] {
+        std::array::from_fn(|i| {
+            let t = (hop * HOP_SAMPLES + i) as f32 / SAMPLE_RATE as f32;
+            0.22 * (2.0 * std::f32::consts::PI * 190.0 * t).sin()
+                + 0.12 * (2.0 * std::f32::consts::PI * 380.0 * t).sin()
+                + 0.06 * (2.0 * std::f32::consts::PI * 570.0 * t).sin()
+        })
+    }
+
     #[test]
     fn local_model_dir_prefers_nested_then_direct() {
         let root = scratch_dir("models");
@@ -169,5 +253,101 @@ mod tests {
         fs::write(nested.join("config.ini"), b"x").unwrap();
         assert_eq!(resolve_model_dir(&root), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn template_clone_reset_is_isolated_and_deterministic() {
+        let mut engine = DfnEngine::load(None).expect("embedded DeepFilterNet3");
+        assert_eq!(engine.source(), DfnModelSource::Embedded);
+        let mut first = Vec::new();
+        let mut out = [0.0f32; HOP_SAMPLES];
+        for hop in 0..10 {
+            let input = speech_hop(hop);
+            engine.process_hop(&input, &mut out).unwrap();
+            first.push(out);
+        }
+
+        // Dirty the active session with loud pseudo-noise, then reset via clone.
+        engine.reset();
+        let mut seed = 0xdead_beef_u64;
+        for _ in 0..5 {
+            let noise: [f32; HOP_SAMPLES] = std::array::from_fn(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                0.8 * (((seed % 2000) as f32 / 1000.0) - 1.0)
+            });
+            engine.process_hop(&noise, &mut out).unwrap();
+        }
+        engine.reset();
+
+        for (hop, expected) in first.iter().enumerate() {
+            let input = speech_hop(hop);
+            engine.process_hop(&input, &mut out).unwrap();
+            for (i, (&got, &want)) in out.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "hop {hop} sample {i} diverged after reset: got={got} want={want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn process_hop_returns_finite_lsnr_and_hot_updates_runtime_params() {
+        let mut engine = DfnEngine::load(None).expect("embedded DeepFilterNet3");
+        let mut out = [0.0f32; HOP_SAMPLES];
+        let silence = [0.0f32; HOP_SAMPLES];
+        let mut silence_lsnr = 0.0f32;
+        for _ in 0..10 {
+            silence_lsnr = engine.process_hop(&silence, &mut out).unwrap();
+        }
+        assert!(silence_lsnr.is_finite());
+
+        // Compare unlimited attenuation vs limited attenuation + post-filter on noisy speech.
+        let mut seed = 0x1234_5678u64;
+        let noisy_hops: Vec<[f32; HOP_SAMPLES]> = (0..12)
+            .map(|hop| {
+                let s = speech_hop(hop);
+                std::array::from_fn(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let n = 0.12 * (((seed % 2000) as f32 / 1000.0) - 1.0);
+                    (s[i] + n).clamp(-1.0, 1.0)
+                })
+            })
+            .collect();
+
+        engine.reset();
+        engine.set_runtime_params(100.0, 0.0);
+        let mut full_out = Vec::new();
+        let mut speech_lsnr = -100.0f32;
+        for hop in &noisy_hops {
+            let lsnr = engine.process_hop(hop, &mut out).unwrap();
+            assert!(lsnr.is_finite());
+            speech_lsnr = speech_lsnr.max(lsnr);
+            full_out.push(out);
+        }
+        assert!(
+            speech_lsnr > silence_lsnr,
+            "speech lsnr ({speech_lsnr:.2}) should exceed silence lsnr ({silence_lsnr:.2})"
+        );
+
+        engine.reset();
+        engine.set_runtime_params(18.0, 0.02);
+        let mut diff_energy = 0.0f64;
+        for (idx, hop) in noisy_hops.iter().enumerate() {
+            let lsnr = engine.process_hop(hop, &mut out).unwrap();
+            assert!(lsnr.is_finite());
+            assert!(out.iter().all(|s| s.is_finite()));
+            for (&a, &b) in out.iter().zip(full_out[idx].iter()) {
+                diff_energy += ((a - b) as f64).powi(2);
+            }
+        }
+        assert!(
+            diff_energy > 1e-4,
+            "runtime atten_lim/post_filter update had no effect"
+        );
     }
 }

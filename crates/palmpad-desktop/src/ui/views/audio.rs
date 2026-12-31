@@ -4,8 +4,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, Bounds, Context, DragMoveEvent, Entity, Focusable as _, MouseButton, MouseDownEvent,
-    Pixels, Render, Window,
+    div, point, px, relative, rgb, Bounds, Context, DragMoveEvent, Entity, Focusable as _, Hsla,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Render, Window,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::slider::{SliderState, SliderValue};
@@ -33,6 +33,12 @@ use palmpad_audio::stage::StageKind;
 const EQ31_BAR_HEIGHT: f32 = 132.0;
 /// Vertical padding inside the bar reserved for the ±24 dB endpoints.
 const EQ31_BAR_PAD: f32 = 10.0;
+/// Height of the multi-stage real-time spectrum comparison plot in px.
+const SPECTRUM_CHART_HEIGHT: f32 = 196.0;
+const SPECTRUM_FREQ_TICKS: [f32; 9] = [
+    50.0, 100.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
+];
+const SPECTRUM_DB_TICKS: [f32; 4] = [0.0, -30.0, -60.0, -90.0];
 
 /// Shared window-space bounds of the 31-band bar, captured during prepaint.
 #[derive(Clone, Default)]
@@ -55,6 +61,8 @@ pub struct AudioSliders {
     pub hpf_cutoff: Entity<SliderState>,
     pub denoise_strength: Entity<SliderState>,
     pub denoise_floor: Entity<SliderState>,
+    pub denoise_dfn_atten_lim: Entity<SliderState>,
+    pub denoise_dfn_pf_beta: Entity<SliderState>,
     pub agc_target: Entity<SliderState>,
     pub agc_gain: Entity<SliderState>,
     pub agc_attack: Entity<SliderState>,
@@ -106,6 +114,8 @@ impl AudioSliders {
             hpf_cutoff: make(audio.hpf.cutoff_hz, 20.0, 300.0),
             denoise_strength: make(audio.denoise.strength * 100.0, 0.0, 100.0),
             denoise_floor: make(audio.denoise.floor_preserve * 100.0, 0.0, 100.0),
+            denoise_dfn_atten_lim: make(audio.denoise.dfn_atten_lim_db, 6.0, 100.0),
+            denoise_dfn_pf_beta: make(audio.denoise.dfn_post_filter_beta, 0.0, 0.05),
             agc_target: make(audio.agc.target_dbfs, -36.0, -6.0),
             agc_gain: make(audio.agc.max_gain_db, 0.0, 30.0),
             agc_attack: make(audio.agc.attack_ms, 1.0, 200.0),
@@ -144,11 +154,13 @@ impl AudioSliders {
         }
     }
 
-    pub fn all(&self) -> [Entity<SliderState>; 38] {
+    pub fn all(&self) -> [Entity<SliderState>; 40] {
         [
             self.hpf_cutoff.clone(),
             self.denoise_strength.clone(),
             self.denoise_floor.clone(),
+            self.denoise_dfn_atten_lim.clone(),
+            self.denoise_dfn_pf_beta.clone(),
             self.agc_target.clone(),
             self.agc_gain.clone(),
             self.agc_attack.clone(),
@@ -201,6 +213,10 @@ impl AudioSliders {
             audio.denoise.strength = value / 100.0;
         } else if *slider == self.denoise_floor {
             audio.denoise.floor_preserve = value / 100.0;
+        } else if *slider == self.denoise_dfn_atten_lim {
+            audio.denoise.dfn_atten_lim_db = value;
+        } else if *slider == self.denoise_dfn_pf_beta {
+            audio.denoise.dfn_post_filter_beta = value;
         } else if *slider == self.agc_target {
             audio.agc.target_dbfs = value;
         } else if *slider == self.agc_gain {
@@ -280,10 +296,15 @@ impl AudioSliders {
 
     /// Push the current settings into every slider entity.
     pub fn sync(&self, audio: &AudioSettings, window: &mut Window, cx: &mut Context<ShellView>) {
-        let pairs: [(&Entity<SliderState>, f32); 38] = [
+        let pairs: [(&Entity<SliderState>, f32); 40] = [
             (&self.hpf_cutoff, audio.hpf.cutoff_hz),
             (&self.denoise_strength, audio.denoise.strength * 100.0),
             (&self.denoise_floor, audio.denoise.floor_preserve * 100.0),
+            (&self.denoise_dfn_atten_lim, audio.denoise.dfn_atten_lim_db),
+            (
+                &self.denoise_dfn_pf_beta,
+                audio.denoise.dfn_post_filter_beta,
+            ),
             (&self.agc_target, audio.agc.target_dbfs),
             (&self.agc_gain, audio.agc.max_gain_db),
             (&self.agc_attack, audio.agc.attack_ms),
@@ -403,8 +424,9 @@ pub fn render(
         .w_full()
         .v_flex()
         .gap_3()
-        .child(master_card(cx, settings, &meter, p))
-        .child(recording_card(cx, &recording, p))
+        .child(master_card(shell, cx, settings, &meter, p))
+        .child(spectrum_card(shell, cx, settings, &meter, debug, p))
+        .child(recording_card(shell, cx, &recording, p))
         .child(chain_card(shell, cx, settings, debug, p))
         .child(asr)
         .child(advanced_card(shell, cx, p))
@@ -445,6 +467,76 @@ fn asr_api_card(
         .app_state
         .asr_status();
 
+    let configured = !saved.is_empty();
+    let summary = if status.available {
+        format!("已就绪 · {}", saved.model)
+    } else if configured {
+        "配置不完整".to_string()
+    } else {
+        "未配置".to_string()
+    };
+    let status_pill = if status.available {
+        pill(format!("已就绪 · {}", saved.model), p.ok_soft, p.ok).into_any_element()
+    } else if configured {
+        pill("配置不完整", p.warn_soft, p.warn).into_any_element()
+    } else {
+        pill("未配置", p.fill, p.muted).into_any_element()
+    };
+    let open = shell.audio_asr_open;
+    let header_toggle = div()
+        .id("audio-asr-toggle")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w(px(0.))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, _, cx| shell.toggle_audio_asr_open(cx)),
+        )
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(14.))
+            .text_color(p.muted),
+        )
+        .child(card_title("语音识别 API", p))
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.muted)
+                .child(summary),
+        );
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .flex_wrap()
+        .w_full()
+        .child(header_toggle)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(status_pill)
+                .when(shell.saved_recently(), |row| {
+                    row.child(pill("设置已保存 · 已同步至在线设备", p.ok_soft, p.ok))
+                }),
+        );
+    if !open {
+        return card(p).v_flex().gap_3().child(header).into_any_element();
+    }
+
     if shell.asr_base_url.is_none() {
         let base_url = saved.base_url.clone();
         shell.asr_base_url = Some(cx.new(|cx| {
@@ -472,15 +564,6 @@ fn asr_api_card(
                 .default_value(language)
         }));
     }
-
-    let configured = !saved.is_empty();
-    let status_pill = if status.available {
-        pill(format!("已就绪 · {}", saved.model), p.ok_soft, p.ok).into_any_element()
-    } else if configured {
-        pill("配置不完整", p.warn_soft, p.warn).into_any_element()
-    } else {
-        pill("未配置", p.fill, p.muted).into_any_element()
-    };
 
     let field = |label: &'static str, input: &gpui::Entity<InputState>, masked: bool| {
         let mut control = Input::new(input).w_full();
@@ -534,28 +617,8 @@ fn asr_api_card(
     let mut body = card(p)
         .v_flex()
         .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .flex_wrap()
-                .child(card_title("语音识别 API", p))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(status_pill)
-                        .when(shell.saved_recently(), |row| {
-                            row.child(pill("设置已保存 · 已同步至在线设备", p.ok_soft, p.ok))
-                        }),
-                ),
-        )
+        .child(header)
+        .child(div().h(px(1.)).w_full().bg(p.line))
         .child(card_hint(
             "手机语音输入通过 OpenAI 兼容的 /audio/transcriptions 接口转写，支持任意兼容服务",
             p,
@@ -746,16 +809,29 @@ fn stage_summary(kind: StageKind, settings: &AudioSettings) -> String {
             "{:.1}:1 · {:.0} dBFS",
             settings.expander.ratio, settings.expander.threshold_dbfs
         ),
-        StageKind::Denoise => format!(
-            "{:.0}% · 底噪 {:.0}%{}",
-            settings.denoise.strength * 100.0,
-            settings.denoise.floor_preserve * 100.0,
+        StageKind::Denoise => {
             if settings.denoise.high_quality {
-                " · HQ"
+                let atten = if settings.denoise.dfn_atten_lim_db >= 99.5 {
+                    "不限衰减".to_string()
+                } else {
+                    format!("上限 {:.0} dB", settings.denoise.dfn_atten_lim_db)
+                };
+                if settings.denoise.dfn_post_filter_beta >= 0.001 {
+                    format!(
+                        "DFN3 · {atten} · PF {:.2}",
+                        settings.denoise.dfn_post_filter_beta
+                    )
+                } else {
+                    format!("DFN3 · {atten}")
+                }
             } else {
-                ""
+                format!(
+                    "{:.0}% · 底噪 {:.0}%",
+                    settings.denoise.strength * 100.0,
+                    settings.denoise.floor_preserve * 100.0
+                )
             }
-        ),
+        }
         StageKind::Eq3 => format!(
             "低 {:+.0} / 中 {:+.0} / 高 {:+.0} dB",
             settings.eq3.low_gain_db, settings.eq3.mid_gain_db, settings.eq3.high_gain_db
@@ -793,11 +869,52 @@ fn stage_summary(kind: StageKind, settings: &AudioSettings) -> String {
 }
 
 fn master_card(
+    shell: &ShellView,
     cx: &mut Context<ShellView>,
     settings: &AudioSettings,
     meter: &palmpad_audio::AudioMeterSnapshot,
     p: &Palette,
 ) -> gpui::AnyElement {
+    let open = shell.audio_master_open;
+    let summary = if settings.enabled {
+        format!(
+            "已开启 · 延迟 {:.1} ms · CPU {:.1}%",
+            meter.latency_ms, meter.cpu_load_pct
+        )
+    } else {
+        "已关闭".to_string()
+    };
+
+    let header_toggle = div()
+        .id("audio-master-toggle")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w(px(0.))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, _, cx| shell.toggle_audio_master_open(cx)),
+        )
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(14.))
+            .text_color(p.muted),
+        )
+        .child(card_title("手机麦克风处理", p))
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.muted)
+                .child(summary),
+        );
+
     let toggle = Switch::new("audio-master-switch")
         .checked(settings.enabled)
         .on_click(cx.listener(|shell, _, _, cx| {
@@ -805,44 +922,27 @@ fn master_card(
             commit(shell, cx, |audio| audio.enabled = enabled);
         }));
 
-    let presets = segmented(
-        "audio-preset",
-        &[
-            ("meeting", "会议", settings.preset == AudioPreset::Meeting),
-            ("stream", "直播", settings.preset == AudioPreset::Stream),
-            ("quiet", "安静", settings.preset == AudioPreset::Quiet),
-            ("custom", "自定义", settings.preset == AudioPreset::Custom),
-        ],
-        p,
-        cx,
-        |shell, choice: &'static str, cx| {
-            let preset = match choice {
-                "stream" => AudioPreset::Stream,
-                "quiet" => AudioPreset::Quiet,
-                "custom" => AudioPreset::Custom,
-                _ => AudioPreset::Meeting,
-            };
-            shell.audio_eq31_drag = None;
-            shell.audio_eq31_dirty = false;
-            shell.audio_eq31_edit = None;
-            shell.audio_eq31_input = None;
-            commit(shell, cx, |audio| audio.apply_preset(preset));
-            shell.audio_sliders_dirty = true;
-        },
-    );
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .child(header_toggle)
+        .child(toggle);
+
+    if !open {
+        return card(p).v_flex().gap_3().child(header).into_any_element();
+    }
 
     card(p)
         .v_flex()
         .gap_3()
-        .child(card_title("手机麦克风处理", p))
+        .child(header)
+        .child(div().h(px(1.)).w_full().bg(p.line))
         .child(card_hint(
-            "默认关闭；开启后手机麦克风在写入虚拟麦前实时处理，关闭时零拷贝直通",
-            p,
-        ))
-        .child(setting_row(
-            "启用手机麦克风处理",
-            "仅作用于手机麦克风 → 虚拟麦克风链路",
-            toggle.into_any_element(),
+            "默认关闭；开启后手机麦克风在写入虚拟麦前实时处理，关闭时零拷贝直通（仅作用于手机麦克风 → 虚拟麦克风链路）",
             p,
         ))
         .child(
@@ -861,20 +961,509 @@ fn master_card(
                     p.ink_2,
                 )),
         )
-        .child(div().h(px(1.)).w_full().bg(p.line))
+        .into_any_element()
+}
+
+fn spectrum_freq_norm(freq_hz: f32) -> f32 {
+    let min_ln = 20.0f32.ln();
+    let max_ln = 20_000.0f32.ln();
+    ((freq_hz.clamp(20.0, 20_000.0).ln() - min_ln) / (max_ln - min_ln)).clamp(0.0, 1.0)
+}
+
+fn spectrum_slot(kind: Option<StageKind>) -> usize {
+    match kind {
+        None => 0,
+        Some(kind) => 1 + kind.index(),
+    }
+}
+
+fn spectrum_line_color(kind: Option<StageKind>, dark: bool) -> Hsla {
+    let hex = match (kind, dark) {
+        (None, false) => 0x6E6E73,
+        (None, true) => 0xA1A1AA,
+        (Some(StageKind::Hpf), false) => 0xD97706,
+        (Some(StageKind::Hpf), true) => 0xF59E0B,
+        (Some(StageKind::Denoise), false) => 0x0066CC,
+        (Some(StageKind::Denoise), true) => 0x409CFF,
+        (Some(StageKind::Agc), false) => 0x16A34A,
+        (Some(StageKind::Agc), true) => 0x34D399,
+        (Some(StageKind::Limiter), false) => 0xDC2626,
+        (Some(StageKind::Limiter), true) => 0xF87171,
+        (Some(StageKind::Gate), false) => 0x7C3AED,
+        (Some(StageKind::Gate), true) => 0xA78BFA,
+        (Some(StageKind::Expander), false) => 0x0D9488,
+        (Some(StageKind::Expander), true) => 0x2DD4BF,
+        (Some(StageKind::Eq3), false) => 0xDB2777,
+        (Some(StageKind::Eq3), true) => 0xF472B6,
+        (Some(StageKind::Eq31), false) => 0x4F46E5,
+        (Some(StageKind::Eq31), true) => 0x818CF8,
+        (Some(StageKind::Comp), false) => 0x0284C7,
+        (Some(StageKind::Comp), true) => 0x38BDF8,
+        (Some(StageKind::Upward), false) => 0x65A30D,
+        (Some(StageKind::Upward), true) => 0xA3E635,
+        (Some(StageKind::Polarity), false) => 0x9F1239,
+        (Some(StageKind::Polarity), true) => 0xFB7185,
+    };
+    rgb(hex).into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spectrum_legend_chip(
+    id: String,
+    label: String,
+    color: Hsla,
+    dashed: bool,
+    hidden: bool,
+    slot: usize,
+    p: &Palette,
+    cx: &mut Context<ShellView>,
+) -> gpui::AnyElement {
+    let swatch = if dashed {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .child(div().w(px(6.)).h(px(2.)).rounded_full().bg(color))
+            .child(div().w(px(4.)).h(px(2.)).rounded_full().bg(color))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(12.))
+            .h(px(2.5))
+            .rounded_full()
+            .bg(color)
+            .into_any_element()
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .py(px(3.))
+        .rounded_full()
+        .bg(if hidden { p.bg } else { p.fill })
+        .border_1()
+        .border_color(if hidden { p.line } else { color.opacity(0.45) })
+        .opacity(if hidden { 0.4 } else { 1.0 })
+        .cursor_pointer()
+        .hover(|s| s.bg(p.surface_3))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, _, cx| shell.toggle_audio_spectrum_line(slot, cx)),
+        )
+        .child(swatch)
         .child(
             div()
-                .v_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(TEXT_BODY))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child("预设"),
-                )
-                .child(presets),
+                .text_size(px(TEXT_BADGE))
+                .text_color(if hidden { p.muted } else { p.ink })
+                .child(label),
         )
         .into_any_element()
+}
+
+fn active_stage_count(
+    settings: &AudioSettings,
+    debug: &palmpad_audio::AudioDebugSnapshot,
+) -> usize {
+    settings
+        .chain
+        .iter()
+        .copied()
+        .filter(|&kind| {
+            settings.stage_enabled(kind)
+                && !debug
+                    .stages
+                    .iter()
+                    .any(|stage| stage.kind == kind && stage.bypassed)
+        })
+        .count()
+}
+
+fn spectrum_card(
+    shell: &ShellView,
+    cx: &mut Context<ShellView>,
+    settings: &AudioSettings,
+    meter: &palmpad_audio::AudioMeterSnapshot,
+    debug: &palmpad_audio::AudioDebugSnapshot,
+    p: &Palette,
+) -> gpui::AnyElement {
+    let open = shell.audio_spectrum_open;
+    let spec_enabled = shell.audio_spectrum_enabled;
+    let node_count = if open && spec_enabled && settings.enabled {
+        meter.stage_spectra.len()
+    } else {
+        active_stage_count(settings, debug)
+    };
+    let summary = if !spec_enabled {
+        "已关闭".to_string()
+    } else if !settings.enabled {
+        "已开启 · 等待总开关开启".to_string()
+    } else {
+        format!("原音 + {node_count} 节点（共 {} 条）", node_count + 1)
+    };
+
+    let header_toggle = div()
+        .id("audio-spectrum-toggle")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w(px(0.))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, _, cx| shell.toggle_audio_spectrum_open(cx)),
+        )
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(14.))
+            .text_color(p.muted),
+        )
+        .child(card_title("实时频谱对比", p))
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.muted)
+                .child(summary),
+        );
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .child(header_toggle)
+        .child(
+            Switch::new("audio-spectrum-switch")
+                .checked(spec_enabled)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.set_audio_spectrum_enabled(!shell.audio_spectrum_enabled, cx);
+                })),
+        );
+
+    if !open {
+        return card(p).v_flex().gap_3().child(header).into_any_element();
+    }
+
+    let mut body = card(p)
+        .v_flex()
+        .gap_3()
+        .child(header)
+        .child(div().h(px(1.)).w_full().bg(p.line))
+        .child(card_hint(
+            "仅在开启且展开时于内存中实时计算频谱，不写磁盘；关闭或折叠后停止采集与 FFT 计算。点击图例可单独显隐",
+            p,
+        ));
+
+    if !spec_enabled {
+        return body
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(RADIUS_MD))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_size(px(TEXT_HINT))
+                    .text_color(p.muted)
+                    .child("实时频谱采集已关闭，打开右上角开关后即可实时对比原音与各节点频谱"),
+            )
+            .into_any_element();
+    }
+
+    let dark = matches!(
+        gpui_kit::component::theme::Theme::global(cx).mode,
+        gpui_kit::component::theme::ThemeMode::Dark
+    );
+    let level_pill = if !settings.enabled {
+        div().into_any_element()
+    } else if meter.input_rms > 1e-4 || meter.output_rms > 1e-4 {
+        let in_db = 20.0 * meter.input_rms.max(1e-5).log10();
+        let out_db = 20.0 * meter.output_rms.max(1e-5).log10();
+        pill(
+            format!("输入 {in_db:+.0} → 输出 {out_db:+.0} dBFS"),
+            p.fill,
+            p.ink_2,
+        )
+        .into_any_element()
+    } else {
+        pill("等待手机麦克风音频", p.fill, p.muted).into_any_element()
+    };
+
+    let raw_color = spectrum_line_color(None, dark);
+    let mut legend = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.));
+    let mut any_hidden = false;
+    if settings.enabled {
+        let raw_hidden = shell.audio_spectrum_hidden[0];
+        any_hidden |= raw_hidden;
+        legend = legend.child(spectrum_legend_chip(
+            "audio-spec-legend-raw".to_string(),
+            "原音".to_string(),
+            raw_color,
+            true,
+            raw_hidden,
+            0,
+            p,
+            cx,
+        ));
+        for (i, stage) in meter.stage_spectra.iter().enumerate() {
+            let slot = spectrum_slot(Some(stage.kind));
+            let hidden = shell.audio_spectrum_hidden[slot];
+            any_hidden |= hidden;
+            legend = legend.child(spectrum_legend_chip(
+                format!("audio-spec-legend-{}", stage.kind.as_str()),
+                format!("{} {}", i + 1, stage_title(stage.kind)),
+                spectrum_line_color(Some(stage.kind), dark),
+                false,
+                hidden,
+                slot,
+                p,
+                cx,
+            ));
+        }
+        if any_hidden {
+            legend = legend.child(
+                div()
+                    .id("audio-spec-legend-reset")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(p.accent_soft)
+                    .text_size(px(TEXT_BADGE))
+                    .text_color(p.accent_text)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _, cx| shell.show_all_audio_spectrum_lines(cx)),
+                    )
+                    .child("全部显示"),
+            );
+        }
+    }
+
+    let mut curves: Vec<(Hsla, f32, bool, [f32; palmpad_audio::meter::SPECTRUM_BINS])> =
+        Vec::with_capacity(1 + node_count);
+    if settings.enabled {
+        if !shell.audio_spectrum_hidden[0] {
+            curves.push((raw_color, 1.6, true, shell.audio_spectrum_display[0]));
+        }
+        for (i, stage) in meter.stage_spectra.iter().enumerate() {
+            let slot = spectrum_slot(Some(stage.kind));
+            if shell.audio_spectrum_hidden[slot] {
+                continue;
+            }
+            let primary = stage.kind == StageKind::Denoise || i + 1 == node_count;
+            let width = if primary { 2.1 } else { 1.6 };
+            curves.push((
+                spectrum_line_color(Some(stage.kind), dark),
+                width,
+                false,
+                shell.audio_spectrum_display[slot],
+            ));
+        }
+    }
+
+    let grid_color = p.line;
+    let plot_canvas = gpui::canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0 = f32::from(bounds.origin.x);
+            let y0 = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 2.0 || h <= 2.0 {
+                return;
+            }
+
+            // Grid lines (4 dB levels + 9 logarithmic frequency marks).
+            let mut grid = PathBuilder::stroke(px(1.0));
+            for i in 0..SPECTRUM_DB_TICKS.len() {
+                let y = y0 + (i as f32 / (SPECTRUM_DB_TICKS.len() - 1) as f32) * h;
+                grid.move_to(point(px(x0), px(y)));
+                grid.line_to(point(px(x0 + w), px(y)));
+            }
+            for &freq in &SPECTRUM_FREQ_TICKS {
+                let x = x0 + spectrum_freq_norm(freq) * w;
+                grid.move_to(point(px(x), px(y0)));
+                grid.line_to(point(px(x), px(y0 + h)));
+            }
+            if let Ok(path) = grid.build() {
+                window.paint_path(path, grid_color);
+            }
+
+            let bins_len = palmpad_audio::meter::SPECTRUM_BINS;
+            if bins_len < 2 {
+                return;
+            }
+            for (color, width, is_raw, bins) in &curves {
+                let x_at = |idx: usize| x0 + (idx as f32 / (bins_len - 1) as f32) * w;
+                let y_at = |val: f32| {
+                    let v = if val.is_finite() {
+                        val.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    y0 + (1.0 - v) * h
+                };
+                if *is_raw {
+                    let mut fill = PathBuilder::fill();
+                    fill.move_to(point(px(x0), px(y0 + h)));
+                    for (idx, &val) in bins.iter().enumerate() {
+                        fill.line_to(point(px(x_at(idx)), px(y_at(val))));
+                    }
+                    fill.line_to(point(px(x0 + w), px(y0 + h)));
+                    fill.close();
+                    if let Ok(path) = fill.build() {
+                        window.paint_path(path, color.opacity(0.08));
+                    }
+                }
+                let mut stroke = PathBuilder::stroke(px(*width));
+                if *is_raw {
+                    stroke = stroke.dash_array(&[px(5.0), px(3.0)]);
+                }
+                stroke.move_to(point(px(x_at(0)), px(y_at(bins[0]))));
+                for (idx, &val) in bins.iter().enumerate().skip(1) {
+                    stroke.line_to(point(px(x_at(idx)), px(y_at(val))));
+                }
+                if let Ok(path) = stroke.build() {
+                    window.paint_path(path, *color);
+                }
+            }
+        },
+    )
+    .size_full();
+
+    let mut plot_area = div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(SPECTRUM_CHART_HEIGHT))
+        .child(plot_canvas);
+    if !settings.enabled {
+        plot_area = plot_area.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.muted)
+                .child("开启「启用手机麦克风处理」后实时对比原音与各节点频谱"),
+        );
+    }
+
+    let y_axis = div()
+        .w(px(36.))
+        .h(px(SPECTRUM_CHART_HEIGHT))
+        .v_flex()
+        .justify_between()
+        .items_end()
+        .pr(px(6.))
+        .children(SPECTRUM_DB_TICKS.iter().map(|&db| {
+            div()
+                .text_size(px(TEXT_BADGE))
+                .text_color(p.muted)
+                .child(format!("{db:.0}"))
+        }));
+
+    let mut x_axis = div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(18.))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .text_size(px(TEXT_BADGE))
+                .text_color(p.muted)
+                .child("20"),
+        )
+        .child(
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .text_size(px(TEXT_BADGE))
+                .text_color(p.muted)
+                .child("20k Hz"),
+        );
+    for &freq in &SPECTRUM_FREQ_TICKS {
+        x_axis = x_axis.child(
+            div()
+                .absolute()
+                .left(relative(spectrum_freq_norm(freq)))
+                .top_0()
+                .w(px(36.))
+                .ml(px(-18.))
+                .flex()
+                .justify_center()
+                .text_size(px(TEXT_BADGE))
+                .text_color(p.muted)
+                .child(eq31_freq_label(freq)),
+        );
+    }
+
+    if settings.enabled {
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(legend)
+                .child(level_pill),
+        );
+    }
+    body.child(
+        div()
+            .v_flex()
+            .gap_1()
+            .w_full()
+            .rounded(px(RADIUS_MD))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.line)
+            .p(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .child(y_axis)
+                    .child(plot_area),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .child(div().w(px(36.)))
+                    .child(x_axis),
+            ),
+    )
+    .into_any_element()
 }
 
 fn bypass_warning(
@@ -898,10 +1487,12 @@ fn bypass_warning(
 }
 
 fn recording_card(
+    shell: &ShellView,
     cx: &mut Context<ShellView>,
     status: &palmpad_audio::record::RecordingStatus,
     p: &Palette,
 ) -> gpui::AnyElement {
+    let open = shell.audio_recording_open;
     let toggle = Switch::new("audio-record-switch")
         .checked(status.armed)
         .on_click(cx.listener(|shell, _, _, cx| {
@@ -912,6 +1503,7 @@ fn recording_card(
                 desktop.audio_engine().recording_status()
             };
             shell.audio_recording = status;
+            shell.audio_recording_open = armed;
             cx.notify();
         }));
 
@@ -941,6 +1533,50 @@ fn recording_card(
         "已关闭".to_owned()
     };
 
+    let header_toggle = div()
+        .id("audio-record-toggle")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w(px(0.))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, _, cx| shell.toggle_audio_recording_open(cx)),
+        )
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(14.))
+            .text_color(p.muted),
+        )
+        .child(card_title("链路录音", p))
+        .child(
+            div()
+                .text_size(px(TEXT_HINT))
+                .text_color(p.muted)
+                .child(state.clone()),
+        );
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .child(header_toggle)
+        .child(toggle);
+
+    if !open {
+        return card(p).v_flex().gap_3().child(header).into_any_element();
+    }
+
     let saved = status
         .session_dir
         .as_ref()
@@ -966,15 +1602,10 @@ fn recording_card(
     let mut card_view = card(p)
         .v_flex()
         .gap_3()
-        .child(card_title("链路录音", p))
+        .child(header)
+        .child(div().h(px(1.)).w_full().bg(p.line))
         .child(card_hint(
             "桌面端专用，需开启“启用手机麦克风处理”：每条手机麦克风流使用一个时间目录，开关录音会在同一目录内新增分段；保存 raw、实际启用并执行的节点和最终输出，停用或旁路的节点不生成文件",
-            p,
-        ))
-        .child(setting_row(
-            "启用链路录音",
-            "打开后等待下一条手机麦克风流自动开始",
-            toggle.into_any_element(),
             p,
         ))
         .child(pill(state, p.fill, p.ink_2))
@@ -1020,6 +1651,32 @@ fn chain_card(
     debug: &palmpad_audio::AudioDebugSnapshot,
     p: &Palette,
 ) -> gpui::AnyElement {
+    let presets = segmented(
+        "audio-preset",
+        &[
+            ("meeting", "会议", settings.preset == AudioPreset::Meeting),
+            ("stream", "直播", settings.preset == AudioPreset::Stream),
+            ("quiet", "安静", settings.preset == AudioPreset::Quiet),
+            ("custom", "自定义", settings.preset == AudioPreset::Custom),
+        ],
+        p,
+        cx,
+        |shell, choice: &'static str, cx| {
+            let preset = match choice {
+                "stream" => AudioPreset::Stream,
+                "quiet" => AudioPreset::Quiet,
+                "custom" => AudioPreset::Custom,
+                _ => AudioPreset::Meeting,
+            };
+            shell.audio_eq31_drag = None;
+            shell.audio_eq31_dirty = false;
+            shell.audio_eq31_edit = None;
+            shell.audio_eq31_input = None;
+            commit(shell, cx, |audio| audio.apply_preset(preset));
+            shell.audio_sliders_dirty = true;
+        },
+    );
+
     let total = settings.chain.len();
     let mut list = div().v_flex().gap_2();
     for (index, &kind) in settings.chain.iter().enumerate() {
@@ -1033,6 +1690,19 @@ fn chain_card(
             "按列表顺序实时处理；拖动左侧手柄或点击 ↑ ↓ 调整顺序，点击标题展开参数",
             p,
         ))
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child("预设"),
+                )
+                .child(presets),
+        )
+        .child(div().h(px(1.)).w_full().bg(p.line))
         .child(list)
         .into_any_element()
 }
@@ -1357,6 +2027,7 @@ fn stage_params(
             .child(bypass_warning(debug, kind, p)),
         StageKind::Denoise => {
             let hq_available = palmpad_audio::DFN_AVAILABLE;
+            let hq_active = hq_available && settings.denoise.high_quality;
             let hq_switch = Switch::new("audio-denoise-hq")
                 .checked(settings.denoise.high_quality)
                 .disabled(!hq_available)
@@ -1368,23 +2039,21 @@ fn stage_params(
                     });
                 }));
             let hq_hint = if hq_available {
-                "DeepFilterNet3 纯 Rust 推理；优先读取 <data_dir>/models/DeepFilterNet3，缺失时使用内置模型，超出时间预算自动回退 nnnoiseless"
+                "DeepFilterNet3 纯 Rust 离线推理（30 ms）；后台异步加载，优先读取本地模型，缺失时使用内置模型，连续超时自动回退 nnnoiseless"
             } else {
                 "当前构建未启用 dfn 特性，始终使用 nnnoiseless 离线模型"
             };
-            div()
-                .v_flex()
-                .gap_3()
-                .child(slider_row(
-                    "降噪强度",
-                    format!("{:.0}%", settings.denoise.strength * 100.0),
-                    &s.denoise_strength,
-                    "0%",
-                    "100%",
-                    cx,
-                    p,
-                ))
-                .child(slider_row(
+            let mut body = div().v_flex().gap_3().child(slider_row(
+                "降噪强度",
+                format!("{:.0}%", settings.denoise.strength * 100.0),
+                &s.denoise_strength,
+                "0%",
+                "100%",
+                cx,
+                p,
+            ));
+            if !hq_active {
+                body = body.child(slider_row(
                     "底噪保留",
                     format!("{:.0}%", settings.denoise.floor_preserve * 100.0),
                     &s.denoise_floor,
@@ -1392,26 +2061,135 @@ fn stage_params(
                     "100%",
                     cx,
                     p,
-                ))
-                .child(setting_row(
-                    "高质量降噪（DeepFilterNet3）",
-                    hq_hint,
-                    hq_switch.into_any_element(),
-                    p,
-                ))
-                .when(hq_available, |body| {
-                    body.child(hint_line(
-                        &format!(
-                            "本地模型目录：{}（放入 config.ini / enc.onnx / erb_dec.onnx / df_dec.onnx 后保存任意音频设置即生效）",
-                            crate::runtime::data_dir()
-                                .join("models")
-                                .join("DeepFilterNet3")
-                                .display()
-                        ),
+                ));
+            }
+            body = body.child(setting_row(
+                "高质量降噪（DeepFilterNet3）",
+                hq_hint,
+                hq_switch.into_any_element(),
+                p,
+            ));
+            if hq_active {
+                let dfn_status = if matches!(
+                    shell.audio_meter.dfn_status,
+                    palmpad_audio::DfnStatus::Active | palmpad_audio::DfnStatus::Loading
+                ) {
+                    shell.audio_meter.dfn_status
+                } else {
+                    debug.denoise.status
+                };
+                let source_label = match debug.denoise.model_source {
+                    palmpad_audio::DfnModelSource::Local => "本地模型",
+                    palmpad_audio::DfnModelSource::Embedded => "内置模型",
+                    palmpad_audio::DfnModelSource::None => "待加载",
+                };
+                let lsnr_suffix = shell
+                    .audio_meter
+                    .dfn_lsnr_db
+                    .or(debug.denoise.last_lsnr_db)
+                    .map(|db| format!(" · LSNR {db:+.0} dB"))
+                    .unwrap_or_default();
+                let status_row = match dfn_status {
+                    palmpad_audio::DfnStatus::Loading => div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(pill(
+                            "正在后台加载 DeepFilterNet3 模型…".to_string(),
+                            p.accent_soft,
+                            p.accent_text,
+                        ))
+                        .into_any_element(),
+                    palmpad_audio::DfnStatus::Active => div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(pill(
+                            format!("DeepFilterNet3 运行中 · {source_label} · 30 ms{lsnr_suffix}"),
+                            p.ok_soft,
+                            p.ok,
+                        ))
+                        .into_any_element(),
+                    palmpad_audio::DfnStatus::Fallback | palmpad_audio::DfnStatus::Error => {
+                        let reason = debug
+                            .denoise
+                            .fallback_reason
+                            .as_deref()
+                            .unwrap_or("已自动回退 nnnoiseless");
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(pill(
+                                format!("已回退 nnnoiseless：{reason}"),
+                                p.warn_soft,
+                                p.warn,
+                            ))
+                            .child(
+                                Button::new("audio-denoise-dfn-retry")
+                                    .label("重试 DeepFilterNet3")
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.retry_audio_dfn(cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+                    _ => div().into_any_element(),
+                };
+                let atten_label = if settings.denoise.dfn_atten_lim_db >= 99.5 {
+                    "不限制".to_string()
+                } else {
+                    format!("{:.0} dB", settings.denoise.dfn_atten_lim_db)
+                };
+                let pf_label = if settings.denoise.dfn_post_filter_beta < 0.001 {
+                    "关闭".to_string()
+                } else {
+                    format!("{:.2}", settings.denoise.dfn_post_filter_beta)
+                };
+                body = body
+                    .child(status_row)
+                    .child(slider_row(
+                        "衰减上限",
+                        atten_label,
+                        &s.denoise_dfn_atten_lim,
+                        "6 dB",
+                        "不限制",
+                        cx,
                         p,
                     ))
-                })
-                .child(bypass_warning(debug, kind, p))
+                    .child(slider_row(
+                        "后置滤波",
+                        pf_label,
+                        &s.denoise_dfn_pf_beta,
+                        "关闭",
+                        "0.05",
+                        cx,
+                        p,
+                    ))
+                    .child(hint_line(
+                        "DFN3 模式由「衰减上限」在频域保留底噪（不与底噪保留叠加）；轻度开启后置滤波（如 0.02）可抑制残余音乐噪声。",
+                        p,
+                    ));
+            }
+            if hq_available {
+                body = body.child(hint_line(
+                    &format!(
+                        "本地模型覆盖目录：{}（放入 config.ini / enc.onnx / erb_dec.onnx / df_dec.onnx 后保存任意音频设置即生效）",
+                        crate::runtime::data_dir()
+                            .join("models")
+                            .join("DeepFilterNet3")
+                            .display()
+                    ),
+                    p,
+                ));
+            }
+            body.child(bypass_warning(debug, kind, p))
         }
         StageKind::Eq3 => div()
             .v_flex()
@@ -1999,6 +2777,12 @@ impl ShellView {
         match store_audio_settings(&desktop.shell, audio.clone()) {
             Ok(()) => {
                 self.audio_settings = audio;
+                self.sync_audio_spectrum_capture(cx);
+                let meter = cx
+                    .global::<crate::app::DesktopApp>()
+                    .audio_engine()
+                    .meter_snapshot();
+                self.update_audio_meter(meter);
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("音频设置保存失败：{error}")),
@@ -2314,6 +3098,37 @@ mod tests {
         let mut custom = eq31_preset_gains("flat");
         custom[0] = 1.5;
         assert_eq!(eq31_active_preset(&custom), "custom");
+    }
+
+    #[test]
+    fn spectrum_freq_norm_matches_log_bounds() {
+        assert!((spectrum_freq_norm(20.0) - 0.0).abs() < 1e-5);
+        assert!((spectrum_freq_norm(20_000.0) - 1.0).abs() < 1e-5);
+        // Geometric midpoint of [20, 20000] is sqrt(400_000) ≈ 632.4555 Hz.
+        assert!((spectrum_freq_norm(632.4555) - 0.5).abs() < 1e-3);
+        assert!(spectrum_freq_norm(1_000.0) > spectrum_freq_norm(100.0));
+    }
+
+    #[test]
+    fn spectrum_slots_and_colors_cover_raw_and_every_stage() {
+        let mut seen = std::collections::HashSet::new();
+        let raw_slot = spectrum_slot(None);
+        assert!(raw_slot <= StageKind::COUNT);
+        assert!(seen.insert(raw_slot));
+        for dark in [false, true] {
+            let c = spectrum_line_color(None, dark);
+            assert!(c.a > 0.9);
+        }
+        for kind in StageKind::ALL {
+            let slot = spectrum_slot(Some(kind));
+            assert!(slot <= StageKind::COUNT);
+            assert!(seen.insert(slot), "duplicate spectrum slot for {kind:?}");
+            for dark in [false, true] {
+                let c = spectrum_line_color(Some(kind), dark);
+                assert!(c.a > 0.9);
+            }
+        }
+        assert_eq!(seen.len(), StageKind::COUNT + 1);
     }
 
     #[test]

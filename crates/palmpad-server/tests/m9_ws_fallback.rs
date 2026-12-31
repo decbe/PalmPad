@@ -973,3 +973,64 @@ async fn half_open_static_screen_idle_stops() {
     assert!(server.state.online_devices().is_empty());
     supervisor.abort();
 }
+
+#[cfg(feature = "audio")]
+#[tokio::test]
+async fn ws_mic_stop_releases_lease_when_mic_epoch_differs_from_ticket_epoch() {
+    let fake = FakeVirtualMic::ready();
+    let server = start_server(None, Some(Arc::new(fake.clone()))).await;
+    let keys = StaticKeypair::generate().unwrap();
+    let mut paired = pair(&server, &keys).await;
+    server
+        .state
+        .set_scopes(&paired.device_id, &["text".into(), "mic".into()])
+        .unwrap();
+
+    // Two sequential WS mic sessions ensure the global `mic_epoch` (incremented
+    // on both acquire and release) diverges from the media ticket `epoch`.
+    for round in 1..=2 {
+        send_lane(
+            &mut paired.ws,
+            &mut paired.tx,
+            &ControlMessage::MicStart(MicStart {
+                request_id: Some(format!("m-epoch-{round}")),
+            }),
+        )
+        .await;
+        let ticket = match recv_video_ticket(&mut paired.ws, &mut paired.rx).await {
+            ControlMessage::MicTicket(t) => t,
+            other => panic!("round {round}: expected mic_ticket, got {other:?}"),
+        };
+        let (mut media, _) = connect_async(media_url(&server.control_url, &ticket.ticket))
+            .await
+            .unwrap();
+        let sinks = wait_for_sinks(&fake, round).await;
+        assert!(
+            fake.active_epoch.lock().unwrap().is_some(),
+            "round {round}: active_epoch should be set while streaming"
+        );
+        send_lane(
+            &mut paired.ws,
+            &mut paired.tx,
+            &ControlMessage::MicStop(MicStop { request_id: None }),
+        )
+        .await;
+        let _ = media.close(None).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && (!sinks[round - 1].lock().unwrap().stopped
+                || fake.active_epoch.lock().unwrap().is_some())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sinks[round - 1].lock().unwrap().stopped,
+            "round {round}: sink should stop"
+        );
+        assert_eq!(
+            *fake.active_epoch.lock().unwrap(),
+            None,
+            "round {round}: release_mic must clear active_epoch using the ticket epoch"
+        );
+    }
+}

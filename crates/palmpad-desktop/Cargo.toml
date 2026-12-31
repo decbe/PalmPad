@@ -52,6 +52,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+default = ["dfn"]
+# Pure-Rust DeepFilterNet3 high-quality denoise engine (bundled model).
+dfn = ["palmpad-audio/dfn", "palmpad-server/dfn"]
+
 [[bin]]
 name = "palmpad-desktop"
 path = "src/main.rs"

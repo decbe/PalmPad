@@ -822,9 +822,10 @@ pub fn run() -> anyhow::Result<()> {
         })
         .detach();
 
-        // Independent lightweight 30 fps meter refresh: only pulls the audio
-        // snapshot when the window is visible, the engine is enabled and the
-        // user is on the Overview or Audio page.
+        // Independent lightweight 30 fps meter refresh: captures pre/post only
+        // on Overview, full per-stage spectra only while the Audio spectrum card
+        // is enabled and expanded, and drops Audio tab idle refresh to 1 Hz when
+        // the spectrum card is off or collapsed.
         let audio_shell_view = shell_view;
         let mut last_debug = std::time::Instant::now();
         cx.spawn(async move |cx| loop {
@@ -832,11 +833,24 @@ pub fn run() -> anyhow::Result<()> {
                 .timer(std::time::Duration::from_millis(33))
                 .await;
             cx.update(|cx| {
+                let (dfn_installed, dfn_loading) = cx
+                    .try_global::<DesktopApp>()
+                    .map(|desktop| {
+                        let installed = desktop.audio_engine().poll_dfn_loader();
+                        if installed {
+                            desktop.shell.app_state.broadcast_audio_fx_config();
+                        }
+                        (installed, desktop.audio_engine().is_dfn_loading())
+                    })
+                    .unwrap_or((false, false));
                 let (engine_ready, handle) = cx
                     .try_global::<DesktopApp>()
                     .map(|desktop| {
                         (
-                            desktop.main_window_visible && desktop.audio_engine().is_enabled(),
+                            desktop.main_window_visible
+                                && (desktop.audio_engine().is_enabled()
+                                    || dfn_installed
+                                    || dfn_loading),
                             desktop.main_window,
                         )
                     })
@@ -848,13 +862,45 @@ pub fn run() -> anyhow::Result<()> {
                             .unwrap_or(false)
                     });
                 if !visible {
+                    if let Some(desktop) = cx.try_global::<DesktopApp>() {
+                        desktop
+                            .audio_engine()
+                            .set_spectrum_capture(palmpad_audio::SpectrumCapture::Off);
+                    }
                     return;
                 }
                 let Some(view) = audio_shell_view(cx) else {
                     return;
                 };
-                let on_meter_tab = view.read(cx).tab;
-                if !matches!(on_meter_tab, Tab::Overview | Tab::Audio) {
+                let (tab, spec_enabled, spec_open) = {
+                    let shell = view.read(cx);
+                    (
+                        shell.tab,
+                        shell.audio_spectrum_enabled,
+                        shell.audio_spectrum_open,
+                    )
+                };
+                let engine_enabled = cx
+                    .try_global::<DesktopApp>()
+                    .is_some_and(|desktop| desktop.audio_engine().is_enabled());
+                let desired = crate::ui::views::shell::desired_audio_spectrum_capture(
+                    true,
+                    engine_enabled,
+                    tab,
+                    spec_enabled,
+                    spec_open,
+                );
+                if let Some(desktop) = cx.try_global::<DesktopApp>() {
+                    desktop.audio_engine().set_spectrum_capture(desired);
+                }
+                if !matches!(tab, Tab::Overview | Tab::Audio) {
+                    return;
+                }
+                let fast_refresh = desired != palmpad_audio::SpectrumCapture::Off
+                    || (tab == Tab::Audio && (dfn_loading || dfn_installed));
+                let debug_due =
+                    dfn_installed || last_debug.elapsed() >= std::time::Duration::from_secs(1);
+                if !fast_refresh && !debug_due {
                     return;
                 }
                 let meter = cx
@@ -867,9 +913,7 @@ pub fn run() -> anyhow::Result<()> {
                     .try_global::<DesktopApp>()
                     .map(|desktop| desktop.audio_engine().recording_status())
                     .unwrap_or_default();
-                let debug = if on_meter_tab == Tab::Audio
-                    && last_debug.elapsed() >= std::time::Duration::from_secs(1)
-                {
+                let debug = if tab == Tab::Audio && debug_due {
                     last_debug = std::time::Instant::now();
                     cx.try_global::<DesktopApp>()
                         .map(|desktop| desktop.audio_engine().debug_snapshot())
@@ -877,7 +921,7 @@ pub fn run() -> anyhow::Result<()> {
                     None
                 };
                 view.update(cx, |shell, cx| {
-                    shell.audio_meter = meter;
+                    shell.update_audio_meter(meter);
                     shell.audio_recording = recording;
                     if let Some(debug) = debug {
                         shell.audio_debug = debug;
@@ -1011,7 +1055,11 @@ fn install_main_window(main_handle: gpui::AnyWindowHandle, cx: &mut App) {
                     return true;
                 }
                 if window_ctl::hide_current(window) {
-                    cx.global_mut::<DesktopApp>().main_window_visible = false;
+                    let desktop = cx.global_mut::<DesktopApp>();
+                    desktop.main_window_visible = false;
+                    desktop
+                        .audio_engine()
+                        .set_spectrum_capture(palmpad_audio::SpectrumCapture::Off);
                     tracing::info!(
                         tray = tray_ready,
                         "console window hidden to background; relaunch PalmPad to restore it"

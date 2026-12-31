@@ -9,6 +9,8 @@ use crate::frame::HOP_SAMPLES;
 
 /// Default per-stage time budget in microseconds (8 ms).
 pub const STAGE_BUDGET_US: u64 = 8_000;
+/// Consecutive over-budget hops (50 ms at 10 ms/hop) before a stage is bypassed.
+pub const BUDGET_OVERRUN_LIMIT: u32 = 5;
 
 /// Every processing stage in the phone-mic chain. Variant order is the
 /// canonical signal-flow order (also the order of [`StageKind::ALL`]) and the
@@ -116,6 +118,7 @@ pub struct StageGuardState {
     pub max_us: u64,
     pub sample_count: u64,
     pub total_us: u64,
+    pub consecutive_overruns: u32,
 }
 
 impl StageGuardState {
@@ -138,6 +141,7 @@ impl StageGuardState {
     pub fn clear_bypass(&mut self) {
         self.bypassed = false;
         self.bypass_reason = None;
+        self.consecutive_overruns = 0;
     }
 }
 
@@ -157,10 +161,11 @@ impl HopGuard {
         }
     }
 
-    /// Run `stage` under the time-budget and error checks. The 8 ms budget is
-    /// wall-clock time measured on a non-realtime thread, so a single scheduler
-    /// hiccup can exceed it and bypass an otherwise healthy stage. Bypasses are
-    /// persistent (see [`StageGuardState::bypass`]).
+    /// Run `stage` under the time-budget and error checks. Errors and
+    /// non-finite outputs bypass immediately (restoring the denoiser input).
+    /// Because wall-clock timing runs on a non-realtime thread, budget
+    /// overruns only trip a persistent bypass after [`BUDGET_OVERRUN_LIMIT`]
+    /// consecutive hops.
     pub fn run(
         &mut self,
         stage: &mut dyn Stage,
@@ -185,14 +190,24 @@ impl HopGuard {
         let err = match result {
             Ok(()) => {
                 if restore_input && buf.iter().any(|s| !s.is_finite()) {
+                    state.consecutive_overruns = 0;
                     Some(StageError::NonFinite)
                 } else if us > self.budget_us {
-                    Some(StageError::BudgetExceeded(us))
+                    state.consecutive_overruns = state.consecutive_overruns.saturating_add(1);
+                    if state.consecutive_overruns >= BUDGET_OVERRUN_LIMIT {
+                        Some(StageError::BudgetExceeded(us))
+                    } else {
+                        None
+                    }
                 } else {
+                    state.consecutive_overruns = 0;
                     None
                 }
             }
-            Err(e) => Some(e),
+            Err(e) => {
+                state.consecutive_overruns = 0;
+                Some(e)
+            }
         };
 
         if let Some(e) = err {
@@ -259,5 +274,76 @@ mod tests {
         for (i, kind) in StageKind::ALL.iter().enumerate() {
             assert_eq!(kind.index(), i, "index mismatch for {kind:?}");
         }
+    }
+
+    struct SlowStage {
+        sleep_us: u64,
+    }
+
+    impl Stage for SlowStage {
+        fn kind(&self) -> StageKind {
+            StageKind::Hpf
+        }
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn latency_samples(&self) -> usize {
+            0
+        }
+        fn reset(&mut self) {}
+        fn process(
+            &mut self,
+            buf: &mut [f32; HOP_SAMPLES],
+            _aux: Option<&[f32; HOP_SAMPLES]>,
+        ) -> Result<(), StageError> {
+            if self.sleep_us > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(self.sleep_us));
+            }
+            buf.fill(0.5);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn single_budget_overrun_does_not_bypass() {
+        let mut guard = HopGuard::new();
+        guard.budget_us = 100;
+        let mut state = StageGuardState {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut buf = [0.1f32; HOP_SAMPLES];
+        let mut slow = SlowStage { sleep_us: 1_000 };
+        assert!(guard.run(&mut slow, &mut state, &mut buf, None).is_ok());
+        assert!(!state.bypassed);
+        assert_eq!(state.consecutive_overruns, 1);
+        assert!(buf.iter().all(|&s| s == 0.5));
+
+        let mut fast = SlowStage { sleep_us: 0 };
+        assert!(guard.run(&mut fast, &mut state, &mut buf, None).is_ok());
+        assert!(!state.bypassed);
+        assert_eq!(state.consecutive_overruns, 0);
+    }
+
+    #[test]
+    fn sustained_budget_overruns_trip_bypass() {
+        let mut guard = HopGuard::new();
+        guard.budget_us = 100;
+        let mut state = StageGuardState {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut buf = [0.1f32; HOP_SAMPLES];
+        let mut slow = SlowStage { sleep_us: 1_000 };
+        for hop in 1..BUDGET_OVERRUN_LIMIT {
+            assert!(guard.run(&mut slow, &mut state, &mut buf, None).is_ok());
+            assert!(!state.bypassed, "bypassed early on hop {hop}");
+            assert_eq!(state.consecutive_overruns, hop);
+        }
+        let err = guard.run(&mut slow, &mut state, &mut buf, None);
+        assert!(matches!(err, Err(StageError::BudgetExceeded(_))));
+        assert!(state.bypassed);
+        state.clear_bypass();
+        assert_eq!(state.consecutive_overruns, 0);
     }
 }

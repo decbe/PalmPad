@@ -251,6 +251,18 @@ pub struct ShellView {
     pub asr_saved: Option<palmpad_server::AsrApiConfig>,
     /// 30 fps audio meter snapshot (pulled by the lightweight timer in app.rs).
     pub audio_meter: palmpad_audio::AudioMeterSnapshot,
+    /// Smoothed per-line display spectra (slot 0 = raw, slot 1+idx = stage).
+    pub audio_spectrum_display: [[f32; palmpad_audio::meter::SPECTRUM_BINS]; StageKind::COUNT + 1],
+    /// Hidden toggle per spectrum line (slot 0 = raw, slot 1+idx = stage).
+    pub audio_spectrum_hidden: [bool; StageKind::COUNT + 1],
+    /// Whether the Audio page's real-time spectrum comparison is enabled.
+    pub audio_spectrum_enabled: bool,
+    /// Whether the Audio page's real-time spectrum comparison card is expanded.
+    pub audio_spectrum_open: bool,
+    /// Whether the Audio page's master, recording, and ASR cards are expanded.
+    pub audio_master_open: bool,
+    pub audio_recording_open: bool,
+    pub audio_asr_open: bool,
     /// Pipeline recorder state, refreshed by the same audio timer.
     pub audio_recording: palmpad_audio::record::RecordingStatus,
     /// Debug snapshot refreshed at most once per second on the Audio page.
@@ -325,6 +337,25 @@ pub fn store_magnifier_size(
     Ok(())
 }
 
+/// Determine which spectrum capture mode should be active for the current UI state.
+pub fn desired_audio_spectrum_capture(
+    window_visible: bool,
+    engine_enabled: bool,
+    tab: Tab,
+    spectrum_enabled: bool,
+    spectrum_open: bool,
+) -> palmpad_audio::SpectrumCapture {
+    if !window_visible || !engine_enabled {
+        palmpad_audio::SpectrumCapture::Off
+    } else if tab == Tab::Overview {
+        palmpad_audio::SpectrumCapture::PrePost
+    } else if tab == Tab::Audio && spectrum_enabled && spectrum_open {
+        palmpad_audio::SpectrumCapture::AllStages
+    } else {
+        palmpad_audio::SpectrumCapture::Off
+    }
+}
+
 /// Persist the audio settings and hot-reload the engine.
 pub fn store_audio_settings(
     shell: &crate::runtime::Shell,
@@ -389,6 +420,12 @@ impl ShellView {
             cx.subscribe(&entity, Self::on_audio_slider).detach();
         }
         let desktop = cx.global::<crate::app::DesktopApp>();
+        let audio_meter = palmpad_audio::AudioMeterSnapshot {
+            enabled: desktop.audio_engine().is_enabled(),
+            denoise_active: desktop.audio_engine().is_denoise_active(),
+            latency_ms: desktop.audio_engine().latency_ms(),
+            ..Default::default()
+        };
         Self {
             tab: Tab::Overview,
             theme_pref: ThemePref::Auto,
@@ -452,7 +489,15 @@ impl ShellView {
             asr_model: None,
             asr_language: None,
             asr_saved: None,
-            audio_meter: palmpad_audio::AudioMeterSnapshot::default(),
+            audio_meter,
+            audio_spectrum_display: [[0.0; palmpad_audio::meter::SPECTRUM_BINS];
+                StageKind::COUNT + 1],
+            audio_spectrum_hidden: [false; StageKind::COUNT + 1],
+            audio_spectrum_enabled: false,
+            audio_spectrum_open: false,
+            audio_master_open: false,
+            audio_recording_open: false,
+            audio_asr_open: false,
             audio_recording: palmpad_audio::record::RecordingStatus::default(),
             audio_debug: palmpad_audio::AudioDebugSnapshot::default(),
             audio_settings: audio,
@@ -465,6 +510,137 @@ impl ShellView {
             audio_eq31_input: None,
             audio_eq31_bar: crate::ui::views::audio::Eq31BarBounds::default(),
         }
+    }
+
+    /// Sync the audio engine's spectrum capture mode to the current window/tab/toggle state.
+    pub fn sync_audio_spectrum_capture(&self, cx: &Context<Self>) {
+        let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() else {
+            return;
+        };
+        let desired = desired_audio_spectrum_capture(
+            desktop.main_window_visible,
+            desktop.audio_engine().is_enabled(),
+            self.tab,
+            self.audio_spectrum_enabled,
+            self.audio_spectrum_open,
+        );
+        if desktop.audio_engine().spectrum_capture() != desired {
+            desktop.audio_engine().set_spectrum_capture(desired);
+        }
+    }
+
+    /// Enable or disable the Audio page's real-time spectrum comparison.
+    /// Enabling expands the card immediately; disabling collapses and stops capture.
+    pub fn set_audio_spectrum_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.audio_spectrum_enabled = enabled;
+        self.audio_spectrum_open = enabled;
+        if !enabled {
+            self.audio_spectrum_display =
+                [[0.0; palmpad_audio::meter::SPECTRUM_BINS]; StageKind::COUNT + 1];
+        }
+        self.sync_audio_spectrum_capture(cx);
+        if let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() {
+            let meter = desktop.audio_engine().meter_snapshot();
+            self.update_audio_meter(meter);
+        }
+        cx.notify();
+    }
+
+    /// Expand or collapse the Audio page's real-time spectrum card.
+    /// Collapsing clears display buffers and halts spectrum capture/FFT.
+    pub fn toggle_audio_spectrum_open(&mut self, cx: &mut Context<Self>) {
+        self.audio_spectrum_open = !self.audio_spectrum_open;
+        if !self.audio_spectrum_open {
+            self.audio_spectrum_display =
+                [[0.0; palmpad_audio::meter::SPECTRUM_BINS]; StageKind::COUNT + 1];
+        }
+        self.sync_audio_spectrum_capture(cx);
+        if self.audio_spectrum_open && self.audio_spectrum_enabled {
+            if let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() {
+                let meter = desktop.audio_engine().meter_snapshot();
+                self.update_audio_meter(meter);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_audio_master_open(&mut self, cx: &mut Context<Self>) {
+        self.audio_master_open = !self.audio_master_open;
+        cx.notify();
+    }
+
+    pub fn toggle_audio_recording_open(&mut self, cx: &mut Context<Self>) {
+        self.audio_recording_open = !self.audio_recording_open;
+        cx.notify();
+    }
+
+    pub fn toggle_audio_asr_open(&mut self, cx: &mut Context<Self>) {
+        self.audio_asr_open = !self.audio_asr_open;
+        cx.notify();
+    }
+
+    /// Smooth and store the latest meter snapshot for the multi-stage spectrum chart.
+    pub fn update_audio_meter(&mut self, meter: palmpad_audio::AudioMeterSnapshot) {
+        let hide_spectra = !meter.enabled
+            || (self.tab == Tab::Audio
+                && (!self.audio_spectrum_enabled || !self.audio_spectrum_open));
+        if hide_spectra {
+            self.audio_spectrum_display =
+                [[0.0; palmpad_audio::meter::SPECTRUM_BINS]; StageKind::COUNT + 1];
+            self.audio_meter = meter;
+            return;
+        }
+        let smooth_slot = |dst: &mut [f32; palmpad_audio::meter::SPECTRUM_BINS], src: &[f32]| {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                let target = if s.is_finite() {
+                    s.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let alpha = if target > *d { 0.65 } else { 0.28 };
+                let next = *d + (target - *d) * alpha;
+                *d = if next < 0.001 { 0.0 } else { next };
+            }
+        };
+        smooth_slot(&mut self.audio_spectrum_display[0], &meter.spectrum_pre);
+        let mut active = [false; StageKind::COUNT];
+        for stage in &meter.stage_spectra {
+            let idx = stage.kind.index();
+            active[idx] = true;
+            smooth_slot(&mut self.audio_spectrum_display[1 + idx], &stage.bins);
+        }
+        for (idx, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                self.audio_spectrum_display[1 + idx] = [0.0; palmpad_audio::meter::SPECTRUM_BINS];
+            }
+        }
+        self.audio_meter = meter;
+    }
+
+    pub fn toggle_audio_spectrum_line(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if let Some(hidden) = self.audio_spectrum_hidden.get_mut(slot) {
+            *hidden = !*hidden;
+            cx.notify();
+        }
+    }
+
+    pub fn show_all_audio_spectrum_lines(&mut self, cx: &mut Context<Self>) {
+        self.audio_spectrum_hidden.fill(false);
+        cx.notify();
+    }
+
+    /// Clear a DeepFilterNet3 fallback/error state and retry loading/resetting.
+    pub fn retry_audio_dfn(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() else {
+            return;
+        };
+        desktop.audio_engine().retry_dfn();
+        desktop.shell.app_state.broadcast_audio_fx_config();
+        let meter = desktop.audio_engine().meter_snapshot();
+        let debug = desktop.audio_engine().debug_snapshot();
+        self.update_audio_meter(meter);
+        self.audio_debug = debug;
+        cx.notify();
     }
 
     /// Change the history retention limit; 0 turns history off and clears.
@@ -753,6 +929,7 @@ impl ShellView {
     pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
+            self.sync_audio_spectrum_capture(cx);
             cx.notify();
         }
     }

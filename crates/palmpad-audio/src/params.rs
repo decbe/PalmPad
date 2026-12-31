@@ -68,23 +68,31 @@ pub struct DenoiseParams {
     /// Prefer the optional DeepFilterNet3 engine (`feature = "dfn"`). Ignored
     /// (falls back to nnnoiseless) when the feature is not compiled in.
     pub high_quality: bool,
+    /// DeepFilterNet3 native attenuation limit in dB (`6.0..=100.0`; `>= 100.0` unlimited).
+    pub dfn_atten_lim_db: f32,
+    /// DeepFilterNet3 post-filter beta (`0.0..=0.05`; `0.0` disabled).
+    pub dfn_post_filter_beta: f32,
 }
 
 impl Default for DenoiseParams {
     fn default() -> Self {
         Self {
             enabled: true,
-            strength: 0.85,
-            floor_preserve: 0.05,
+            strength: 1.0,
+            floor_preserve: 0.0,
             high_quality: false,
+            dfn_atten_lim_db: 100.0,
+            dfn_post_filter_beta: 0.0,
         }
     }
 }
 
 impl DenoiseParams {
     pub fn sanitized(mut self) -> Self {
-        self.strength = finite_or(self.strength, 0.85).clamp(0.0, 1.0);
-        self.floor_preserve = finite_or(self.floor_preserve, 0.05).clamp(0.0, 1.0);
+        self.strength = finite_or(self.strength, 1.0).clamp(0.0, 1.0);
+        self.floor_preserve = finite_or(self.floor_preserve, 0.0).clamp(0.0, 1.0);
+        self.dfn_atten_lim_db = finite_or(self.dfn_atten_lim_db, 100.0).clamp(6.0, 100.0);
+        self.dfn_post_filter_beta = finite_or(self.dfn_post_filter_beta, 0.0).clamp(0.0, 0.05);
         self
     }
 }
@@ -103,23 +111,23 @@ pub struct AgcParams {
 impl Default for AgcParams {
     fn default() -> Self {
         Self {
-            enabled: true,
-            target_dbfs: -18.0,
-            max_gain_db: 18.0,
-            attack_ms: 20.0,
-            release_ms: 300.0,
-            silence_gate_dbfs: -50.0,
+            enabled: false,
+            target_dbfs: -16.0,
+            max_gain_db: 12.0,
+            attack_ms: 30.0,
+            release_ms: 1200.0,
+            silence_gate_dbfs: -38.0,
         }
     }
 }
 
 impl AgcParams {
     pub fn sanitized(mut self) -> Self {
-        self.target_dbfs = finite_or(self.target_dbfs, -18.0).clamp(-36.0, -6.0);
-        self.max_gain_db = finite_or(self.max_gain_db, 18.0).clamp(0.0, 30.0);
-        self.attack_ms = finite_or(self.attack_ms, 20.0).clamp(1.0, 200.0);
-        self.release_ms = finite_or(self.release_ms, 300.0).clamp(20.0, 2000.0);
-        self.silence_gate_dbfs = finite_or(self.silence_gate_dbfs, -50.0).clamp(-80.0, -20.0);
+        self.target_dbfs = finite_or(self.target_dbfs, -16.0).clamp(-36.0, -6.0);
+        self.max_gain_db = finite_or(self.max_gain_db, 12.0).clamp(0.0, 30.0);
+        self.attack_ms = finite_or(self.attack_ms, 30.0).clamp(1.0, 200.0);
+        self.release_ms = finite_or(self.release_ms, 1200.0).clamp(20.0, 2000.0);
+        self.silence_gate_dbfs = finite_or(self.silence_gate_dbfs, -38.0).clamp(-80.0, -20.0);
         self
     }
 }
@@ -470,17 +478,20 @@ impl AudioSettings {
                 };
                 self.denoise = DenoiseParams {
                     enabled: true,
-                    strength: 0.85,
-                    floor_preserve: 0.05,
+                    strength: 1.0,
+                    floor_preserve: 0.0,
                     high_quality: false,
+                    dfn_atten_lim_db: 100.0,
+                    dfn_post_filter_beta: 0.0,
                 };
                 self.agc = AgcParams {
-                    enabled: true,
+                    enabled: false,
                     ..AgcParams::default()
                 };
                 self.limiter = LimiterParams {
                     enabled: true,
-                    ..LimiterParams::default()
+                    ceiling_dbfs: -1.0,
+                    release_ms: 50.0,
                 };
             }
             AudioPreset::Stream => {
@@ -490,19 +501,21 @@ impl AudioSettings {
                 };
                 self.denoise = DenoiseParams {
                     enabled: true,
-                    strength: 0.65,
-                    floor_preserve: 0.08,
+                    strength: 0.90,
+                    floor_preserve: 0.02,
                     high_quality: false,
+                    dfn_atten_lim_db: 24.0,
+                    dfn_post_filter_beta: 0.0,
                 };
                 self.agc = AgcParams {
                     enabled: true,
-                    target_dbfs: -16.0,
+                    target_dbfs: -14.0,
                     ..AgcParams::default()
                 };
                 self.limiter = LimiterParams {
                     enabled: true,
                     ceiling_dbfs: -0.5,
-                    ..LimiterParams::default()
+                    release_ms: 50.0,
                 };
             }
             AudioPreset::Quiet => {
@@ -512,9 +525,11 @@ impl AudioSettings {
                 };
                 self.denoise = DenoiseParams {
                     enabled: true,
-                    strength: 0.35,
-                    floor_preserve: 0.12,
+                    strength: 0.65,
+                    floor_preserve: 0.05,
                     high_quality: false,
+                    dfn_atten_lim_db: 18.0,
+                    dfn_post_filter_beta: 0.0,
                 };
                 self.agc = AgcParams {
                     enabled: false,
@@ -522,7 +537,8 @@ impl AudioSettings {
                 };
                 self.limiter = LimiterParams {
                     enabled: true,
-                    ..LimiterParams::default()
+                    ceiling_dbfs: -1.0,
+                    release_ms: 50.0,
                 };
             }
             AudioPreset::Custom => {}
@@ -543,6 +559,32 @@ impl AudioSettings {
         self.eq31 = self.eq31.sanitized();
         self.comp = self.comp.sanitized();
         self.upward = self.upward.sanitized();
+
+        // Migrate the exact legacy P1 default chain (and its auto-expanded
+        // 11-stage form) back to canonical order so Gate/Expander run before
+        // Denoise/AGC and Limiter stays last. Custom orders are untouched.
+        const LEGACY_P1_CHAIN: [StageKind; 4] = [
+            StageKind::Hpf,
+            StageKind::Denoise,
+            StageKind::Agc,
+            StageKind::Limiter,
+        ];
+        const LEGACY_P1_EXPANDED: [StageKind; StageKind::COUNT] = [
+            StageKind::Hpf,
+            StageKind::Denoise,
+            StageKind::Agc,
+            StageKind::Limiter,
+            StageKind::Polarity,
+            StageKind::Gate,
+            StageKind::Expander,
+            StageKind::Eq3,
+            StageKind::Eq31,
+            StageKind::Comp,
+            StageKind::Upward,
+        ];
+        if self.chain.as_slice() == LEGACY_P1_CHAIN || self.chain.as_slice() == LEGACY_P1_EXPANDED {
+            self.chain = StageKind::ALL.to_vec();
+        }
 
         let mut seen = [false; StageKind::COUNT];
         let mut chain = Vec::with_capacity(StageKind::COUNT);
@@ -634,6 +676,8 @@ pub struct AtomicHotParams {
     pub denoise_strength_bits: AtomicU32,
     pub denoise_floor_bits: AtomicU32,
     pub denoise_hq: AtomicBool,
+    pub denoise_dfn_atten_lim_bits: AtomicU32,
+    pub denoise_dfn_pf_beta_bits: AtomicU32,
     pub agc_enabled: AtomicBool,
     pub agc_target_bits: AtomicU32,
     pub agc_max_gain_bits: AtomicU32,
@@ -694,6 +738,10 @@ impl AtomicHotParams {
             denoise_strength_bits: AtomicU32::new(settings.denoise.strength.to_bits()),
             denoise_floor_bits: AtomicU32::new(settings.denoise.floor_preserve.to_bits()),
             denoise_hq: AtomicBool::new(settings.denoise.high_quality),
+            denoise_dfn_atten_lim_bits: AtomicU32::new(settings.denoise.dfn_atten_lim_db.to_bits()),
+            denoise_dfn_pf_beta_bits: AtomicU32::new(
+                settings.denoise.dfn_post_filter_beta.to_bits(),
+            ),
             agc_enabled: AtomicBool::new(settings.agc.enabled),
             agc_target_bits: AtomicU32::new(settings.agc.target_dbfs.to_bits()),
             agc_max_gain_bits: AtomicU32::new(settings.agc.max_gain_db.to_bits()),
@@ -760,6 +808,10 @@ impl AtomicHotParams {
             .store(s.denoise.floor_preserve.to_bits(), Ordering::Release);
         self.denoise_hq
             .store(s.denoise.high_quality, Ordering::Release);
+        self.denoise_dfn_atten_lim_bits
+            .store(s.denoise.dfn_atten_lim_db.to_bits(), Ordering::Release);
+        self.denoise_dfn_pf_beta_bits
+            .store(s.denoise.dfn_post_filter_beta.to_bits(), Ordering::Release);
         self.agc_enabled.store(s.agc.enabled, Ordering::Release);
         self.agc_target_bits
             .store(s.agc.target_dbfs.to_bits(), Ordering::Release);
@@ -889,6 +941,12 @@ impl AtomicHotParams {
                 strength: f32::from_bits(self.denoise_strength_bits.load(Ordering::Acquire)),
                 floor_preserve: f32::from_bits(self.denoise_floor_bits.load(Ordering::Acquire)),
                 high_quality: self.denoise_hq.load(Ordering::Acquire),
+                dfn_atten_lim_db: f32::from_bits(
+                    self.denoise_dfn_atten_lim_bits.load(Ordering::Acquire),
+                ),
+                dfn_post_filter_beta: f32::from_bits(
+                    self.denoise_dfn_pf_beta_bits.load(Ordering::Acquire),
+                ),
             },
             agc: AgcParams {
                 enabled: self.agc_enabled.load(Ordering::Acquire),
@@ -966,10 +1024,14 @@ mod tests {
         let mut settings = AudioSettings::default();
         settings.hpf.cutoff_hz = f32::NAN;
         settings.denoise.strength = 99.0;
+        settings.denoise.dfn_atten_lim_db = 1.0;
+        settings.denoise.dfn_post_filter_beta = 0.5;
         settings.chain = vec![StageKind::Agc, StageKind::Agc];
         let s = settings.sanitized();
         assert_eq!(s.hpf.cutoff_hz, 80.0);
         assert_eq!(s.denoise.strength, 1.0);
+        assert_eq!(s.denoise.dfn_atten_lim_db, 6.0);
+        assert_eq!(s.denoise.dfn_post_filter_beta, 0.05);
         assert_eq!(s.chain[0], StageKind::Agc);
         assert_eq!(s.chain.len(), StageKind::COUNT);
         for kind in StageKind::ALL {
@@ -1054,10 +1116,56 @@ mod tests {
         let slots = AtomicHotParams::new(&s);
         let loaded = slots.load();
         assert_eq!(loaded.hpf.cutoff_hz, 60.0);
-        assert_eq!(loaded.denoise.strength, 0.65);
-        assert_eq!(loaded.agc.target_dbfs, -16.0);
+        assert_eq!(loaded.denoise.strength, 0.90);
+        assert_eq!(loaded.denoise.floor_preserve, 0.02);
+        assert!(loaded.agc.enabled);
+        assert_eq!(loaded.agc.target_dbfs, -14.0);
         assert_eq!(loaded.limiter.ceiling_dbfs, -0.5);
         assert_eq!(loaded.chain, StageKind::ALL);
+    }
+
+    #[test]
+    fn sanitized_migrates_legacy_p1_chain_to_canonical_order() {
+        let legacy4 = AudioSettings {
+            chain: vec![
+                StageKind::Hpf,
+                StageKind::Denoise,
+                StageKind::Agc,
+                StageKind::Limiter,
+            ],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(legacy4.chain, StageKind::ALL.to_vec());
+
+        let legacy11 = AudioSettings {
+            chain: vec![
+                StageKind::Hpf,
+                StageKind::Denoise,
+                StageKind::Agc,
+                StageKind::Limiter,
+                StageKind::Polarity,
+                StageKind::Gate,
+                StageKind::Expander,
+                StageKind::Eq3,
+                StageKind::Eq31,
+                StageKind::Comp,
+                StageKind::Upward,
+            ],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(legacy11.chain, StageKind::ALL.to_vec());
+
+        let custom = AudioSettings {
+            chain: vec![StageKind::Comp, StageKind::Hpf, StageKind::Limiter],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(
+            &custom.chain[..3],
+            [StageKind::Comp, StageKind::Hpf, StageKind::Limiter]
+        );
     }
 
     #[test]
@@ -1122,6 +1230,8 @@ mod tests {
         s.eq31.high_cut_enabled = true;
         s.eq31.high_cut_hz = 7_000.0;
         s.denoise.high_quality = true;
+        s.denoise.dfn_atten_lim_db = 24.0;
+        s.denoise.dfn_post_filter_beta = 0.02;
         s.chain = vec![StageKind::Eq31, StageKind::Comp, StageKind::Polarity];
         let sanitized = s.clone().sanitized();
         let slots = AtomicHotParams::new(&s);

@@ -1236,20 +1236,9 @@ mod tests {
         assert!(!settings.audio.comp.enabled);
         assert!(!settings.audio.upward.enabled);
         assert!(!settings.audio.denoise.high_quality);
-        // The saved P1 order is preserved and missing kinds are appended.
-        assert_eq!(
-            &settings.audio.chain[..4],
-            &[
-                StageKind::Hpf,
-                StageKind::Denoise,
-                StageKind::Agc,
-                StageKind::Limiter
-            ]
-        );
-        assert_eq!(settings.audio.chain.len(), StageKind::COUNT);
-        for kind in StageKind::ALL {
-            assert!(settings.audio.chain.contains(&kind), "missing {kind:?}");
-        }
+        // The exact legacy P1 default chain migrates back to canonical order
+        // so Gate/Expander run before Denoise/AGC and Limiter stays last.
+        assert_eq!(settings.audio.chain, StageKind::ALL.to_vec());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -685,12 +685,12 @@ async fn stream_mic(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "ws microphone setup failed");
-                    if let Some(owner) = owner_epoch.take() {
+                    if owner_epoch.take().is_some() {
                         state.release_mic(
                             &device.id,
                             generation,
                             crate::state::MicTransport::Ws,
-                            owner,
+                            epoch,
                         );
                     }
                     metrics
@@ -860,12 +860,12 @@ async fn stream_mic(
             sink.stop();
         }
         #[cfg(feature = "audio")]
-        if let Some(owner) = owner_epoch.take() {
+        if owner_epoch.take().is_some() {
             state.release_mic(
                 &device.id,
                 generation,
                 crate::state::MicTransport::Ws,
-                owner,
+                epoch,
             );
         }
         metrics
