@@ -257,6 +257,25 @@ impl DenoiseStage {
         prev
     }
 
+    /// Remove the currently installed DeepFilterNet3 engine and return it so
+    /// the caller can drop it outside the DSP lock.
+    #[cfg(feature = "dfn")]
+    pub fn unload_dfn(&mut self) -> Option<crate::dfn::DfnEngine> {
+        let prev = self.dfn.take();
+        self.using_dfn = false;
+        self.dfn_failed = false;
+        self.dfn_fallback_reason = None;
+        self.dfn_consecutive_overruns = 0;
+        self.last_lsnr_db = None;
+        self.last_vad_prob = None;
+        self.dry_delay.clear();
+        self.dry_delay_pos = 0;
+        self.nn_dry_delay.fill(0.0);
+        self.first_frame = true;
+        self.crossfade_pending = true;
+        prev
+    }
+
     /// Clear a previous fallback state and re-arm DeepFilterNet3 using the
     /// already-loaded engine (fast template clone reset). Returns whether an
     /// engine is currently loaded.
@@ -704,7 +723,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(stage.latency_samples(), HOP_SAMPLES);
-        let engine = crate::dfn::DfnEngine::load(None).expect("embedded DeepFilterNet3 model");
+        let engine = crate::dfn::DfnEngine::load_for_tests().expect("test DeepFilterNet3 model");
         let delay = engine.delay_samples();
         assert_eq!(delay, 1440, "DeepFilterNet3 has 30 ms latency at 48 kHz");
         assert!(stage.install_dfn(engine).is_none());
@@ -725,7 +744,7 @@ mod tests {
             high_quality: true,
             ..Default::default()
         });
-        let engine = crate::dfn::DfnEngine::load(None).expect("embedded DeepFilterNet3 model");
+        let engine = crate::dfn::DfnEngine::load_for_tests().expect("test DeepFilterNet3 model");
         let delay = engine.delay_samples();
         assert_eq!(delay, 3 * HOP_SAMPLES);
         stage.install_dfn(engine);
@@ -752,7 +771,7 @@ mod tests {
             high_quality: true,
             ..Default::default()
         });
-        let engine = crate::dfn::DfnEngine::load(None).expect("embedded DeepFilterNet3 model");
+        let engine = crate::dfn::DfnEngine::load_for_tests().expect("test DeepFilterNet3 model");
         stage.install_dfn(engine);
         stage.dfn_budget_us = 0;
 
@@ -789,7 +808,7 @@ mod tests {
             high_quality: true,
             ..Default::default()
         });
-        let engine = crate::dfn::DfnEngine::load(None).expect("embedded DeepFilterNet3 model");
+        let engine = crate::dfn::DfnEngine::load_for_tests().expect("test DeepFilterNet3 model");
         stage.install_dfn(engine);
 
         let mut buf = [0.0f32; HOP_SAMPLES];
@@ -834,7 +853,7 @@ mod tests {
             high_quality: false,
             ..Default::default()
         });
-        let engine = crate::dfn::DfnEngine::load(None).expect("embedded DeepFilterNet3 model");
+        let engine = crate::dfn::DfnEngine::load_for_tests().expect("test DeepFilterNet3 model");
         let make_hop = |hop: usize| -> [f32; HOP_SAMPLES] {
             std::array::from_fn(|i| {
                 let t = (hop * HOP_SAMPLES + i) as f32 / crate::frame::SAMPLE_RATE as f32;

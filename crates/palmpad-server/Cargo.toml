@@ -34,6 +34,10 @@ x509-parser = { version = "0.16", features = ["verify"] }
 time = { version = "0.3", features = ["std"] }
 # OpenAI-compatible speech-to-text client (blocking, called on spawn_blocking).
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
+# Optional on-demand DeepFilterNet3 model archive extraction/verification (all already in Cargo.lock).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+tar = { version = "0.4", optional = true }
+sha2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -43,8 +47,8 @@ libc = "0.2"
 audio = ["palmpad-media/audio"]
 # Screen capture + software H.264 for the WebRTC video track.
 video = ["palmpad-media/video"]
-# Optional DeepFilterNet3 high-quality denoise engine.
-dfn = ["palmpad-audio/dfn"]
+# Optional DeepFilterNet3 high-quality denoise engine and on-demand model downloader.
+dfn = ["palmpad-audio/dfn", "dep:flate2", "dep:tar", "dep:sha2"]
 
 [dev-dependencies]
 tower.workspace = true

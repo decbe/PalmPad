@@ -263,6 +263,10 @@ pub struct ShellView {
     pub audio_master_open: bool,
     pub audio_recording_open: bool,
     pub audio_asr_open: bool,
+    /// Whether the local DeepFilterNet3 model directory contains valid files.
+    pub audio_dfn_model_ready: bool,
+    /// Current on-demand DeepFilterNet3 download state mirrored for the Audio page.
+    pub audio_dfn_download: DfnDownloadUiState,
     /// Pipeline recorder state, refreshed by the same audio timer.
     pub audio_recording: palmpad_audio::record::RecordingStatus,
     /// Debug snapshot refreshed at most once per second on the Audio page.
@@ -282,6 +286,19 @@ pub struct ShellView {
     pub audio_eq31_edit: Option<usize>,
     pub audio_eq31_input: Option<gpui::Entity<gpui_kit::component::input::InputState>>,
     pub audio_eq31_bar: crate::ui::views::audio::Eq31BarBounds,
+}
+
+/// UI mirror of the on-demand DeepFilterNet3 model downloader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DfnDownloadUiState {
+    #[default]
+    Idle,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Extracting,
+    Failed(String),
 }
 
 /// What the apps page works on between rescans.
@@ -420,10 +437,15 @@ impl ShellView {
             cx.subscribe(&entity, Self::on_audio_slider).detach();
         }
         let desktop = cx.global::<crate::app::DesktopApp>();
+        let audio_debug = desktop.audio_engine().debug_snapshot();
+        let audio_dfn_model_ready = desktop.audio_engine().has_dfn_model();
         let audio_meter = palmpad_audio::AudioMeterSnapshot {
             enabled: desktop.audio_engine().is_enabled(),
             denoise_active: desktop.audio_engine().is_denoise_active(),
             latency_ms: desktop.audio_engine().latency_ms(),
+            denoise_backend: audio_debug.denoise.backend,
+            dfn_status: audio_debug.denoise.status,
+            dfn_lsnr_db: audio_debug.denoise.last_lsnr_db,
             ..Default::default()
         };
         Self {
@@ -498,8 +520,10 @@ impl ShellView {
             audio_master_open: false,
             audio_recording_open: false,
             audio_asr_open: false,
+            audio_dfn_model_ready,
+            audio_dfn_download: DfnDownloadUiState::Idle,
             audio_recording: palmpad_audio::record::RecordingStatus::default(),
-            audio_debug: palmpad_audio::AudioDebugSnapshot::default(),
+            audio_debug,
             audio_settings: audio,
             audio_sliders,
             audio_sliders_dirty: false,
@@ -638,9 +662,97 @@ impl ShellView {
         desktop.shell.app_state.broadcast_audio_fx_config();
         let meter = desktop.audio_engine().meter_snapshot();
         let debug = desktop.audio_engine().debug_snapshot();
+        self.audio_dfn_model_ready = desktop.audio_engine().has_dfn_model();
         self.update_audio_meter(meter);
         self.audio_debug = debug;
         cx.notify();
+    }
+
+    pub fn start_dfn_download(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "dfn")]
+        if let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() {
+            let models_dir = crate::runtime::data_dir().join("models");
+            desktop.dfn_downloader.clear_error();
+            desktop.dfn_downloader.start(models_dir);
+            self.audio_dfn_download = DfnDownloadUiState::Downloading {
+                downloaded: 0,
+                total: Some(palmpad_server::dfn_model::DFN3_APPROX_SIZE_BYTES),
+            };
+            self.error = None;
+            cx.notify();
+        }
+        #[cfg(not(feature = "dfn"))]
+        let _ = cx;
+    }
+
+    pub fn cancel_dfn_download(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "dfn")]
+        if let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() {
+            desktop.dfn_downloader.cancel();
+            self.audio_dfn_download = DfnDownloadUiState::Idle;
+            cx.notify();
+        }
+        #[cfg(not(feature = "dfn"))]
+        let _ = cx;
+    }
+
+    pub fn redetect_dfn_model(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = cx.try_global::<crate::app::DesktopApp>() else {
+            return;
+        };
+        desktop.audio_engine().refresh_dfn_model_status();
+        desktop.shell.app_state.broadcast_audio_fx_config();
+        self.audio_dfn_model_ready = desktop.audio_engine().has_dfn_model();
+        if self.audio_dfn_model_ready {
+            self.audio_dfn_download = DfnDownloadUiState::Idle;
+        }
+        let meter = desktop.audio_engine().meter_snapshot();
+        let debug = desktop.audio_engine().debug_snapshot();
+        self.update_audio_meter(meter);
+        self.audio_debug = debug;
+        cx.notify();
+    }
+
+    pub fn open_dfn_model_dir(&mut self, _cx: &mut Context<Self>) {
+        let dir = crate::runtime::data_dir()
+            .join("models")
+            .join("DeepFilterNet3");
+        let _ = std::fs::create_dir_all(&dir);
+        crate::app::open_local_path(&dir);
+    }
+
+    pub fn delete_dfn_model(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "dfn")]
+        {
+            let mut audio = self.audio_settings.clone();
+            audio.denoise.high_quality = false;
+            audio = audio.sanitized();
+            let models_dir = crate::runtime::data_dir().join("models");
+            let remove_result = {
+                let desktop = cx.global_mut::<crate::app::DesktopApp>();
+                let save_result = store_audio_settings(&desktop.shell, audio.clone());
+                desktop.audio_engine().unload_dfn();
+                desktop.dfn_downloader.clear_error();
+                let rm = palmpad_server::dfn_model::remove_local_model(&models_dir);
+                save_result.and(rm)
+            };
+            let desktop = cx.global::<crate::app::DesktopApp>();
+            desktop.shell.app_state.broadcast_audio_fx_config();
+            self.audio_dfn_model_ready = desktop.audio_engine().has_dfn_model();
+            self.audio_dfn_download = DfnDownloadUiState::Idle;
+            let meter = desktop.audio_engine().meter_snapshot();
+            let debug = desktop.audio_engine().debug_snapshot();
+            self.audio_settings = audio;
+            self.update_audio_meter(meter);
+            self.audio_debug = debug;
+            match remove_result {
+                Ok(()) => self.error = None,
+                Err(error) => self.error = Some(format!("删除 DeepFilterNet3 模型失败：{error}")),
+            }
+            cx.notify();
+        }
+        #[cfg(not(feature = "dfn"))]
+        let _ = cx;
     }
 
     /// Change the history retention limit; 0 turns history off and clears.

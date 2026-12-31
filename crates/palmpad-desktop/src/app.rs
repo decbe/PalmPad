@@ -108,6 +108,9 @@ pub struct DesktopApp {
     pub console_persisted: palmpad_server::ConsoleWindowSettings,
     /// Last time the console swept expired revoked devices.
     pub last_device_purge: std::time::Instant,
+    /// On-demand DeepFilterNet3 model downloader (no network until user clicks).
+    #[cfg(feature = "dfn")]
+    pub dfn_downloader: palmpad_server::dfn_model::DfnModelDownloader,
 }
 
 impl Global for DesktopApp {}
@@ -617,6 +620,8 @@ pub fn run() -> anyhow::Result<()> {
             console_observed: initial_console.bounds,
             console_persisted: initial_console,
             last_device_purge: std::time::Instant::now(),
+            #[cfg(feature = "dfn")]
+            dfn_downloader: palmpad_server::dfn_model::DfnModelDownloader::default(),
         });
 
         // Windows open asynchronously in gpui 0.3; the wiring below runs once
@@ -843,6 +848,56 @@ pub fn run() -> anyhow::Result<()> {
                         (installed, desktop.audio_engine().is_dfn_loading())
                     })
                     .unwrap_or((false, false));
+                #[cfg(feature = "dfn")]
+                let (dl_completed, dl_ui_state, dl_active) = cx
+                    .try_global::<DesktopApp>()
+                    .map(|desktop| {
+                        let completed = desktop.dfn_downloader.take_completed();
+                        let ui = match desktop.dfn_downloader.snapshot() {
+                            palmpad_server::dfn_model::DfnDownloadPhase::Idle
+                            | palmpad_server::dfn_model::DfnDownloadPhase::Completed => {
+                                crate::ui::views::shell::DfnDownloadUiState::Idle
+                            }
+                            palmpad_server::dfn_model::DfnDownloadPhase::Downloading {
+                                downloaded,
+                                total,
+                            } => crate::ui::views::shell::DfnDownloadUiState::Downloading {
+                                downloaded,
+                                total,
+                            },
+                            palmpad_server::dfn_model::DfnDownloadPhase::Extracting => {
+                                crate::ui::views::shell::DfnDownloadUiState::Extracting
+                            }
+                            palmpad_server::dfn_model::DfnDownloadPhase::Failed(err) => {
+                                crate::ui::views::shell::DfnDownloadUiState::Failed(err)
+                            }
+                        };
+                        let active = matches!(
+                            ui,
+                            crate::ui::views::shell::DfnDownloadUiState::Downloading { .. }
+                                | crate::ui::views::shell::DfnDownloadUiState::Extracting
+                        );
+                        (completed, ui, active)
+                    })
+                    .unwrap_or((
+                        false,
+                        crate::ui::views::shell::DfnDownloadUiState::Idle,
+                        false,
+                    ));
+                #[cfg(not(feature = "dfn"))]
+                let (dl_completed, dl_ui_state, dl_active) = (
+                    false,
+                    crate::ui::views::shell::DfnDownloadUiState::Idle,
+                    false,
+                );
+                if dl_completed && cx.try_global::<DesktopApp>().is_some() {
+                    let desktop = cx.global_mut::<DesktopApp>();
+                    let mut audio = desktop.shell.settings().audio.sanitized();
+                    audio.denoise.high_quality = true;
+                    let _ = crate::ui::views::shell::store_audio_settings(&desktop.shell, audio);
+                    desktop.audio_engine().refresh_dfn_model_status();
+                    desktop.shell.app_state.broadcast_audio_fx_config();
+                }
                 let (engine_ready, handle) = cx
                     .try_global::<DesktopApp>()
                     .map(|desktop| {
@@ -850,7 +905,9 @@ pub fn run() -> anyhow::Result<()> {
                             desktop.main_window_visible
                                 && (desktop.audio_engine().is_enabled()
                                     || dfn_installed
-                                    || dfn_loading),
+                                    || dfn_loading
+                                    || dl_active
+                                    || dl_completed),
                             desktop.main_window,
                         )
                     })
@@ -867,19 +924,51 @@ pub fn run() -> anyhow::Result<()> {
                             .audio_engine()
                             .set_spectrum_capture(palmpad_audio::SpectrumCapture::Off);
                     }
+                    if dl_completed
+                        || matches!(
+                            dl_ui_state,
+                            crate::ui::views::shell::DfnDownloadUiState::Failed(_)
+                        )
+                    {
+                        if let Some(view) = audio_shell_view(cx) {
+                            let (ready, settings, debug, meter) = cx
+                                .try_global::<DesktopApp>()
+                                .map(|desktop| {
+                                    (
+                                        desktop.audio_engine().has_dfn_model(),
+                                        desktop.shell.settings().audio.sanitized(),
+                                        desktop.audio_engine().debug_snapshot(),
+                                        desktop.audio_engine().meter_snapshot(),
+                                    )
+                                })
+                                .unwrap();
+                            view.update(cx, |shell, cx| {
+                                shell.audio_dfn_model_ready = ready;
+                                shell.audio_dfn_download = dl_ui_state;
+                                if dl_completed {
+                                    shell.audio_settings = settings;
+                                }
+                                shell.audio_debug = debug;
+                                shell.update_audio_meter(meter);
+                                cx.notify();
+                            });
+                        }
+                    }
                     return;
                 }
                 let Some(view) = audio_shell_view(cx) else {
                     return;
                 };
-                let (tab, spec_enabled, spec_open) = {
+                let (tab, spec_enabled, spec_open, prev_dl_ui) = {
                     let shell = view.read(cx);
                     (
                         shell.tab,
                         shell.audio_spectrum_enabled,
                         shell.audio_spectrum_open,
+                        shell.audio_dfn_download.clone(),
                     )
                 };
+                let dl_changed = dl_completed || prev_dl_ui != dl_ui_state;
                 let engine_enabled = cx
                     .try_global::<DesktopApp>()
                     .is_some_and(|desktop| desktop.audio_engine().is_enabled());
@@ -894,12 +983,29 @@ pub fn run() -> anyhow::Result<()> {
                     desktop.audio_engine().set_spectrum_capture(desired);
                 }
                 if !matches!(tab, Tab::Overview | Tab::Audio) {
+                    if dl_changed {
+                        view.update(cx, |shell, cx| {
+                            shell.audio_dfn_download = dl_ui_state;
+                            if dl_completed {
+                                if let Some(desktop) = cx.try_global::<DesktopApp>() {
+                                    shell.audio_dfn_model_ready =
+                                        desktop.audio_engine().has_dfn_model();
+                                    shell.audio_settings =
+                                        desktop.shell.settings().audio.sanitized();
+                                    shell.audio_debug = desktop.audio_engine().debug_snapshot();
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
                     return;
                 }
                 let fast_refresh = desired != palmpad_audio::SpectrumCapture::Off
-                    || (tab == Tab::Audio && (dfn_loading || dfn_installed));
-                let debug_due =
-                    dfn_installed || last_debug.elapsed() >= std::time::Duration::from_secs(1);
+                    || (tab == Tab::Audio
+                        && (dfn_loading || dfn_installed || dl_active || dl_changed));
+                let debug_due = dfn_installed
+                    || dl_completed
+                    || last_debug.elapsed() >= std::time::Duration::from_secs(1);
                 if !fast_refresh && !debug_due {
                     return;
                 }
@@ -913,16 +1019,30 @@ pub fn run() -> anyhow::Result<()> {
                     .try_global::<DesktopApp>()
                     .map(|desktop| desktop.audio_engine().recording_status())
                     .unwrap_or_default();
-                let debug = if tab == Tab::Audio && debug_due {
+                let (debug, model_ready, refreshed_settings) = if tab == Tab::Audio && debug_due {
                     last_debug = std::time::Instant::now();
                     cx.try_global::<DesktopApp>()
-                        .map(|desktop| desktop.audio_engine().debug_snapshot())
+                        .map(|desktop| {
+                            (
+                                Some(desktop.audio_engine().debug_snapshot()),
+                                Some(desktop.audio_engine().has_dfn_model()),
+                                dl_completed.then(|| desktop.shell.settings().audio.sanitized()),
+                            )
+                        })
+                        .unwrap_or((None, None, None))
                 } else {
-                    None
+                    (None, None, None)
                 };
                 view.update(cx, |shell, cx| {
                     shell.update_audio_meter(meter);
                     shell.audio_recording = recording;
+                    shell.audio_dfn_download = dl_ui_state;
+                    if let Some(ready) = model_ready {
+                        shell.audio_dfn_model_ready = ready;
+                    }
+                    if let Some(settings) = refreshed_settings {
+                        shell.audio_settings = settings;
+                    }
                     if let Some(debug) = debug {
                         shell.audio_debug = debug;
                     }

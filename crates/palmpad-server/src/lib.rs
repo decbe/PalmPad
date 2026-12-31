@@ -10,6 +10,8 @@ pub mod attachments;
 pub mod audit;
 pub mod commands;
 pub mod devices;
+#[cfg(feature = "dfn")]
+pub mod dfn_model;
 pub mod diagnostics;
 pub mod history;
 pub mod media;

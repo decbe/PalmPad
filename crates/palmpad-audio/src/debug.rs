@@ -34,6 +34,7 @@ impl DenoiseBackend {
 pub enum DfnStatus {
     #[default]
     Unavailable,
+    ModelMissing,
     Disabled,
     Loading,
     Active,
@@ -45,21 +46,23 @@ impl DfnStatus {
     pub fn as_u8(self) -> u8 {
         match self {
             Self::Unavailable => 0,
-            Self::Disabled => 1,
-            Self::Loading => 2,
-            Self::Active => 3,
-            Self::Fallback => 4,
-            Self::Error => 5,
+            Self::ModelMissing => 1,
+            Self::Disabled => 2,
+            Self::Loading => 3,
+            Self::Active => 4,
+            Self::Fallback => 5,
+            Self::Error => 6,
         }
     }
 
     pub fn from_u8(value: u8) -> Self {
         match value {
-            1 => Self::Disabled,
-            2 => Self::Loading,
-            3 => Self::Active,
-            4 => Self::Fallback,
-            5 => Self::Error,
+            1 => Self::ModelMissing,
+            2 => Self::Disabled,
+            3 => Self::Loading,
+            4 => Self::Active,
+            5 => Self::Fallback,
+            6 => Self::Error,
             _ => Self::Unavailable,
         }
     }

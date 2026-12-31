@@ -1,11 +1,11 @@
 //! Optional DeepFilterNet3 high-quality denoise engine (`feature = "dfn"`).
 //!
 //! Pure-Rust inference via `deep-filter-rt` (tract) at 48 kHz in 480-sample
-//! hops with a 30 ms algorithmic delay. A local model directory under
-//! `<data_dir>/models/DeepFilterNet3/` (or directly under `<data_dir>/models/`)
-//! wins over the model embedded in the crate; any load failure leaves the
-//! denoise stage on `nnnoiseless`.
+//! hops with a 30 ms algorithmic delay. Models are **not** bundled in the
+//! production binary: they must exist under `<data_dir>/models/DeepFilterNet3/`
+//! (or directly under `<data_dir>/models/`).
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
@@ -18,11 +18,28 @@ use crate::frame::{HOP_SAMPLES, SAMPLE_RATE};
 /// `erb_dec.onnx` and `df_dec.onnx`.
 pub const MODEL_SUBDIR: &str = "DeepFilterNet3";
 
-const MODEL_FILES: [&str; 4] = ["config.ini", "enc.onnx", "erb_dec.onnx", "df_dec.onnx"];
+/// Required files inside a DeepFilterNet3 model directory.
+pub const MODEL_FILES: [&str; 4] = ["config.ini", "enc.onnx", "erb_dec.onnx", "df_dec.onnx"];
 const DEFAULT_ATTEN_LIM_DB: f32 = 100.0;
 const DEFAULT_PF_BETA: f32 = 0.0;
 const DENORMAL_EPS: f32 = 1e-20;
 const WARMUP_HOPS: usize = 3;
+
+/// Structured failure returned when loading a local DeepFilterNet3 model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DfnLoadFailure {
+    ModelMissing,
+    Invalid(String),
+}
+
+impl fmt::Display for DfnLoadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ModelMissing => f.write_str("尚未下载 DeepFilterNet3 模型文件"),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
 
 /// Resolve the local model directory: `<models_dir>/DeepFilterNet3` or
 /// `<models_dir>` itself when it directly contains the four model files.
@@ -84,19 +101,21 @@ pub struct DfnEngine {
 }
 
 impl DfnEngine {
-    /// Load the DeepFilterNet3 model, preferring a local copy under
-    /// `models_dir` and falling back to the embedded model.
-    pub fn load(models_dir: Option<&Path>) -> Result<Self, String> {
-        if let Some(dir) = models_dir.and_then(resolve_model_dir) {
-            // A malformed or incompatible local model must not disable
-            // high-quality denoise: fall back to the embedded model below.
-            if let Ok(params) = DfParams::new(&dir) {
-                if let Ok(engine) = Self::from_params(params, DfnModelSource::Local) {
-                    return Ok(engine);
-                }
-            }
-        }
-        Self::from_params(DfParams::default(), DfnModelSource::Embedded)
+    /// Load DeepFilterNet3 exclusively from a local directory under `models_dir`.
+    /// Production builds never touch `DfParams::default()` so the 8.2 MB model
+    /// embedded inside `deep-filter-rt` is dead-code-eliminated by the linker.
+    pub fn load(models_dir: Option<&Path>) -> Result<Self, DfnLoadFailure> {
+        let dir = models_dir
+            .and_then(resolve_model_dir)
+            .ok_or(DfnLoadFailure::ModelMissing)?;
+        let params = DfParams::new(&dir)
+            .map_err(|error| DfnLoadFailure::Invalid(format!("无法读取模型文件：{error}")))?;
+        Self::from_params(params, DfnModelSource::Local).map_err(DfnLoadFailure::Invalid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_tests() -> Result<Self, String> {
+        Self::from_params(DfParams::default(), DfnModelSource::Local)
     }
 
     fn from_params(df_params: DfParams, source: DfnModelSource) -> Result<Self, String> {
@@ -230,6 +249,28 @@ mod tests {
     }
 
     #[test]
+    fn load_requires_valid_local_model() {
+        assert!(matches!(
+            DfnEngine::load(None),
+            Err(DfnLoadFailure::ModelMissing)
+        ));
+        let empty = scratch_dir("empty");
+        assert!(matches!(
+            DfnEngine::load(Some(&empty)),
+            Err(DfnLoadFailure::ModelMissing)
+        ));
+        let _ = fs::remove_dir_all(&empty);
+
+        let corrupt = scratch_dir("corrupt");
+        write_model_files(&corrupt.join(MODEL_SUBDIR));
+        assert!(matches!(
+            DfnEngine::load(Some(&corrupt)),
+            Err(DfnLoadFailure::Invalid(_))
+        ));
+        let _ = fs::remove_dir_all(&corrupt);
+    }
+
+    #[test]
     fn local_model_dir_prefers_nested_then_direct() {
         let root = scratch_dir("models");
         assert_eq!(resolve_model_dir(&root), None);
@@ -257,8 +298,8 @@ mod tests {
 
     #[test]
     fn template_clone_reset_is_isolated_and_deterministic() {
-        let mut engine = DfnEngine::load(None).expect("embedded DeepFilterNet3");
-        assert_eq!(engine.source(), DfnModelSource::Embedded);
+        let mut engine = DfnEngine::load_for_tests().expect("test DeepFilterNet3");
+        assert_eq!(engine.source(), DfnModelSource::Local);
         let mut first = Vec::new();
         let mut out = [0.0f32; HOP_SAMPLES];
         for hop in 0..10 {
@@ -295,7 +336,7 @@ mod tests {
 
     #[test]
     fn process_hop_returns_finite_lsnr_and_hot_updates_runtime_params() {
-        let mut engine = DfnEngine::load(None).expect("embedded DeepFilterNet3");
+        let mut engine = DfnEngine::load_for_tests().expect("test DeepFilterNet3");
         let mut out = [0.0f32; HOP_SAMPLES];
         let silence = [0.0f32; HOP_SAMPLES];
         let mut silence_lsnr = 0.0f32;

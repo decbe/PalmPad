@@ -797,7 +797,7 @@ fn stage_title(kind: StageKind) -> &'static str {
     }
 }
 
-fn stage_summary(kind: StageKind, settings: &AudioSettings) -> String {
+fn stage_summary(kind: StageKind, settings: &AudioSettings, dfn_model_ready: bool) -> String {
     match kind {
         StageKind::Polarity => "反相 -1×".to_string(),
         StageKind::Hpf => format!("{:.0} Hz", settings.hpf.cutoff_hz),
@@ -810,7 +810,9 @@ fn stage_summary(kind: StageKind, settings: &AudioSettings) -> String {
             settings.expander.ratio, settings.expander.threshold_dbfs
         ),
         StageKind::Denoise => {
-            if settings.denoise.high_quality {
+            if settings.denoise.high_quality && !dfn_model_ready {
+                "未下载模型 · nnnoiseless".to_string()
+            } else if settings.denoise.high_quality {
                 let atten = if settings.denoise.dfn_atten_lim_db >= 99.5 {
                     "不限衰减".to_string()
                 } else {
@@ -1770,7 +1772,7 @@ fn stage_row(
         .find(|stage| stage.kind == kind)
         .is_some_and(|stage| stage.bypassed);
     let summary = if enabled {
-        stage_summary(kind, settings)
+        stage_summary(kind, settings, shell.audio_dfn_model_ready)
     } else {
         "已关闭".to_string()
     };
@@ -2027,21 +2029,27 @@ fn stage_params(
             .child(bypass_warning(debug, kind, p)),
         StageKind::Denoise => {
             let hq_available = palmpad_audio::DFN_AVAILABLE;
-            let hq_active = hq_available && settings.denoise.high_quality;
+            let model_ready = hq_available && shell.audio_dfn_model_ready;
+            let hq_active = model_ready && settings.denoise.high_quality;
             let hq_switch = Switch::new("audio-denoise-hq")
-                .checked(settings.denoise.high_quality)
-                .disabled(!hq_available)
+                .checked(hq_active)
+                .disabled(!model_ready)
                 .on_click(cx.listener(|shell, _, _, cx| {
+                    if !shell.audio_dfn_model_ready {
+                        return;
+                    }
                     let next = !shell.audio_settings.denoise.high_quality;
                     commit(shell, cx, |audio| {
                         audio.denoise.high_quality = next;
                         audio.preset = AudioPreset::Custom;
                     });
                 }));
-            let hq_hint = if hq_available {
-                "DeepFilterNet3 纯 Rust 离线推理（30 ms）；后台异步加载，优先读取本地模型，缺失时使用内置模型，连续超时自动回退 nnnoiseless"
-            } else {
+            let hq_hint = if !hq_available {
                 "当前构建未启用 dfn 特性，始终使用 nnnoiseless 离线模型"
+            } else if !model_ready {
+                "不随安装包内置；需先下载 DeepFilterNet3 模型（约 7.7 MB）后才可启用"
+            } else {
+                "DeepFilterNet3 纯 Rust 离线推理（30 ms）；后台异步加载本地模型，连续超时自动回退 nnnoiseless"
             };
             let mut body = div().v_flex().gap_3().child(slider_row(
                 "降噪强度",
@@ -2069,7 +2077,176 @@ fn stage_params(
                 hq_switch.into_any_element(),
                 p,
             ));
-            if hq_active {
+            if hq_available && !model_ready {
+                let model_dir_display = crate::runtime::data_dir()
+                    .join("models")
+                    .join("DeepFilterNet3")
+                    .display()
+                    .to_string();
+                let mut notice = div()
+                    .v_flex()
+                    .gap_2()
+                    .rounded(px(RADIUS_MD))
+                    .bg(if settings.denoise.high_quality {
+                        p.warn_soft
+                    } else {
+                        p.bg
+                    })
+                    .border_1()
+                    .border_color(if settings.denoise.high_quality {
+                        p.warn.opacity(0.45)
+                    } else {
+                        p.line
+                    })
+                    .p(px(12.));
+                if settings.denoise.high_quality {
+                    notice = notice.child(
+                        div()
+                            .text_size(px(TEXT_HINT))
+                            .text_color(p.warn)
+                            .child("当前配置启用了 DeepFilterNet3，但尚未下载模型文件，已自动使用 nnnoiseless。"),
+                    );
+                } else {
+                    notice =
+                        notice.child(div().text_size(px(TEXT_HINT)).text_color(p.ink_2).child(
+                            "需先下载 DeepFilterNet3 模型（约 7.7 MB）后才可启用，不随安装包内置。",
+                        ));
+                }
+                match &shell.audio_dfn_download {
+                    crate::ui::views::shell::DfnDownloadUiState::Idle => {
+                        notice = notice.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("audio-dfn-download")
+                                        .primary()
+                                        .label("下载模型（7.7 MB）")
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.start_dfn_download(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("audio-dfn-open-dir")
+                                        .label("打开模型目录")
+                                        .icon(IconName::FolderOpen)
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.open_dfn_model_dir(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("audio-dfn-redetect")
+                                        .label("重新检测")
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.redetect_dfn_model(cx);
+                                        })),
+                                ),
+                        );
+                    }
+                    crate::ui::views::shell::DfnDownloadUiState::Downloading {
+                        downloaded,
+                        total,
+                    } => {
+                        let total_bytes = total.unwrap_or(8_047_479).max(1);
+                        let ratio = (*downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0);
+                        let pct = (ratio * 100.0).round() as u32;
+                        let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                        notice = notice
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().text_size(px(TEXT_HINT)).text_color(p.ink).child(
+                                        format!(
+                                            "正在下载模型… {dl_mb:.1} / {total_mb:.1} MB ({pct}%)"
+                                        ),
+                                    ))
+                                    .child(
+                                        Button::new("audio-dfn-cancel").label("取消下载").on_click(
+                                            cx.listener(|shell, _, _, cx| {
+                                                shell.cancel_dfn_download(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(p.fill)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(ratio))
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    ),
+                            );
+                    }
+                    crate::ui::views::shell::DfnDownloadUiState::Extracting => {
+                        notice = notice.child(pill(
+                            "正在校验 SHA-256 并解压模型…".to_string(),
+                            p.accent_soft,
+                            p.accent_text,
+                        ));
+                    }
+                    crate::ui::views::shell::DfnDownloadUiState::Failed(err) => {
+                        notice = notice
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HINT))
+                                    .text_color(p.warn)
+                                    .child(format!("下载失败：{err}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("audio-dfn-retry-download")
+                                            .primary()
+                                            .label("重试下载")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.start_dfn_download(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("audio-dfn-open-dir-err")
+                                            .label("打开模型目录")
+                                            .icon(IconName::FolderOpen)
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.open_dfn_model_dir(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("audio-dfn-redetect-err")
+                                            .label("重新检测")
+                                            .on_click(cx.listener(|shell, _, _, cx| {
+                                                shell.redetect_dfn_model(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(hint_line(
+                                "可手动下载 DeepFilterNet3_onnx.tar.gz（github.com/Rikorose/DeepFilterNet v0.5.6）并解压 config.ini / enc.onnx / erb_dec.onnx / df_dec.onnx 至下方目录。",
+                                p,
+                            ));
+                    }
+                }
+                notice = notice.child(hint_line(&format!("模型目录：{model_dir_display}"), p));
+                body = body.child(notice);
+            } else if hq_active {
                 let dfn_status = if matches!(
                     shell.audio_meter.dfn_status,
                     palmpad_audio::DfnStatus::Active | palmpad_audio::DfnStatus::Loading
@@ -2077,11 +2254,6 @@ fn stage_params(
                     shell.audio_meter.dfn_status
                 } else {
                     debug.denoise.status
-                };
-                let source_label = match debug.denoise.model_source {
-                    palmpad_audio::DfnModelSource::Local => "本地模型",
-                    palmpad_audio::DfnModelSource::Embedded => "内置模型",
-                    palmpad_audio::DfnModelSource::None => "待加载",
                 };
                 let lsnr_suffix = shell
                     .audio_meter
@@ -2108,7 +2280,7 @@ fn stage_params(
                         .gap_2()
                         .flex_wrap()
                         .child(pill(
-                            format!("DeepFilterNet3 运行中 · {source_label} · 30 ms{lsnr_suffix}"),
+                            format!("DeepFilterNet3 运行中 · 本地模型 · 30 ms{lsnr_suffix}"),
                             p.ok_soft,
                             p.ok,
                         ))
@@ -2177,17 +2349,38 @@ fn stage_params(
                         p,
                     ));
             }
-            if hq_available {
-                body = body.child(hint_line(
-                    &format!(
-                        "本地模型覆盖目录：{}（放入 config.ini / enc.onnx / erb_dec.onnx / df_dec.onnx 后保存任意音频设置即生效）",
-                        crate::runtime::data_dir()
-                            .join("models")
-                            .join("DeepFilterNet3")
-                            .display()
-                    ),
-                    p,
-                ));
+            if model_ready {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt(px(2.))
+                        .child(pill("本地模型已就绪".to_string(), p.ok_soft, p.ok))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("audio-dfn-open-ready")
+                                        .label("打开模型目录")
+                                        .icon(IconName::FolderOpen)
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.open_dfn_model_dir(cx);
+                                        })),
+                                )
+                                .child(Button::new("audio-dfn-delete").label("删除模型").on_click(
+                                    cx.listener(|shell, _, _, cx| {
+                                        shell.delete_dfn_model(cx);
+                                    }),
+                                )),
+                        ),
+                );
             }
             body.child(bypass_warning(debug, kind, p))
         }
@@ -2778,10 +2971,12 @@ impl ShellView {
             Ok(()) => {
                 self.audio_settings = audio;
                 self.sync_audio_spectrum_capture(cx);
-                let meter = cx
-                    .global::<crate::app::DesktopApp>()
-                    .audio_engine()
-                    .meter_snapshot();
+                let desktop = cx.global::<crate::app::DesktopApp>();
+                let meter = desktop.audio_engine().meter_snapshot();
+                let debug = desktop.audio_engine().debug_snapshot();
+                let model_ready = desktop.audio_engine().has_dfn_model();
+                self.audio_dfn_model_ready = model_ready;
+                self.audio_debug = debug;
                 self.update_audio_meter(meter);
                 self.error = None;
             }
